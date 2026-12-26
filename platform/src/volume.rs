@@ -474,6 +474,26 @@ async fn fetch(s: &AmazonS3, k: &Key, h: &str) -> Res<Vec<u8>> {
 }
 
 #[cfg(test)]
+impl Volume {
+    pub(crate) fn test_local(root: &Path, instance: Uuid) -> Self {
+        std::fs::create_dir_all(root).unwrap();
+        let dir = root.canonicalize().unwrap();
+        std::fs::write(dir.join("daydream.volume"), instance.to_string()).unwrap();
+        Volume::Local(Arc::new(Disk {
+            root: dir,
+            instance,
+            total: 64 * 1024 * 1024,
+            thresholds: std::sync::RwLock::new(Thresholds {
+                warning: 20,
+                reserve: 0,
+                minimum: 0,
+                revision: 0,
+            }),
+        }))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

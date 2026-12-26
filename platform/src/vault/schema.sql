@@ -43,4 +43,5 @@ CREATE TABLE IF NOT EXISTS encrypted_release(
     wrapper jsonb NOT NULL,
     PRIMARY KEY(version,recipient)
 );
+CREATE INDEX IF NOT EXISTS encrypted_release_admission ON encrypted_release(admission);
 COMMIT;

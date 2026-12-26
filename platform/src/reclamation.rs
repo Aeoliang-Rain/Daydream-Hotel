@@ -142,6 +142,13 @@ async fn batch(
         }
     }
     let ids = rows.iter().map(|r| r.get::<_, Uuid>(0)).collect::<Vec<_>>();
+    t.execute(
+        "UPDATE attachment a SET cancelled=true
+         WHERE a.id=ANY($1) AND a.committed IS NULL AND NOT a.cancelled AND a.expires<=now()
+           AND NOT EXISTS(SELECT 1 FROM attachment_chunk c WHERE c.file_id=a.id)",
+        &[&ids],
+    )
+    .await?;
     let stripes=t.query("DELETE FROM repair_link l WHERE file_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM attachment_chunk c WHERE c.file_id=l.file_id) RETURNING stripe",&[&ids]).await?
        .iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
     t.execute("DELETE FROM repair_stripe s WHERE stripe=ANY($1) AND NOT EXISTS(SELECT 1 FROM repair_link l WHERE l.stripe=s.stripe)",&[&stripes]).await?;

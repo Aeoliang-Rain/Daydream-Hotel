@@ -85,12 +85,16 @@ async fn authorize(
     }
     Ok(())
 }
-pub async fn run(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run(
     t: &Transaction<'_>,
     (instance, disk): (Uuid, &volume::Volume),
     (user, app, package, generation): (Uuid, Uuid, &str, i64),
     v: &Value,
     program: Option<(&Value, &str)>,
+    stage: &mut files::FileStage,
+    fetch_plan: &mut Option<files::FetchPlan>,
+    export_audit: &mut Option<Value>,
 ) -> Res<Value> {
     let action = text(v, "action")?;
     let (protocol, source) = if let Some((manifest, source)) = program {
@@ -265,18 +269,15 @@ pub async fn run(
     let sending = cap == "e2eeSend";
     if action.starts_with("file") {
         if action == "fileRead" && !sending {
-            return a.file(room).read(t, v, row.get(3)).await;
+            *fetch_plan = Some(a.file(room).plan_read(t, v, row.get(3)).await?);
+            return Ok(Value::Null);
         }
         if action == "fileExport" && !sending {
             control::allowed(t, user, Some(app), "e2eeExport").await?;
-            a.file(room).read(t, v, row.get(3)).await?;
+            *fetch_plan = Some(a.file(room).plan_read(t, v, row.get(3)).await?);
             let detail = json!({"room":room,"message":id(v,"message")?,"file":id(v,"id")?,"app":app,"package":package,"device":device});
-            t.execute(
-                "INSERT INTO event_log(actor,action,detail) VALUES($1,'secureExport',$2)",
-                &[&user, &detail],
-            )
-            .await?;
-            return Ok(json!({"allowed":true}));
+            *export_audit = Some(detail);
+            return Ok(Value::Null);
         }
         if sending
             && matches!(
@@ -284,7 +285,7 @@ pub async fn run(
                 "fileBegin" | "filePart" | "fileCommit" | "fileAbort"
             )
         {
-            return a.file(room).stage(t, action, v).await;
+            return a.file(room).stage(t, action, v, stage).await;
         }
         return Err(DENIED);
     }
@@ -317,7 +318,7 @@ pub async fn run(
             Ok(json!({"context":group.ctx,"devices":group.devices,"spare":spare,"latest":latest}))
         }
         "prepare" if sending => group.prepare(t, device).await,
-        "send" if sending => group.post(t, &a, room, v).await,
+        "send" if sending => group.post(t, &a, room, v, stage).await,
         _ => Err(DENIED),
     }
 }
@@ -588,7 +589,14 @@ impl Group {
         }
         Ok(json!({"context":self.ctx,"recipients":recipients,"devices":self.devices}))
     }
-    async fn post(&self, t: &Transaction<'_>, a: &Actor<'_>, room: Uuid, v: &Value) -> Res<Value> {
+    async fn post(
+        &self,
+        t: &Transaction<'_>,
+        a: &Actor<'_>,
+        room: Uuid,
+        v: &Value,
+        stage: &mut files::FileStage,
+    ) -> Res<Value> {
         let sender = a.device;
         if v["context"] != self.ctx {
             return Err(CHANGED);
@@ -653,7 +661,7 @@ impl Group {
             &[&room,&self.channel,&self.ctx,&sender,&step,&mid,&hash,&ledger]).await?.get(0);
         if let Some(file) = m.media_ids.first() {
             a.file(room)
-                .commit(t, file.parse().map_err(|_| BAD)?, n)
+                .commit(t, file.parse().map_err(|_| BAD)?, n, stage)
                 .await?;
         }
         crate::push::secure(t,a.user,a.app,room,mid,Some(n),None).await?;

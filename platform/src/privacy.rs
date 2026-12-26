@@ -546,6 +546,7 @@ pub(crate) async fn check_manage(
         "expires": expires,
     }))
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     t: &Transaction<'_>,
     scope: (Uuid, Uuid, Uuid, i64),
@@ -554,6 +555,9 @@ pub(crate) async fn run(
     auth: &Value,
     login_allowed: bool,
     sync_key: Option<&[u8; 32]>,
+    call_plan: &mut Option<crate::functions::CallPlan>,
+    file_stage: &mut files::FileStage,
+    pending_fetch: &mut Option<files::PendingFetch>,
 ) -> Res<Value> {
     let (instance, uid, app, epoch) = scope;
     let data = &auth["data"];
@@ -759,7 +763,15 @@ pub(crate) async fn run(
     control::allowed(t, uid, Some(app), cap).await?;
     // A reminder cannot substitute for a missing business permission.
     if !is_folder && t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Err(DENIED);}
-    let object:Uuid=t.query_opt("SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",&[&app,&resource,&db["privacy"]]).await?.ok_or(CHANGED)?.get(0);
+    let object_row = t
+        .query_opt(
+            "SELECT object_id, revision FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",
+            &[&app, &resource, &db["privacy"]],
+        )
+        .await?
+        .ok_or(CHANGED)?;
+    let object: Uuid = object_row.get(0);
+    let object_revision: i64 = object_row.get(1);
     let is_paired_tool = tool_label.is_some();
     let own = if op["kind"] == "readOwn" {
         if is_folder || encrypted || is_paired_tool {
@@ -937,13 +949,34 @@ pub(crate) async fn run(
                 .await?;
         }
     }
-    let is_own = own.is_some();
-    let result = if let Some(action) = own {
-        action.execute(t,scope,m,data).await?
-    } else if encrypted {
-        crate::vault::run(t, disk, scope, object, db, op).await?
+    if let Some(action) = own {
+        // Phase 1 of 3-phase readOwn: meter + snapshot value here,
+        // commit `cloud_prompt.used=true` and metering BEFORE executing WASM.
+        let binding = crate::functions::own::ReadOwnBinding {
+            run_id: run,
+            object_id: object,
+            object_revision,
+            login_operation: interactive.as_ref().map(|s| s.operation.to_owned()),
+        };
+        let prepared = action.stage(t, scope, m, data, binding).await?;
+        *call_plan = Some(crate::functions::CallPlan::ExecuteReadOwn(Box::new(prepared)));
+        return Ok(Value::Null);
+    }
+    let mut inner_fetch: Option<files::FetchPlan> = None;
+    let result = if encrypted {
+        crate::vault::run(
+            t,
+            disk,
+            scope,
+            object,
+            db,
+            op,
+            file_stage,
+            &mut inner_fetch,
+        )
+        .await?
     } else if is_folder && matches!(op["command"].as_str(),Some("fileRead" | "filePolicy" | "fileShare")) {
-        records::attachment_access::run(t,disk,(uid,app,epoch),m,data,object).await?
+        records::attachment_access::run(t,(uid,app,epoch),m,data,object,&mut inner_fetch).await?
     } else if is_folder {
         files::folder(
             t,
@@ -953,6 +986,8 @@ pub(crate) async fn run(
             db["encrypted"] == true,
             op,
             files::login(auth),
+            file_stage,
+            &mut inner_fetch,
         )
         .await?
     } else {
@@ -975,27 +1010,46 @@ pub(crate) async fn run(
         }
         result
     };
-    let mut out = json!({"state":"approved","value":result});
-    if db["encryption"] == "server_password_wrapped" {
-        out["security"] = crate::program::resource_security(db);
-    }
-    if read
+    let security_meta = if db["encryption"] == "server_password_wrapped" {
+        Some(crate::program::resource_security(db))
+    } else {
+        None
+    };
+    let sync_key_meta = if read
         && !is_file_share
         && db["classification"] == "private"
-        && !is_own
         && !is_paired_tool
         && sync_mode != "once"
         && interactive.as_ref().is_some_and(|s| !s.web)
         && let Some(master_key) = sync_key
     {
         let sk = crate::mls::active_sync_key(t, master_key, uid, object).await?;
-        out["syncKey"] = json!({
+        Some(json!({
             "objectId": object.to_string(),
             "localDigest": local_digest,
             "mode": sync_mode,
             "version": sk.key_version,
             "keyB64": STANDARD.encode(sk.as_bytes()),
+        }))
+    } else {
+        None
+    };
+    if let Some(plan) = inner_fetch {
+        *pending_fetch = Some(files::PendingFetch {
+            plan,
+            envelope: files::FetchEnvelope::Privacy {
+                security: security_meta,
+                sync_key: sync_key_meta,
+            },
         });
+        return Ok(Value::Null);
+    }
+    let mut out = json!({"state":"approved","value":result});
+    if let Some(sec) = security_meta {
+        out["security"] = sec;
+    }
+    if let Some(sk) = sync_key_meta {
+        out["syncKey"] = sk;
     }
     Ok(out)
 }
@@ -1462,6 +1516,7 @@ pub(crate) async fn gateway(
             }
             return Ok(json!({
                 "kind": "manage",
+                "product": product,
                 "operation": operation,
                 "mode": mode,
                 "transport": transport,
@@ -1574,9 +1629,13 @@ pub(crate) async fn gateway(
     let display: Value = row.get(4);
     let dream: Uuid = row.get(5);
     if payload["action"] == "show" {
-        return Ok(
-            json!({"operation":operation,"mode":mode,"transport":transport,"display":display}),
-        );
+        return Ok(json!({
+            "product": "traveler",
+            "operation": operation,
+            "mode": mode,
+            "transport": transport,
+            "display": display
+        }));
     }
     let choice = text(payload, "choice")?;
     let allowed_choice = if display["onlyOnce"] == true {

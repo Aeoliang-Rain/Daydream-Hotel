@@ -98,6 +98,10 @@ const VISIBLE:&str="
     )))
  )";
 
+fn is_unfiltered(joined: Option<&str>, filter: &Value) -> bool {
+    joined.is_none() && filter.as_object().is_some_and(|m| m.is_empty())
+}
+
 async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
     let s = q.selection;
     let table = ctx.table(&s.table)?;
@@ -112,6 +116,7 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
         (None, None, false)
     };
     let share = table.share != Sharing::Personal;
+    let unfiltered = is_unfiltered(joined.as_deref(), &s.filter);
     let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
         &ctx.app,
         &ctx.db,
@@ -128,17 +133,43 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
     ];
     const CORRUPT: Fault = Fault(503, "BLOB_CORRUPT");
     if q.count {
+        if unfiltered {
+            // Fast path: count live authorized rows via managed_item + live_record_size
+            // without reading record_blob, computing SHA-256, or casting UTF-8 to jsonb.
+            let sql = "SELECT count(*)
+              FROM managed_item m
+              JOIN app_member a ON a.dream=m.dream AND a.account=m.owner
+              JOIN live_record_size l ON l.traveler_id=m.owner AND l.dream_id=m.dream AND l.k=m.ledger
+              WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
+                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean))
+                AND ($7::uuid IS NULL OR m.id=$7)";
+            let stmt = t.prepare_cached(sql).await?;
+            let count: i64 = t
+                .query_one(
+                    &stmt,
+                    &[
+                        &ctx.app,
+                        &ctx.db,
+                        &s.table,
+                        &ctx.actor,
+                        &ctx.member,
+                        &share,
+                        &s.id,
+                    ],
+                )
+                .await?
+                .get(0);
+            return Ok(json!({"count": count}));
+        }
         let sql = format!("{VISIBLE} SELECT count(*), count(doc) FROM visible");
-        let r = t.query_one(&sql, args).await?;
+        let stmt = t.prepare_cached(&sql).await?;
+        let r = t.query_one(&stmt, args).await?;
         let count: i64 = r.get(0);
         if count != r.get::<_, i64>(1) {
             return Err(CORRUPT);
         }
-        return Ok(json!({"count":count}));
+        return Ok(json!({"count": count}));
     }
-    let unfiltered = !q.count
-        && joined.is_none()
-        && s.filter.as_object().is_some_and(|m| m.is_empty());
     let rows = if unfiltered {
         // Fast path: push ORDER BY m.id LIMIT (PAGE+1) BEFORE joining record_blob
         // and computing SHA-256 so large collections only hash the returned page.
@@ -424,4 +455,17 @@ pub(super) async fn dispatch(t: &Transaction<'_>, ctx: &Context<'_>, op: &Value)
         _ => return Err(BAD),
     };
     select(t, ctx, q).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfiltered_classifier_enables_fast_path_only_without_join_or_predicates() {
+        assert!(is_unfiltered(None, &json!({})));
+        assert!(!is_unfiltered(Some("tags"), &json!({})));
+        assert!(!is_unfiltered(None, &json!({"done": true})));
+        assert!(!is_unfiltered(None, &Value::Null));
+    }
 }

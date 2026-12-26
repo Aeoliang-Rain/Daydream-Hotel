@@ -245,6 +245,13 @@ async fn tick(s: &Hotel) -> Res<()> {
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
     t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
     t.execute("DELETE FROM cloud_manage_prompt WHERE expires<=clock_timestamp()", &[]).await?;
+    t.execute(
+        "UPDATE attachment a SET cancelled=true
+         WHERE a.committed IS NULL AND NOT a.cancelled AND a.expires<=now()
+           AND NOT EXISTS(SELECT 1 FROM attachment_chunk c WHERE c.file_id=a.id)",
+        &[],
+    )
+    .await?;
     mls::prune(&t).await?;
     history::capture(&t, true).await?;
     t.commit().await?;
@@ -501,6 +508,16 @@ async fn api(
     } else {
         None
     };
+    let predecoded_listing = if product == "studio" && cmd == "saveListing" {
+        listing::predecode_save(&s, subject, &v).await?
+    } else {
+        None
+    };
+    let mut file_stage = if product == "traveler" {
+        files::prestage(&s.pool, &s.volume, subject, cmd, &v).await
+    } else {
+        files::FileStage::default()
+    };
     let read_only = is_read_only_command(cmd, &v);
     let mut db = s.db().await?;
     let t = db.transaction().await?;
@@ -552,6 +569,7 @@ async fn api(
     let mut http_status = StatusCode::OK;
     let mut sync_plan: Option<privacy::SyncPullPlan> = None;
     let mut call_plan: Option<functions::CallPlan> = None;
+    let mut pending_fetch: Option<files::PendingFetch> = None;
     let mut wake_users: Vec<Uuid> = Vec::new();
     let push_wake_sub = if cmd == "pushInbox" && data["op"] == "wake" && data["waitMs"].is_u64() {
         Some(push::subscribe(uid))
@@ -738,7 +756,7 @@ async fn api(
  "editListing" if studio=>listing::details(&t,uid,true,data).await?,
  "saveListing" if studio=>{
    control::allowed(&t,uid,None,"publish").await?;
-   listing::save(&t,uid,data).await?
+   listing::save(&t,uid,data,predecoded_listing).await?
  },
  "report" if studio||product=="traveler"=>listing::report(&t,uid,data,studio).await?,
  "myReports"=>listing::queue(&t,uid,false).await?,
@@ -909,7 +927,7 @@ async fn api(
     http_status = status;
     payload
  },
- "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan,&mut call_plan,&mut wake_users).await {
+ "backgroundRun"|"notifications"|"network"|"studioContent"|"sealed"|"fileBegin"|"filePart"|"fileCommit"|"fileAbort"|"fileList"|"fileRead"|"fileDelete"|"open"|"read"|"write"|"delete"|"check"|"records"|"functionAccess"|"allowFunction"|"callFunction"|"startPrivacyRun"|"endPrivacyRun"|"privacyRead"|"cancelPrivacy"|"syncPull" if product=="traveler"=>match run_with_sync(&s,&t,uid,cmd,&v,&mut sync_plan,&mut call_plan,&mut file_stage,&mut pending_fetch,&mut wake_users).await {
     Ok(result)=>result,
     Err(fault) if peer::refusal(cmd,data,&fault)=>{
         t.rollback().await?;
@@ -992,6 +1010,12 @@ async fn api(
     if let Some(plan) = sync_plan {
         drop(db);
         return Ok(Json(privacy::sync_pull_finish(plan, &s.volume).await?).into_response());
+    }
+    if let Some(fetch) = pending_fetch {
+        drop(db);
+        return Ok(
+            Json(files::complete_fetch(&s.pool, &s.volume, fetch).await?).into_response(),
+        );
     }
     if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"setProtocol"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
         let dream_scope = if matches!(cmd, "publish" | "withdraw" | "restrictEdition" | "revoke") {
@@ -1271,9 +1295,24 @@ fn is_destructive_commit(op: &Value) -> bool {
 async fn run(s: &Hotel, t: &Transaction<'_>, uid: Uuid, cmd: &str, envelope: &Value) -> Res<Value> {
     let mut unused = None;
     let mut unused_call = None;
+    let mut unused_stage = files::FileStage::default();
+    let mut unused_fetch = None;
     let mut unused_wake = Vec::new();
-    run_with_sync(s, t, uid, cmd, envelope, &mut unused, &mut unused_call, &mut unused_wake).await
+    run_with_sync(
+        s,
+        t,
+        uid,
+        cmd,
+        envelope,
+        &mut unused,
+        &mut unused_call,
+        &mut unused_stage,
+        &mut unused_fetch,
+        &mut unused_wake,
+    )
+    .await
 }
+#[allow(clippy::too_many_arguments)]
 async fn run_with_sync(
     s: &Hotel,
     t: &Transaction<'_>,
@@ -1282,6 +1321,8 @@ async fn run_with_sync(
     envelope: &Value,
     sync_plan: &mut Option<privacy::SyncPullPlan>,
     call_plan: &mut Option<functions::CallPlan>,
+    file_stage: &mut files::FileStage,
+    pending_fetch: &mut Option<files::PendingFetch>,
     wake_users: &mut Vec<Uuid>,
 ) -> Res<Value> {
     let data = &envelope["data"];
@@ -1491,8 +1532,21 @@ async fn run_with_sync(
             if data["sealed"]["command"] == "vaultDelete" {
                 s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
             }
-            let result=secure::run(t,(s.instance,&s.volume), (uid,app,h,epoch), &data["sealed"], Some((&manifest,field(data,"source",64)?))).await?;
-            return Ok(json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":result}));
+            let mut inner_fetch = None;
+            let mut export_audit = None;
+            let result=secure::run(t,(s.instance,&s.volume), (uid,app,h,epoch), &data["sealed"], Some((&manifest,field(data,"source",64)?)), file_stage, &mut inner_fetch, &mut export_audit).await?;
+            let shell = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":result});
+            if let Some(plan) = inner_fetch {
+                *pending_fetch = Some(files::PendingFetch {
+                    plan,
+                    envelope: match export_audit {
+                        Some(detail) => files::FetchEnvelope::SecureExport { shell, uid, detail },
+                        None => files::FetchEnvelope::Run(shell),
+                    },
+                });
+                return Ok(Value::Null);
+            }
+            return Ok(shell);
         }
         if cmd == "syncPull" {
             *sync_plan = Some(
@@ -1524,6 +1578,9 @@ async fn run_with_sync(
                 envelope,
                 s.visits.cloud(envelope, uid, "traveler", false),
                 s.sync_key.as_ref(),
+                call_plan,
+                file_stage,
+                pending_fetch,
             )
             .await;
         }
@@ -1603,6 +1660,8 @@ async fn run_with_sync(
         if data["epoch"] != epoch {
             return Err(Fault(409, "DATA_GENERATION_CHANGED"));
         }
+        let mut inner_fetch = None;
+        let mut export_audit = None;
         if cmd == "sealed" {
             if data["sealed"]["command"] == "vaultDelete" {
                 s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
@@ -1613,13 +1672,25 @@ async fn run_with_sync(
                 (uid, app, h, epoch),
                 &data["sealed"],
                 None,
+                file_stage,
+                &mut inner_fetch,
+                &mut export_audit,
             )
             .await?;
         } else if cmd.starts_with("file") {
             if cmd == "fileDelete" {
                 s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
             }
-            value = files::execute(t, &s.volume, (uid,app,epoch), cmd, envelope).await?;
+            value = files::execute(
+                t,
+                &s.volume,
+                (uid, app, epoch),
+                cmd,
+                envelope,
+                file_stage,
+                &mut inner_fetch,
+            )
+            .await?;
         } else {
             if cmd == "delete" {
                 s.visits.require_permission(envelope, uid, "traveler", "destructiveDelete", false)?;
@@ -1639,6 +1710,17 @@ async fn run_with_sync(
                 return Err(Fault(403, reason));
             }
             value = history::record(t, uid, app, cmd, data).await?;
+        }
+        if let Some(plan) = inner_fetch {
+            let shell = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":Value::Null});
+            *pending_fetch = Some(files::PendingFetch {
+                plan,
+                envelope: match export_audit {
+                    Some(detail) => files::FetchEnvelope::SecureExport { shell, uid, detail },
+                    None => files::FetchEnvelope::Run(shell),
+                },
+            });
+            return Ok(Value::Null);
         }
     }
     let mut response = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":value});

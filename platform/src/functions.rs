@@ -246,6 +246,7 @@ async fn meter(t: &Transaction<'_>, uid: Uuid, app: Uuid, operation: &str, limit
 
 pub(crate) enum CallPlan {
     ExecuteFunction(Box<PreparedFunction>),
+    ExecuteReadOwn(Box<own::PreparedReadOwn>),
     ExecuteConnector(Box<connector::PreparedConnector>),
     SettlePending(Value),
 }
@@ -565,8 +566,48 @@ pub(super) async fn recheck_phase3_authz(
     crate::hotel::recheck_execution_legal(t, uid, app, package).await
 }
 
-/// Phase 2 & 3 of `callFunction`: executes WASM and any outbound connector I/O
-/// completely outside any PostgreSQL connection, then finalizes via a short CAS tx.
+/// Shared Phase-3 transaction opener for all out-of-transaction WASM execution
+/// paths (`callFunction`, `readOwn`, and paid connectors).
+/// Acquires locks strictly in global lock order (`traveler FOR SHARE` ->
+/// `control::lock(false)` -> `pg_advisory_xact_lock_shared(208001)`), verifies
+/// `epoch`, `function_policy.enabled`, and live edition/grants/legal status.
+async fn begin_phase3_tx<'a>(
+    db: &'a mut deadpool_postgres::Object,
+    uid: Uuid,
+    app: Uuid,
+    epoch: i64,
+    package: &str,
+    manifest: &Value,
+    disabled_fault: Fault,
+) -> Res<(Transaction<'a>, Policy)> {
+    let t = db.transaction().await?;
+    t.query_opt(
+        "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
+        &[&uid],
+    )
+    .await?
+    .ok_or(DENIED)?;
+    control::lock(&t, false).await?;
+    t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+        .await?;
+    let cur_epoch: i64 = t
+        .query_one("SELECT epoch FROM hotel_instance", &[])
+        .await?
+        .get(0);
+    if cur_epoch != epoch {
+        return Err(Fault(409, "DATA_GENERATION_CHANGED"));
+    }
+    let p = settings(&t).await?;
+    if !p.enabled {
+        return Err(disabled_fault);
+    }
+    recheck_phase3_authz(&t, uid, app, package, manifest).await?;
+    Ok((t, p))
+}
+
+/// Phase 2 & 3 of `callFunction` and `readOwn`: executes WASM and any outbound
+/// connector I/O completely outside any PostgreSQL connection, then finalizes
+/// via a short CAS/audit transaction.
 pub(crate) async fn complete_call(
     pool: &deadpool_postgres::Pool,
     scope: (Uuid, Uuid, Option<&[u8]>),
@@ -575,6 +616,7 @@ pub(crate) async fn complete_call(
 ) -> Res<Value> {
     match plan {
         CallPlan::SettlePending(pending) => connector::settle(pool, scope, data, pending).await,
+        CallPlan::ExecuteReadOwn(prep) => own::complete(pool, *prep).await,
         CallPlan::ExecuteConnector(prep) => {
             connector::execute_and_settle(pool, scope.2, data, *prep).await
         }
@@ -583,31 +625,16 @@ pub(crate) async fn complete_call(
                 let (raw_value, fuel) =
                     engine::execute(&prep.manifest, &prep.action, prep.envelope.clone()).await?;
                 let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-                let t = db.transaction().await?;
-                // Acquire traveler FOR SHARE before advisory locks 208002/208001
-                // to preserve the global lock order (enrollment::actor -> control::lock -> 208001)
-                // and prevent deadlocks when FK inserts lock traveler FOR KEY SHARE.
-                t.query_opt(
-                    "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
-                    &[&prep.uid],
+                let (t, _) = begin_phase3_tx(
+                    &mut db,
+                    prep.uid,
+                    prep.app,
+                    prep.epoch,
+                    &prep.package,
+                    &prep.manifest,
+                    Fault(403, "FUNCTION_DISABLED"),
                 )
-                .await?
-                .ok_or(DENIED)?;
-                control::lock(&t, false).await?;
-                t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-                    .await?;
-                let cur_epoch: i64 = t
-                    .query_one("SELECT epoch FROM hotel_instance", &[])
-                    .await?
-                    .get(0);
-                if cur_epoch != prep.epoch {
-                    return Err(Fault(409, "DATA_GENERATION_CHANGED"));
-                }
-                let p = settings(&t).await?;
-                if !p.enabled {
-                    return Err(Fault(403, "FUNCTION_DISABLED"));
-                }
-                recheck_phase3_authz(&t, prep.uid, prep.app, &prep.package, &prep.manifest).await?;
+                .await?;
                 let grant_ok = t
                     .query_opt(
                         "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",

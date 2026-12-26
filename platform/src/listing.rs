@@ -1,5 +1,5 @@
 //! Storefront metadata is never a source of executable code, release policy or identity.
-use super::{Fault, Res, Transaction, Uuid, Value, field, id, json, list};
+use super::{Fault, Hotel, Res, Transaction, Uuid, Value, control, field, id, json, legal, list};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageEncoder, ImageFormat};
 use tokio::sync::Semaphore;
@@ -114,7 +114,106 @@ pub(super) async fn details(
     }
     Ok(page)
 }
-pub(super) async fn save(t: &Transaction<'_>, uid: Uuid, data: &Value) -> Res<Value> {
+pub(super) struct PredecodedListing {
+    dream: Uuid,
+    expected: i64,
+    icon: String,
+    images: Vec<Value>,
+}
+
+async fn decode_pictures(data: &Value) -> Res<(String, Vec<Value>)> {
+    let permit = DECODERS.try_acquire().map_err(|_| Fault(429, "BUSY"))?;
+    let raw = json!({"icon": data["icon"], "images": data["images"]});
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        pictures(raw)
+    })
+    .await
+    .map_err(|_| INVALID)?
+}
+
+/// Decodes and re-encodes listing icon + screenshots completely OUTSIDE the
+/// write DB transaction so up to 7 3072x3072 image decodes never pin PostgreSQL
+/// pool connections or `dream FOR UPDATE` row locks.
+/// Verifies creator/legal/publish/ownership/revision before acquiring `DECODERS`
+/// so unauthorized callers never burn CPU or get pre-authz oracles.
+pub(super) async fn predecode_save(
+    s: &Hotel,
+    subject: &str,
+    envelope: &Value,
+) -> Res<Option<PredecodedListing>> {
+    let data = &envelope["data"];
+    let Ok(dream) = id(data, "dream") else {
+        return Ok(None);
+    };
+    let Some(expected) = data["revision"].as_i64() else {
+        return Ok(None);
+    };
+    if text(data, "title", 90).is_err()
+        || text(data, "summary", 500).is_err()
+        || text(data, "category", 48).is_err()
+        || text(data, "creator", 100).is_err()
+        || text(data, "description", 12000).is_err()
+        || match data["group"].as_str() {
+            None | Some("") => false,
+            Some(_) => text(data, "group", 60).is_err(),
+        }
+    {
+        return Ok(None);
+    }
+    let mut db = s.db().await?;
+    let t = db.transaction().await?;
+    let Some(user_row) = t
+        .query_opt(
+            "SELECT id, operator FROM traveler WHERE subject=$1 AND enabled AND creator",
+            &[&subject],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let uid: Uuid = user_row.get(0);
+    let operator: bool = user_row.get(1);
+    if legal::gate(&t, uid, operator, envelope, "saveListing")
+        .await
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if control::allowed(&t, uid, None, "publish").await.is_err() {
+        return Ok(None);
+    }
+    let Some(row) = t
+        .query_opt(
+            "SELECT coalesce(l.revision, 0)
+             FROM dream d LEFT JOIN listing_details l ON l.dream=d.id
+             WHERE d.id=$1 AND d.owner_id=$2",
+            &[&dream, &uid],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if row.get::<_, i64>(0) != expected {
+        return Ok(None);
+    }
+    drop(t);
+    drop(db);
+    let (icon, images) = decode_pictures(data).await?;
+    Ok(Some(PredecodedListing {
+        dream,
+        expected,
+        icon,
+        images,
+    }))
+}
+
+pub(super) async fn save(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    data: &Value,
+    predecoded: Option<PredecodedListing>,
+) -> Res<Value> {
     let dream = id(data, "dream")?;
     let expected = data["revision"].as_i64().ok_or(INVALID)?;
     let title = text(data, "title", 90)?;
@@ -141,14 +240,10 @@ pub(super) async fn save(t: &Transaction<'_>, uid: Uuid, data: &Value) -> Res<Va
     if before != expected {
         return Err(STALE);
     }
-    let permit = DECODERS.try_acquire().map_err(|_| Fault(429, "BUSY"))?;
-    let raw = json!({"icon":data["icon"],"images":data["images"]});
-    let (icon, images) = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        pictures(raw)
-    })
-    .await
-    .map_err(|_| INVALID)??;
+    let (icon, images) = match predecoded {
+        Some(pre) if pre.dream == dream && pre.expected == expected => (pre.icon, pre.images),
+        _ => decode_pictures(data).await?,
+    };
     body["images"] = json!(images);
     if body.to_string().len() > 900_000 {
         return Err(INVALID);
@@ -339,4 +434,42 @@ pub(super) async fn decide(t: &Transaction<'_>, uid: Uuid, data: &Value) -> Res<
     )
     .await?;
     Ok(json!({"resolved":true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pictures_reencodes_valid_png_and_rejects_svg_or_invalid_headers() {
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[255u8, 0, 128, 255], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let data_url = format!("data:image/png;base64,{}", STANDARD.encode(&png));
+        let (icon, imgs) = pictures(json!({
+            "icon": data_url,
+            "images": [{"src": data_url, "alt": "preview"}]
+        }))
+        .unwrap();
+        assert!(icon.starts_with("data:image/png;base64,"));
+        assert_eq!(imgs.len(), 1);
+        assert!(imgs[0]["src"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+
+        // SVG and external links must always be rejected.
+        assert!(
+            pictures(json!({
+                "icon": "data:image/svg+xml;base64,PHN2Zy8+",
+                "images": []
+            }))
+            .is_err()
+        );
+        assert!(
+            pictures(json!({
+                "icon": "",
+                "images": [{"src": "https://evil.example/a.png", "alt": "bad"}]
+            }))
+            .is_err()
+        );
+    }
 }

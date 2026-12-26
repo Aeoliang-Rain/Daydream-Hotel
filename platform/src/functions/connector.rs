@@ -527,16 +527,16 @@ pub(super) async fn execute_and_settle(
     }
     let pending_result = {
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-        let t = db.transaction().await?;
-        t.query_opt(
-            "SELECT id FROM traveler WHERE id=$1 AND enabled FOR SHARE",
-            &[&prep.uid],
+        let (t, _) = super::begin_phase3_tx(
+            &mut db,
+            prep.uid,
+            prep.app,
+            prep.epoch,
+            &prep.package,
+            &prep.manifest,
+            BLOCKED,
         )
-        .await?
-        .ok_or(DENIED)?;
-        control::lock(&t, false).await?;
-        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
-            .await?;
+        .await?;
         let cur_rev: i64 = t
             .query_one("SELECT policy_revision FROM hotel_instance", &[])
             .await?
@@ -544,18 +544,6 @@ pub(super) async fn execute_and_settle(
         if cur_rev != prep.policy_revision {
             return Err(Fault(409, "POLICY_CHANGED"));
         }
-        let p = settings(&t).await?;
-        if !p.enabled {
-            return Err(BLOCKED);
-        }
-        let epoch: i64 = t
-            .query_one("SELECT epoch FROM hotel_instance", &[])
-            .await?
-            .get(0);
-        if epoch != prep.epoch {
-            return Err(Fault(409, "DATA_GENERATION_CHANGED"));
-        }
-        super::recheck_phase3_authz(&t, prep.uid, prep.app, &prep.package, &prep.manifest).await?;
         if let Some(row) = t
             .query_opt(
                 "SELECT id,state,fingerprint,result FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",

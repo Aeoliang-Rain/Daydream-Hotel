@@ -301,6 +301,74 @@ pub(super) fn convert(r: &mut Record, steps: &Value) -> Res<()> {
     r.check()
 }
 #[derive(Default)]
+pub(super) struct DatasetSummary {
+    pub revision: i64,
+    pub schema: i32,
+    pub source: String,
+    pub records: usize,
+    pub files: usize,
+    pub bytes: usize,
+    pub fields: BTreeSet<String>,
+}
+impl DatasetSummary {
+    /// Loads studio dataset metadata (`@content/root`, `@content/row/%`, `@content/file/%`)
+    /// without fetching `@content/part/%` binary chunks or Base64-encoding up to 32 MiB.
+    pub async fn load(t: &Transaction<'_>, a: &Access) -> Res<Self> {
+        let mut summary = Self {
+            schema: 1,
+            ..Self::default()
+        };
+        let rows = t
+            .query(
+                "WITH item AS (
+                    SELECT DISTINCT ON(k) k, digest
+                    FROM journal
+                    WHERE traveler_id=$1 AND dream_id=$2
+                      AND k LIKE '@content/%' AND k NOT LIKE '@content/part/%'
+                    ORDER BY k, change_id DESC
+                )
+                SELECT k, digest, payload, replica
+                FROM item JOIN record_blob USING(digest)
+                ORDER BY k",
+                &[&a.owner, &a.app],
+            )
+            .await?;
+        for r in rows {
+            let path: &str = r.get(0);
+            let bytes = verified(&r)?;
+            summary.apply_entry(path, &bytes)?;
+        }
+        Ok(summary)
+    }
+
+    fn apply_entry(&mut self, path: &str, bytes: &[u8]) -> Res<()> {
+        if path == "@content/root" {
+            let meta: Value = serde_json::from_slice(bytes).map_err(|_| CORRUPT)?;
+            self.revision = meta["revision"].as_i64().ok_or(CORRUPT)?;
+            self.schema = meta["schema"].as_i64().ok_or(CORRUPT)? as i32;
+            self.source = meta["source"].as_str().ok_or(CORRUPT)?.to_owned();
+        } else if let Some(k) = path.strip_prefix("@content/row/") {
+            let rec: Record = serde_json::from_slice(bytes).map_err(|_| CORRUPT)?;
+            if rec.member.is_some() || rec.id != k {
+                return Err(CORRUPT);
+            }
+            self.records += 1;
+            self.bytes += serde_json::to_vec(&rec).map_err(|_| CORRUPT)?.len();
+            for field in rec.data.keys() {
+                self.fields.insert(field.clone());
+            }
+        } else if let Some(k) = path.strip_prefix("@content/file/") {
+            let file: Attachment = serde_json::from_slice(bytes).map_err(|_| CORRUPT)?;
+            if file.id != k {
+                return Err(CORRUPT);
+            }
+            self.files += 1;
+            self.bytes += file.bytes;
+        }
+        Ok(())
+    }
+}
+#[derive(Default)]
 pub(super) struct Dataset {
     pub revision: i64,
     pub schema: i32,
@@ -392,5 +460,64 @@ impl Dataset {
             manifest: Some(manifest),
         })
         .map_err(|_| BAD)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dataset_summary_matches_full_dataset_counts_bytes_and_fields_without_parts() {
+        let mut rec = Record {
+            id: "r1".into(),
+            data: BTreeMap::new(),
+            files: vec!["f1".into()],
+            member: None,
+        };
+        rec.data.insert("title".into(), json!("Chapter 1"));
+        rec.data.insert("score".into(), json!(42));
+        let att = Attachment {
+            id: "f1".into(),
+            name: "cover.png".into(),
+            kind: "image/png".into(),
+            bytes: 123_456,
+            sha256: "a".repeat(64),
+            content: String::new(),
+            thumbnail: None,
+        };
+        let mut full = Dataset {
+            revision: 7,
+            schema: 3,
+            source: "book-import".into(),
+            records: BTreeMap::new(),
+            files: BTreeMap::new(),
+        };
+        full.records.insert(rec.id.clone(), rec.clone());
+        full.files.insert(att.id.clone(), att.clone());
+
+        let mut summary = DatasetSummary {
+            schema: 1,
+            ..DatasetSummary::default()
+        };
+        let root_bytes =
+            serde_json::to_vec(&json!({"revision": 7, "schema": 3, "source": "book-import"}))
+                .unwrap();
+        let rec_bytes = serde_json::to_vec(&rec).unwrap();
+        let file_bytes = serde_json::to_vec(&att).unwrap();
+        summary.apply_entry("@content/root", &root_bytes).unwrap();
+        summary.apply_entry("@content/row/r1", &rec_bytes).unwrap();
+        summary.apply_entry("@content/file/f1", &file_bytes).unwrap();
+        // Part entries are ignored even if accidentally passed.
+        summary.apply_entry("@content/part/f1/0", b"raw-binary").unwrap();
+
+        assert_eq!(summary.revision, full.revision);
+        assert_eq!(summary.schema, full.schema);
+        assert_eq!(summary.source, full.source);
+        assert_eq!(summary.records, full.records.len());
+        assert_eq!(summary.files, full.files.len());
+        assert_eq!(summary.bytes, full.bytes());
+        let expected_fields: BTreeSet<String> = full.fields().into_iter().cloned().collect();
+        assert_eq!(summary.fields, expected_fields);
     }
 }

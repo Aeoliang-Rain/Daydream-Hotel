@@ -96,6 +96,7 @@ pub(crate) async fn read_head(
     Ok(t.query_opt("SELECT digest FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND k=$3 ORDER BY change_id DESC LIMIT 1", &[&owner,&app,&ledger]).await?.and_then(|row|row.get(0)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     t: &Transaction<'_>,
     disk: &Volume,
@@ -103,6 +104,8 @@ pub(crate) async fn run(
     object: Uuid,
     db: &Value,
     op: &Value,
+    stage: &mut files::FileStage,
+    fetch_plan: &mut Option<files::FetchPlan>,
 ) -> Res<Value> {
     let command = op["command"].as_str().ok_or(INVALID)?;
     let folder = db["kind"] == "folder";
@@ -116,7 +119,18 @@ pub(crate) async fn run(
         {
             return Err(INVALID);
         }
-        return files::folder(t, disk, (actor, app, epoch), object, true, op, None).await;
+        return files::folder(
+            t,
+            disk,
+            (actor, app, epoch),
+            object,
+            true,
+            op,
+            None,
+            stage,
+            fetch_plan,
+        )
+        .await;
     }
     let owner = if op["ownerMember"].is_null() {
         actor
@@ -162,7 +176,7 @@ pub(crate) async fn run(
         );
     }
     if command == "vaultPut" {
-        return ctx.put(t, disk, op, rev, latest).await;
+        return ctx.put(t, disk, op, rev, latest, stage).await;
     }
     let current = latest.ok_or(ABSENT)?;
     if command == "vaultManage" {
@@ -177,7 +191,7 @@ pub(crate) async fn run(
     }
     let version = ctx.version(t, op, current).await?;
     if command == "vaultGet" {
-        return ctx.read(t, disk, &version, op).await;
+        return ctx.read(t, &version, op, fetch_plan).await;
     }
     let target = if op["member"].is_null() {
         owner
@@ -252,6 +266,7 @@ impl Object<'_> {
         op: &Value,
         rev: i64,
         latest: Option<Uuid>,
+        stage: &mut files::FileStage,
     ) -> Res<Value> {
         let p = packet(&op["packet"])?;
         let b = &p.body;
@@ -297,6 +312,7 @@ impl Object<'_> {
                 self.object,
                 file,
                 s.checksum.as_deref().ok_or(INVALID)?,
+                stage,
             )
             .await?;
         }
@@ -368,9 +384,9 @@ impl Object<'_> {
     async fn read(
         &self,
         t: &Transaction<'_>,
-        disk: &Volume,
         v: &Version,
         op: &Value,
+        fetch_plan: &mut Option<files::FetchPlan>,
     ) -> Res<Value> {
         let admission = self.authorize(t, self.actor, v).await?;
         let b = &v.value.body;
@@ -397,18 +413,18 @@ impl Object<'_> {
         grant.verify(b, &issuer, &peer).map_err(|_| INTEGRITY)?;
         if !op["part"].is_null() {
             let file = uuid(b.scope.file.as_deref().ok_or(INVALID)?)?;
-            let part = files::fetch(
+            let plan = files::plan_fetch(
                 t,
-                disk,
                 self.owner,
                 self.app,
                 &json!({"id":file,"part":op["part"]}),
             )
             .await?;
-            if part["checksum"] != json!(&b.scope.checksum) {
+            if json!(plan.expected_checksum()) != json!(&b.scope.checksum) {
                 return Err(INTEGRITY);
             }
-            return Ok(part);
+            *fetch_plan = Some(plan);
+            return Ok(Value::Null);
         }
         Ok(
             json!({"owner":self.owner,"counter":v.acl_revision.to_string(),"delivery":{"body":b,"author":author,"issuer":issuer,"grant":grant}}),

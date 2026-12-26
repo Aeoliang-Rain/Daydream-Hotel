@@ -4,11 +4,99 @@ use crate::{
     volume::{CHUNK, Volume},
 };
 use base64::engine::general_purpose::STANDARD;
+use deadpool_postgres::Transaction;
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-use deadpool_postgres::Transaction;
 use tokio_postgres::Row;
 use uuid::Uuid;
+
+/// Pre-transaction disk/S3/image/parity results staged outside PostgreSQL
+/// transactions so heavy I/O and CPU work never pin DB connections or locks.
+#[derive(Default)]
+pub(crate) struct FileStage {
+    volume_status: Option<Res<Option<(u64, u64)>>>,
+    part: Option<PreparedPart>,
+    publish: Option<PreparedPublish>,
+}
+
+struct PreparedPart {
+    file: Uuid,
+    part: i32,
+    hash: String,
+    base_key: String,
+    object_key: String,
+    bytes_len: i32,
+    put_result: Res<()>,
+}
+
+struct PreparedThumb {
+    hash: String,
+    base_key: String,
+    object_key: String,
+    bytes_len: i32,
+}
+
+struct PreparedPublishData {
+    thumb: Option<PreparedThumb>,
+    stripes: Vec<protection::ComputedStripe>,
+}
+
+struct PreparedPublish {
+    file: Uuid,
+    user: Uuid,
+    app: Uuid,
+    data_chunks: Vec<(i32, String, String, i32)>,
+    outcome: Res<PreparedPublishData>,
+}
+
+pub(crate) enum FetchPlan {
+    Cached(Value),
+    SingleChunk {
+        object_key: String,
+        hash: String,
+        checksum: String,
+        kind: String,
+        bytes: i32,
+    },
+    Preview {
+        file: Uuid,
+        kind: String,
+        bytes: i32,
+        expected: String,
+        pending_reserved: u64,
+        thumb: Option<(String, String)>,
+        chunks: Vec<(String, String)>,
+    },
+}
+
+impl FetchPlan {
+    pub(crate) fn expected_checksum(&self) -> &str {
+        match self {
+            Self::Cached(v) => v["checksum"].as_str().unwrap_or_default(),
+            Self::SingleChunk { checksum, .. } => checksum,
+            Self::Preview { expected, .. } => expected,
+        }
+    }
+}
+
+pub(crate) enum FetchEnvelope {
+    Run(Value),
+    Privacy {
+        security: Option<Value>,
+        sync_key: Option<Value>,
+    },
+    SecureExport {
+        shell: Value,
+        uid: Uuid,
+        detail: Value,
+    },
+}
+
+pub(crate) struct PendingFetch {
+    pub(crate) plan: FetchPlan,
+    pub(crate) envelope: FetchEnvelope,
+}
 const BAD: Fault = Fault(400, "INVALID_FILE");
 const MISSING: Fault = Fault(404, "FILE_NOT_FOUND");
 const DENY: Fault = Fault(403, "DENIED");
@@ -110,6 +198,7 @@ async fn put(
     k: &str,
     h: &str,
     b: Vec<u8>,
+    stage: &mut FileStage,
 ) -> Res<()> {
     let bytes = b.len() as i32;
     if let Some(row) = t
@@ -128,11 +217,23 @@ async fn put(
     )
     .await?;
     let current = reclamation::generation(t, k).await?;
-    let k = current.as_str();
-    disk.put(k, h, b).await?;
+    let staged = stage.part.take();
+    let matched_stage = staged.filter(|p| {
+        p.file == file
+            && p.part == part
+            && p.hash == h
+            && p.base_key == k
+            && p.object_key == current
+            && p.bytes_len == bytes
+    });
+    if let Some(pre) = matched_stage {
+        pre.put_result?;
+    } else {
+        disk.put(&current, h, b).await?;
+    }
     t.execute(
         "INSERT INTO attachment_chunk VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
-        &[&file, &part, &h, &k, &bytes],
+        &[&file, &part, &h, &current, &bytes],
     )
     .await?;
     Ok(())
@@ -144,6 +245,7 @@ async fn begin(
     app: Uuid,
     v: &Value,
     epoch: i64,
+    stage: &mut FileStage,
 ) -> Res<Value> {
     let request = id(v, "request")?;
     let bytes = v["bytes"]
@@ -193,17 +295,19 @@ async fn begin(
  return Ok(json!({"id":file,"received":received,"committed":done}))
  }
     control::check_upload(t, user, app, bytes).await?;
+    let vol_status = match stage.volume_status.take() {
+        Some(res) => res?,
+        None => disk.status().await?,
+    };
     if disk.kind() == "local" {
         t.execute("SELECT pg_advisory_xact_lock(208004)", &[])
             .await?;
         let in_flight = reclamation::reserved(t).await?;
-        if disk.status().await?.is_some_and(|(free, reserve)| {
+        if vol_status.is_some_and(|(free, reserve)| {
             free.saturating_sub(reserve).saturating_sub(in_flight) < bytes as u64
         }) {
             return Err(FULL);
         }
-    } else {
-        disk.status().await?;
     }
     if control::limits(t, user, app, true)
         .await?
@@ -216,7 +320,12 @@ async fn begin(
     let file:Uuid=t.query_one("INSERT INTO attachment(traveler_id,dream_id,request_id,bytes,kind,name,record_key,epoch,expected) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",&[&user,&app,&request,&bytes,&kind,&name,&record,&epoch,&expected]).await?.get(0);
     Ok(json!({"id":file,"committed":false,"received":[]}))
 }
-async fn render(disk: &Volume, chunks: &[Row], kind: &str, edge: u32) -> Res<Vec<u8>> {
+async fn render_chunks(
+    disk: &Volume,
+    chunks: &[(String, String)],
+    kind: &str,
+    edge: u32,
+) -> Res<Vec<u8>> {
     static JOBS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let slot = JOBS.try_acquire().map_err(|_| Fault(429, "PREVIEW_BUSY"))?;
     let format = image::ImageFormat::from_mime_type(kind)
@@ -225,9 +334,27 @@ async fn render(disk: &Volume, chunks: &[Row], kind: &str, edge: u32) -> Res<Vec
     if chunks.len() > 32 {
         return Err(BAD);
     }
+    let loaded: Vec<Res<(usize, Vec<u8>)>> = stream::iter(
+        chunks
+            .to_vec()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (h, k))| async move {
+                let bytes = disk.read(&k, &h).await?;
+                Ok((i, bytes))
+            }),
+    )
+    .buffer_unordered(4)
+    .collect()
+    .await;
+    let mut ordered = Vec::with_capacity(loaded.len());
+    for item in loaded {
+        ordered.push(item?);
+    }
+    ordered.sort_unstable_by_key(|(i, _)| *i);
     let mut buf = Vec::new();
-    for c in chunks {
-        buf.extend(disk.read(c.get(2), c.get(1)).await?)
+    for (_, part) in ordered {
+        buf.extend(part);
     }
     tokio::task::spawn_blocking(move || {
         let _guard = slot;
@@ -307,12 +434,11 @@ fn preview_mode(free: u64, pending: u64, reserve: u64, warning: u64) -> PreviewM
     }
 }
 
-async fn preview_capacity(t: &Transaction<'_>, disk: &Volume) -> Res<PreviewMode> {
+async fn preview_capacity_out_of_tx(disk: &Volume, pending: u64) -> Res<PreviewMode> {
     let Some((free, reserve)) = disk.status().await? else {
         // Unknown S3 quota does not imply exhaustion. This is a RAM-only cache.
         return Ok(PreviewMode::Cache);
     };
-    let pending = reclamation::reserved(t).await?;
     Ok(preview_mode(
         free,
         pending,
@@ -363,36 +489,14 @@ async fn preview_cached(file: Uuid) -> Option<Vec<u8>> {
     }
     None
 }
-async fn preview(
+/// Phase 1 of `fileRead`: validates attachment visibility and collects chunk
+/// coordinates inside the DB transaction with ZERO disk/S3/image I/O.
+pub(super) async fn plan_fetch(
     t: &Transaction<'_>,
-    disk: &Volume,
-    file: Uuid,
-    chunks: &[Row],
-    kind: &str,
-    mode: PreviewMode,
-) -> Res<Vec<u8>> {
-    if let Some(hit) = preview_cached(file).await {
-        return Ok(hit);
-    }
-    // Render completely outside the preview slot mutex so slow image decoding
-    // never blocks other files sharing the slot or admin cache purges.
-    let bytes = render(disk, chunks, kind, 1280).await?;
-    GENERATED.fetch_add(1, Ordering::Relaxed);
-    if mode == PreviewMode::Cache && preview_capacity(t, disk).await? == PreviewMode::Cache {
-        let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
-            .lock()
-            .await;
-        set_preview_slot(&mut slot, Some((file, bytes.clone())));
-    }
-    Ok(bytes)
-}
-pub(super) async fn fetch(
-    t: &Transaction<'_>,
-    disk: &Volume,
     user: Uuid,
     app: Uuid,
     v: &Value,
-) -> Res<Value> {
+) -> Res<FetchPlan> {
     let file = id(v, "id")?;
     let row=t.query_opt("SELECT kind,bytes,record_key,expected FROM visible_attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3",&[&file,&user,&app]).await?.ok_or(MISSING)?;
     if let Some(k) = row.get::<_, Option<&str>>(2)
@@ -400,47 +504,482 @@ pub(super) async fn fetch(
     {
         return Err(MISSING);
     }
-    let kind: &str = row.get(0);
+    let kind: String = row.get(0);
+    let bytes: i32 = row.get(1);
+    let expected: String = row.get(3);
     let variant = v["variant"].as_str().unwrap_or("original");
-    if variant == "preview" && kind.starts_with("image/")
-        && let Some(bytes) = preview_cached(file).await
+    if variant == "preview"
+        && kind.starts_with("image/")
+        && let Some(cached) = preview_cached(file).await
     {
-        return Ok(json!({
-            "data": STANDARD.encode(&bytes),
-            "checksum": row.get::<_, &str>(3),
-            "sha256": digest(&bytes),
+        return Ok(FetchPlan::Cached(json!({
+            "data": STANDARD.encode(&cached),
+            "checksum": expected,
+            "sha256": digest(&cached),
             "kind": "image/jpeg",
-            "bytes": row.get::<_, i32>(1),
-        }));
+            "bytes": bytes,
+        })));
     }
-    let (part, mode) = match variant {
-        "original" => (index(v)?, None),
-        "thumbnail" => (-1, None),
-        "preview" if kind.starts_with("image/") => match preview_capacity(t, disk).await? {
-            PreviewMode::Thumbnail => (-1, None),
-            mode => (-2, Some(mode)),
-        },
-        _ => return Err(BAD),
-    };
-    let bytes = if let Some(mode) = mode {
-        let pieces = parts(t, file).await?;
-        if sum(&pieces) != row.get::<_, &str>(3) {
-            return Err(CORRUPT);
+    match variant {
+        "original" => {
+            let part = index(v)?;
+            let chunk = t
+                .query_opt(
+                    "SELECT hash,object_key FROM attachment_chunk WHERE file_id=$1 AND part=$2",
+                    &[&file, &part],
+                )
+                .await?
+                .ok_or(MISSING)?;
+            Ok(FetchPlan::SingleChunk {
+                hash: chunk.get(0),
+                object_key: chunk.get(1),
+                checksum: expected,
+                kind,
+                bytes,
+            })
         }
-        preview(t, disk, file, &pieces, kind, mode).await?
-    } else {
-        let chunk = t
-            .query_opt(
-                "SELECT hash,object_key FROM attachment_chunk WHERE file_id=$1 AND part=$2",
-                &[&file, &part],
+        "thumbnail" => {
+            let chunk = t
+                .query_opt(
+                    "SELECT hash,object_key FROM attachment_chunk WHERE file_id=$1 AND part=-1",
+                    &[&file],
+                )
+                .await?
+                .ok_or(MISSING)?;
+            Ok(FetchPlan::SingleChunk {
+                hash: chunk.get(0),
+                object_key: chunk.get(1),
+                checksum: expected,
+                kind: "image/jpeg".to_owned(),
+                bytes,
+            })
+        }
+        "preview" if kind.starts_with("image/") => {
+            let pending_reserved = reclamation::reserved(t).await?;
+            let thumb = t
+                .query_opt(
+                    "SELECT hash,object_key FROM attachment_chunk WHERE file_id=$1 AND part=-1",
+                    &[&file],
+                )
+                .await?
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)));
+            let pieces = parts(t, file).await?;
+            if sum(&pieces) != expected {
+                return Err(CORRUPT);
+            }
+            let chunks = pieces
+                .into_iter()
+                .map(|r| (r.get::<_, String>(1), r.get::<_, String>(2)))
+                .collect();
+            Ok(FetchPlan::Preview {
+                file,
+                kind,
+                bytes,
+                expected,
+                pending_reserved,
+                thumb,
+                chunks,
+            })
+        }
+        _ => Err(BAD),
+    }
+}
+
+/// Phase 2 of `fileRead`: performs disk/S3 reads and preview image decoding
+/// completely outside any PostgreSQL transaction.
+pub(crate) async fn finish_fetch(plan: FetchPlan, disk: &Volume) -> Res<Value> {
+    match plan {
+        FetchPlan::Cached(v) => Ok(v),
+        FetchPlan::SingleChunk {
+            object_key,
+            hash,
+            checksum,
+            kind,
+            bytes,
+        } => {
+            let data = disk.read(&object_key, &hash).await?;
+            Ok(json!({
+                "data": STANDARD.encode(&data),
+                "checksum": checksum,
+                "sha256": digest(&data),
+                "kind": kind,
+                "bytes": bytes,
+            }))
+        }
+        FetchPlan::Preview {
+            file,
+            kind,
+            bytes,
+            expected,
+            pending_reserved,
+            thumb,
+            chunks,
+        } => {
+            if let Some(hit) = preview_cached(file).await {
+                return Ok(json!({
+                    "data": STANDARD.encode(&hit),
+                    "checksum": expected,
+                    "sha256": digest(&hit),
+                    "kind": "image/jpeg",
+                    "bytes": bytes,
+                }));
+            }
+            let mode = preview_capacity_out_of_tx(disk, pending_reserved).await?;
+            let data = if mode == PreviewMode::Thumbnail {
+                let (h, k) = thumb.ok_or(MISSING)?;
+                disk.read(&k, &h).await?
+            } else {
+                let rendered = render_chunks(disk, &chunks, &kind, 1280).await?;
+                GENERATED.fetch_add(1, Ordering::Relaxed);
+                if mode == PreviewMode::Cache
+                    && preview_capacity_out_of_tx(disk, pending_reserved).await?
+                        == PreviewMode::Cache
+                {
+                    let mut slot = PREVIEWS[file.as_bytes()[0] as usize % PREVIEWS.len()]
+                        .lock()
+                        .await;
+                    set_preview_slot(&mut slot, Some((file, rendered.clone())));
+                }
+                rendered
+            };
+            Ok(json!({
+                "data": STANDARD.encode(&data),
+                "checksum": expected,
+                "sha256": digest(&data),
+                "kind": "image/jpeg",
+                "bytes": bytes,
+            }))
+        }
+    }
+}
+
+pub(crate) async fn complete_fetch(
+    pool: &deadpool_postgres::Pool,
+    disk: &Volume,
+    pending: PendingFetch,
+) -> Res<Value> {
+    let value = finish_fetch(pending.plan, disk).await?;
+    match pending.envelope {
+        FetchEnvelope::Run(mut shell) => {
+            shell["result"] = value;
+            Ok(shell)
+        }
+        FetchEnvelope::Privacy { security, sync_key } => {
+            let mut out = json!({"state": "approved", "value": value});
+            if let Some(sec) = security {
+                out["security"] = sec;
+            }
+            if let Some(sk) = sync_key {
+                out["syncKey"] = sk;
+            }
+            Ok(out)
+        }
+        FetchEnvelope::SecureExport {
+            mut shell,
+            uid,
+            detail,
+        } => {
+            let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+            let t = db.transaction().await?;
+            t.execute(
+                "INSERT INTO event_log(actor,action,detail) VALUES($1,'secureExport',$2)",
+                &[&uid, &detail],
             )
-            .await?
-            .ok_or(MISSING)?;
-        disk.read(chunk.get(1), chunk.get(0)).await?
+            .await?;
+            t.commit().await?;
+            shell["result"] = json!({"allowed": true});
+            Ok(shell)
+        }
+    }
+}
+
+async fn precompute_publish_io(
+    pool: &deadpool_postgres::Pool,
+    disk: &Volume,
+    user: Uuid,
+    app: Uuid,
+    kind: &str,
+    data_chunks: &[(i32, String, String, i32)],
+) -> Res<PreparedPublishData> {
+    let mut all_refs: Vec<protection::ChunkRef> = data_chunks
+        .iter()
+        .map(|(_, h, k, b)| protection::ChunkRef {
+            hash: h.clone(),
+            object_key: k.clone(),
+            bytes: *b,
+        })
+        .collect();
+    let thumb = if kind.starts_with("image/") {
+        let img_chunks: Vec<(String, String)> = data_chunks
+            .iter()
+            .map(|(_, h, k, _)| (h.clone(), k.clone()))
+            .collect();
+        let bytes = render_chunks(disk, &img_chunks, kind, 160).await?;
+        let bytes_len = bytes.len() as i32;
+        let thumb_hash = digest(&bytes);
+        let thumb_base = key(user, app, &thumb_hash);
+        let thumb_key = {
+            let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+            let t = db.transaction().await?;
+            let generation = reclamation::generation(&t, &thumb_base).await?;
+            drop(t);
+            drop(db);
+            generation
+        };
+        disk.put(&thumb_key, &thumb_hash, bytes).await?;
+        all_refs.push(protection::ChunkRef {
+            hash: thumb_hash.clone(),
+            object_key: thumb_key.clone(),
+            bytes: bytes_len,
+        });
+        Some(PreparedThumb {
+            hash: thumb_hash,
+            base_key: thumb_base,
+            object_key: thumb_key,
+            bytes_len,
+        })
+    } else {
+        None
     };
-    Ok(
-        json!({"data":STANDARD.encode(&bytes),"checksum":row.get::<_,&str>(3),"sha256":digest(&bytes),"kind":if part<0{"image/jpeg"}else{kind},"bytes":row.get::<_,i32>(1)}),
-    )
+    let stripes = protection::compute_stripes(disk, user, app, &all_refs).await?;
+    Ok(PreparedPublishData { thumb, stripes })
+}
+
+/// Performs upload disk/S3/image/parity I/O completely OUTSIDE the main write
+/// PostgreSQL transaction. Any disk/S3 error is stored inside
+/// `FileStage` and surfaced only after authoritative authz checks run in the
+/// main transaction so pre-authz error precedence never changes.
+pub(crate) async fn prestage(
+    pool: &deadpool_postgres::Pool,
+    disk: &Volume,
+    subject: &str,
+    cmd: &str,
+    envelope: &Value,
+) -> FileStage {
+    let mut stage = FileStage::default();
+    let data = &envelope["data"];
+    let (effective_cmd, op) = match cmd {
+        "fileBegin" | "filePart" | "fileCommit" => (cmd, data),
+        "privacyRead" => match data["operation"]["command"].as_str() {
+            Some(c @ ("fileBegin" | "filePart" | "fileCommit")) => (c, &data["operation"]),
+            Some("vaultPut") => ("vaultPut", &data["operation"]),
+            _ => return stage,
+        },
+        "sealed" => match data["sealed"]["action"].as_str() {
+            Some(c @ ("fileBegin" | "filePart")) => (c, &data["sealed"]),
+            Some("send") => ("secureSend", &data["sealed"]),
+            _ => return stage,
+        },
+        _ => return stage,
+    };
+    if effective_cmd == "fileBegin" {
+        stage.volume_status = Some(disk.status().await);
+        return stage;
+    }
+    let Ok(app) = id(data, "dream") else {
+        return stage;
+    };
+    if effective_cmd == "filePart" {
+        let (Ok(file), Ok(request), Ok(part), Ok(h), Some(raw_b64)) = (
+            id(op, "id"),
+            id(op, "request"),
+            index(op),
+            hash(&op["sha256"]),
+            op["data"].as_str(),
+        ) else {
+            return stage;
+        };
+        let Ok(bytes) = STANDARD.decode(raw_b64) else {
+            return stage;
+        };
+        if bytes.len() > CHUNK || digest(&bytes) != h {
+            return stage;
+        }
+        let lookup = async {
+            let mut db = pool.get().await.ok()?;
+            let t = db.transaction().await.ok()?;
+            let uid: Uuid = t
+                .query_opt(
+                    "SELECT id FROM traveler WHERE subject=$1 AND enabled",
+                    &[&subject],
+                )
+                .await
+                .ok()??
+                .get(0);
+            if !grant(&t, uid, app, "open").await.ok()? {
+                return None;
+            }
+            if control::allowed(&t, uid, Some(app), "fileUpload")
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            let has_upload_grant = grant(&t, uid, app, "fileUpload").await.ok()?;
+            if !has_upload_grant {
+                let sess = login(envelope)?;
+                let ok_consent = t
+                    .query_opt(
+                        "SELECT 1 FROM upload_consent
+                         WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3
+                           AND login_session=$4 AND expires>now()",
+                        &[&uid, &app, &request, &sess],
+                    )
+                    .await
+                    .ok()?
+                    .is_some();
+                if !ok_consent {
+                    return None;
+                }
+            }
+            let row = t
+                .query_opt(
+                    "SELECT a.bytes, a.epoch=(SELECT epoch FROM hotel_instance)
+                     FROM attachment a
+                     WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND a.request_id=$4
+                       AND a.committed IS NULL AND NOT a.cancelled AND a.expires>now()",
+                    &[&file, &uid, &app, &request],
+                )
+                .await
+                .ok()??;
+            if !row.get::<_, bool>(1) {
+                return None;
+            }
+            let total_bytes = row.get::<_, i32>(0) as usize;
+            let expected_len = total_bytes.saturating_sub(part as usize * CHUNK).min(CHUNK);
+            if expected_len == 0 || bytes.len() != expected_len {
+                return None;
+            }
+            let existing = t
+                .query_opt(
+                    "SELECT hash, object_key FROM attachment_chunk WHERE file_id=$1 AND part=$2",
+                    &[&file, &part],
+                )
+                .await
+                .ok()?;
+            let base_key = key(uid, app, h);
+            let current = reclamation::generation(&t, &base_key).await.ok()?;
+            let already_saved = match existing {
+                Some(r) => {
+                    if r.get::<_, &str>(0) != h {
+                        return None;
+                    }
+                    r.get::<_, String>(1) == current
+                }
+                None => false,
+            };
+            Some((base_key, current, already_saved))
+        }
+        .await;
+        if let Some((base_key, object_key, already_saved)) = lookup {
+            let bytes_len = bytes.len() as i32;
+            let put_result = if already_saved {
+                Ok(())
+            } else {
+                disk.put(&object_key, h, bytes).await
+            };
+            stage.part = Some(PreparedPart {
+                file,
+                part,
+                hash: h.to_owned(),
+                base_key,
+                object_key,
+                bytes_len,
+                put_result,
+            });
+        }
+        return stage;
+    }
+
+    // Commit / publish paths: fileCommit, vaultPut (with file), secureSend (with media).
+    let (file, req_filter): (Uuid, Option<Uuid>) = match effective_cmd {
+        "fileCommit" => {
+            let (Ok(f), Ok(r)) = (id(op, "id"), id(op, "request")) else {
+                return stage;
+            };
+            (f, Some(r))
+        }
+        "vaultPut" => {
+            let Some(f) = op["packet"]["body"]["scope"]["file"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                return stage;
+            };
+            (f, None)
+        }
+        "secureSend" => {
+            let Some(f) = op["packet"]["mediaIds"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                return stage;
+            };
+            (f, None)
+        }
+        _ => return stage,
+    };
+
+    let lookup = async {
+        let mut db = pool.get().await.ok()?;
+        let t = db.transaction().await.ok()?;
+        let uid: Uuid = t
+            .query_opt(
+                "SELECT id FROM traveler WHERE subject=$1 AND enabled",
+                &[&subject],
+            )
+            .await
+            .ok()??
+            .get(0);
+        if !grant(&t, uid, app, "open").await.ok()? {
+            return None;
+        }
+        if control::allowed(&t, uid, Some(app), "fileUpload")
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        let row = t
+            .query_opt(
+                "SELECT a.bytes, a.kind, a.expected
+                 FROM attachment a
+                 WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3
+                   AND ($4::uuid IS NULL OR a.request_id=$4)
+                   AND a.epoch=(SELECT epoch FROM hotel_instance)
+                   AND a.committed IS NULL AND NOT a.cancelled AND a.expires>now()",
+                &[&file, &uid, &app, &req_filter],
+            )
+            .await
+            .ok()??;
+        let total_bytes: i32 = row.get(0);
+        let kind: String = row.get(1);
+        let expected: String = row.get(2);
+        let chunks = parts(&t, file).await.ok()?;
+        if chunks.len() != count(total_bytes) || sum(&chunks) != expected {
+            return None;
+        }
+        let data_chunks: Vec<(i32, String, String, i32)> = chunks
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        Some((uid, kind, data_chunks))
+    }
+    .await;
+
+    if let Some((uid, kind, data_chunks)) = lookup {
+        let outcome = precompute_publish_io(pool, disk, uid, app, &kind, &data_chunks).await;
+        stage.publish = Some(PreparedPublish {
+            file,
+            user: uid,
+            app,
+            data_chunks,
+            outcome,
+        });
+    }
+    stage
 }
 async fn publish(
     t: &Transaction<'_>,
@@ -448,6 +987,7 @@ async fn publish(
     user: Uuid,
     app: Uuid,
     row: &Row,
+    stage: &mut FileStage,
 ) -> Res<Value> {
     let file: Uuid = row.get(0);
     let n: i32 = row.get(1);
@@ -461,14 +1001,6 @@ async fn publish(
     if sum(&chunks) != expected {
         return Err(Fault(409, "CHECKSUM_MISMATCH"));
     }
-    let thumb = if kind.starts_with("image/") {
-        let bytes = render(disk, &chunks, kind, 160).await?;
-        let h = digest(&bytes);
-        put(t, disk, file, -1, &key(user, app, &h), &h, bytes).await?;
-        Some(h)
-    } else {
-        None
-    };
     if let Some(record) = row.get::<_, Option<&str>>(7)
         && !readable(t, user, app, record).await?
     {
@@ -478,7 +1010,55 @@ async fn publish(
     if control::limits(t, user, app, true).await?.exceeded {
         return Err(QUOTA);
     }
-    protection::protect(t, disk, user, app, file, false).await?;
+    let current_chunks: Vec<(i32, String, String, i32)> = chunks
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+        .collect();
+    let pre = stage.publish.take().filter(|p| {
+        p.file == file && p.user == user && p.app == app && p.data_chunks == current_chunks
+    });
+    let mut used_precomputed = false;
+    let mut thumb = None;
+    if let Some(pre) = pre {
+        let data = pre.outcome?;
+        let thumb_gen_ok = if let Some(ref th) = data.thumb {
+            t.execute(
+                "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,4))",
+                &[&th.base_key],
+            )
+            .await?;
+            reclamation::generation(t, &th.base_key).await? == th.object_key
+        } else {
+            true
+        };
+        if thumb_gen_ok {
+            if let Some(th) = data.thumb {
+                t.execute(
+                    "INSERT INTO attachment_chunk VALUES($1,-1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                    &[&file, &th.hash, &th.object_key, &th.bytes_len],
+                )
+                .await?;
+                thumb = Some(th.hash);
+            }
+            protection::commit_stripes(t, file, &data.stripes).await?;
+            used_precomputed = true;
+        }
+    }
+    if !used_precomputed {
+        thumb = if kind.starts_with("image/") {
+            let img_chunks: Vec<(String, String)> = current_chunks
+                .iter()
+                .map(|(_, h, k, _)| (h.clone(), k.clone()))
+                .collect();
+            let bytes = render_chunks(disk, &img_chunks, kind, 160).await?;
+            let h = digest(&bytes);
+            put(t, disk, file, -1, &key(user, app, &h), &h, bytes, stage).await?;
+            Some(h)
+        } else {
+            None
+        };
+        protection::protect(t, disk, user, app, file, false).await?;
+    }
     let payload =
         serde_json::to_vec(&json!({"file":file,"checksum":expected,"thumbnail":thumb})).unwrap();
     let h = digest(&payload);
@@ -499,12 +1079,14 @@ async fn publish(
 mod file_consent;
 pub(crate) use file_consent::{consent, login};
 
-pub async fn execute(
+pub(crate) async fn execute(
     t: &Transaction<'_>,
     disk: &Volume,
     scope: (Uuid, Uuid, i64),
     cmd: &str,
     envelope: &Value,
+    stage: &mut FileStage,
+    fetch_plan: &mut Option<FetchPlan>,
 ) -> Res<Value> {
     scoped(
         t,
@@ -514,9 +1096,12 @@ pub async fn execute(
         &envelope["data"],
         None,
         login(envelope),
+        stage,
+        fetch_plan,
     )
     .await
 }
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn folder(
     t: &Transaction<'_>,
     disk: &Volume,
@@ -525,6 +1110,8 @@ pub(crate) async fn folder(
     encrypted: bool,
     op: &Value,
     session: Option<Uuid>,
+    stage: &mut FileStage,
+    fetch_plan: &mut Option<FetchPlan>,
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     let cmd = op["command"].as_str().ok_or(BAD)?;
@@ -543,8 +1130,20 @@ pub(crate) async fn folder(
     } else {
         cmd
     };
-    scoped(t, disk, (user, app, epoch), cmd, op, Some(object), session).await
+    scoped(
+        t,
+        disk,
+        (user, app, epoch),
+        cmd,
+        op,
+        Some(object),
+        session,
+        stage,
+        fetch_plan,
+    )
+    .await
 }
+#[allow(clippy::too_many_arguments)]
 async fn scoped(
     t: &Transaction<'_>,
     disk: &Volume,
@@ -553,6 +1152,8 @@ async fn scoped(
     v: &Value,
     folder: Option<Uuid>,
     session: Option<Uuid>,
+    stage: &mut FileStage,
+    fetch_plan: &mut Option<FetchPlan>,
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     if cmd != "fileList" {
@@ -600,7 +1201,8 @@ async fn scoped(
         }
     }
     if cmd == "fileRead" {
-        return fetch(t, disk, user, app, v).await;
+        *fetch_plan = Some(plan_fetch(t, user, app, v).await?);
+        return Ok(Value::Null);
     }
     if cmd == "fileList" {
         let inherit = can_inherit(t, user, app).await?;
@@ -631,7 +1233,7 @@ async fn scoped(
         file_consent::check(t, scope, request, folder, session, cmd, v).await?;
     }
     if cmd == "fileBegin" {
-        let reply = begin(t, disk, user, app, v, epoch).await?;
+        let reply = begin(t, disk, user, app, v, epoch, stage).await?;
         if let Some(object) = folder {
             let file = id(&reply, "id")?;
             t.execute(
@@ -642,8 +1244,9 @@ async fn scoped(
         }
         return Ok(reply);
     }
-    upload(t, disk, user, app, cmd, v, epoch).await
+    upload(t, disk, user, app, cmd, v, epoch, stage).await
 }
+#[allow(clippy::too_many_arguments)]
 async fn upload(
     t: &Transaction<'_>,
     disk: &Volume,
@@ -652,6 +1255,7 @@ async fn upload(
     cmd: &str,
     v: &Value,
     epoch: i64,
+    stage: &mut FileStage,
 ) -> Res<Value> {
     let request = id(v, "request")?;
     let file = id(v, "id")?;
@@ -678,7 +1282,7 @@ async fn upload(
         return Ok(json!({"id":file,"staged":true}));
     }
     if cmd == "fileCommit" {
-        return publish(t, disk, user, app, &row).await;
+        return publish(t, disk, user, app, &row, stage).await;
     }
     if cmd != "filePart" {
         return Err(DENY);
@@ -696,7 +1300,7 @@ async fn upload(
         return Err(BAD);
     }
     let h = hash(&v["sha256"])?;
-    put(t, disk, file, part, &key(user, app, h), h, b).await?;
+    put(t, disk, file, part, &key(user, app, h), h, b, stage).await?;
     Ok(json!({"received":part}))
 }
 
@@ -707,6 +1311,7 @@ pub(super) async fn publish_vault_file(
     object: Uuid,
     file: Uuid,
     checksum: &str,
+    stage: &mut FileStage,
 ) -> Res<()> {
     control::allowed(t, user, Some(app), "fileUpload").await?;
     let row = t
@@ -727,7 +1332,7 @@ pub(super) async fn publish_vault_file(
     if !grant(t, user, app, "open").await? || !grant(t, user, app, "fileUpload").await? {
         return Err(DENY);
     }
-    publish(t, disk, user, app, &row).await?;
+    publish(t, disk, user, app, &row, stage).await?;
     Ok(())
 }
 
@@ -740,7 +1345,13 @@ pub struct PrivateFile<'a> {
     pub epoch: i64,
 }
 impl PrivateFile<'_> {
-    pub async fn stage(&self, t: &Transaction<'_>, cmd: &str, v: &Value) -> Res<Value> {
+    pub(crate) async fn stage(
+        &self,
+        t: &Transaction<'_>,
+        cmd: &str,
+        v: &Value,
+        stage: &mut FileStage,
+    ) -> Res<Value> {
         control::allowed(t, self.user, Some(self.app), "fileUpload").await?;
         if cmd == "fileBegin" {
             if v["kind"] != "application/ciphertext"
@@ -755,7 +1366,7 @@ impl PrivateFile<'_> {
             if let Some(row)=t.query_opt("SELECT m.room,m.sender FROM attachment a LEFT JOIN secure_media m ON a.id=m.file_id
          WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.request_id=$3 FOR UPDATE OF a",&[&self.user,&self.app,&request]).await?
         && (row.get::<_,Option<Uuid>>(0)!=Some(self.room)||row.get::<_,Option<Uuid>>(1)!=Some(self.device)){return Err(CONFLICT)}
-            let result = begin(t, self.disk, self.user, self.app, v, self.epoch).await?;
+            let result = begin(t, self.disk, self.user, self.app, v, self.epoch, stage).await?;
             let file = id(&result, "id")?;
             t.execute("INSERT INTO secure_media(file_id,room,sender) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",&[&file,&self.room,&self.device]).await?;
             return Ok(result);
@@ -770,12 +1381,18 @@ impl PrivateFile<'_> {
         if !matches!(cmd, "filePart" | "fileAbort") {
             return Err(DENY);
         }
-        upload(t, self.disk, self.user, self.app, cmd, v, self.epoch).await
+        upload(t, self.disk, self.user, self.app, cmd, v, self.epoch, stage).await
     }
-    pub async fn commit(&self, t: &Transaction<'_>, file: Uuid, sequence: i64) -> Res<()> {
+    pub(crate) async fn commit(
+        &self,
+        t: &Transaction<'_>,
+        file: Uuid,
+        sequence: i64,
+        stage: &mut FileStage,
+    ) -> Res<()> {
         control::allowed(t, self.user, Some(self.app), "fileUpload").await?;
         let row=t.query_opt("SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key FROM secure_media m JOIN attachment a ON a.id=m.file_id WHERE m.file_id=$1 AND m.sender=$2 AND m.room=$3 AND m.message IS NULL AND a.traveler_id=$4 AND a.dream_id=$5 AND a.epoch=$6 AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp() FOR UPDATE OF m,a",&[&file,&self.device,&self.room,&self.user,&self.app,&self.epoch]).await?.ok_or(MISSING)?;
-        publish(t, self.disk, self.user, self.app, &row).await?;
+        publish(t, self.disk, self.user, self.app, &row, stage).await?;
         t.execute(
             "UPDATE secure_media SET message=$2 WHERE file_id=$1",
             &[&file, &sequence],
@@ -783,7 +1400,12 @@ impl PrivateFile<'_> {
         .await?;
         Ok(())
     }
-    pub async fn read(&self, t: &Transaction<'_>, v: &Value, since: i64) -> Res<Value> {
+    pub(crate) async fn plan_read(
+        &self,
+        t: &Transaction<'_>,
+        v: &Value,
+        since: i64,
+    ) -> Res<FetchPlan> {
         control::allowed(t, self.user, Some(self.app), "fileRead").await?;
         let file = id(v, "id")?;
         let msg = id(v, "message")?;
@@ -793,9 +1415,8 @@ impl PrivateFile<'_> {
       WHERE f.file_id=$1 AND m.room=$2 AND m.n>$4 AND NOT m.retracted AND m.message_id=$5
       AND (m.sender=$6 OR EXISTS(SELECT 1 FROM secure_envelope e WHERE e.channel=m.channel AND e.sender=m.sender AND e.recipient=$6))",
       &[&file,&self.room,&self.app,&since,&msg,&self.device]).await?.ok_or(MISSING)?;
-        fetch(
+        plan_fetch(
             t,
-            self.disk,
             row.get(0),
             self.app,
             &json!({"id":file,"part":index(v)?}),
@@ -922,5 +1543,82 @@ mod preview_tests {
         ] {
             assert!(!valid_filename(bad), "expected reject for {bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn finish_fetch_reads_single_chunk_and_renders_cached_preview_out_of_tx() {
+        let instance = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("ddh-fetch-{instance}"));
+        let disk = Volume::test_local(&root, instance);
+
+        // 1. SingleChunk fetch outside any DB transaction.
+        let raw = b"hello-daydream-chunk".to_vec();
+        let raw_hash = digest(&raw);
+        let raw_key = key(Uuid::new_v4(), Uuid::new_v4(), &raw_hash);
+        disk.put(&raw_key, &raw_hash, raw.clone()).await.unwrap();
+        let single = finish_fetch(
+            FetchPlan::SingleChunk {
+                object_key: raw_key,
+                hash: raw_hash.clone(),
+                checksum: raw_hash.clone(),
+                kind: "text/plain".to_owned(),
+                bytes: raw.len() as i32,
+            },
+            &disk,
+        )
+        .await
+        .unwrap();
+        assert_eq!(single["data"], STANDARD.encode(&raw));
+        assert_eq!(single["sha256"], raw_hash);
+        assert_eq!(single["kind"], "text/plain");
+
+        // 2. Preview fetch renders PNG -> JPEG out-of-tx and serves RAM cache on repeat.
+        let mut png = Vec::new();
+        let img = image::RgbImage::from_fn(4, 4, |x, y| {
+            image::Rgb([(x * 60) as u8, (y * 60) as u8, 128])
+        });
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let png_hash = digest(&png);
+        let png_key = key(Uuid::new_v4(), Uuid::new_v4(), &png_hash);
+        disk.put(&png_key, &png_hash, png.clone()).await.unwrap();
+        let file_id = Uuid::new_v4();
+        let first = finish_fetch(
+            FetchPlan::Preview {
+                file: file_id,
+                kind: "image/png".to_owned(),
+                bytes: png.len() as i32,
+                expected: png_hash.clone(),
+                pending_reserved: 0,
+                thumb: None,
+                chunks: vec![(png_hash.clone(), png_key.clone())],
+            },
+            &disk,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["kind"], "image/jpeg");
+        let jpeg_bytes = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
+        assert!(jpeg_bytes.starts_with(&[0xff, 0xd8]));
+
+        // Remove underlying chunk to prove cached preview succeeds without disk I/O.
+        disk.retire(&png_key, &png_hash).await.unwrap();
+        let second = finish_fetch(
+            FetchPlan::Preview {
+                file: file_id,
+                kind: "image/png".to_owned(),
+                bytes: png.len() as i32,
+                expected: png_hash.clone(),
+                pending_reserved: 0,
+                thumb: None,
+                chunks: vec![(png_hash, png_key)],
+            },
+            &disk,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second["sha256"], first["sha256"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

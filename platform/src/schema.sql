@@ -163,6 +163,8 @@ CREATE TABLE IF NOT EXISTS attachment(
  committed timestamptz, cancelled boolean NOT NULL DEFAULT false, UNIQUE(traveler_id,dream_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS attachment_billing ON attachment(dream_id,traveler_id,expires) WHERE committed IS NULL AND NOT cancelled;
+CREATE INDEX IF NOT EXISTS attachment_active_uploads ON attachment(traveler_id,epoch,expires) WHERE committed IS NULL AND NOT cancelled;
+CREATE INDEX IF NOT EXISTS attachment_uncommitted_expires ON attachment(expires) WHERE committed IS NULL AND NOT cancelled;
 CREATE UNIQUE INDEX IF NOT EXISTS attachment_by_key ON attachment(ledger_key);
 CREATE TABLE IF NOT EXISTS attachment_chunk(
  file_id uuid REFERENCES attachment, part int NOT NULL CHECK(part BETWEEN -1 AND 2047),

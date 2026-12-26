@@ -271,7 +271,7 @@ pub(crate) fn validate_rules(items: &[Value]) -> Res<()> {
     Ok(())
 }
 async fn status(t: &Transaction<'_>, a: &Access, enabled: bool) -> Res<Value> {
-    let d = package::Dataset::load(t, a).await?;
+    let d = package::DatasetSummary::load(t, a).await?;
     let delegates = if a.owner == a.actor {
         list(t.query("SELECT jsonb_build_object('actor',actor,'permissions',permissions,'expires',expires) FROM studio_delegate
   WHERE dream=$1 AND grantor=$2 AND expires>clock_timestamp() ORDER BY expires",&[&a.app,&a.owner]).await?)
@@ -281,12 +281,12 @@ async fn status(t: &Transaction<'_>, a: &Access, enabled: bool) -> Res<Value> {
     let recent=list(t.query("SELECT jsonb_strip_nulls(jsonb_build_object('action',detail->>'operation','at',at,'task',detail->'detail'->>'task'))
    FROM event_log WHERE action='studioData' AND detail->>'dream'=$1 AND (actor=$2 OR $3) ORDER BY n DESC LIMIT 25",&[&a.app.to_string(),&a.actor,&(a.owner==a.actor)]).await?);
     let tasks = Task::list(t, a).await?;
-    let size = d.bytes();
+    let size = d.bytes;
     let source = (!d.source.is_empty()).then_some(&d.source);
     Ok(
         json!({"dream":a.app,"title":a.title,"owner":a.owner==a.actor,"permissions":a.permissions,"expires":a.expires,
-    "revision":d.revision,"schema":d.schema,"source":source,"records":d.records.len(),"files":d.files.len(),"bytes":size,
-    "exportable":{"records":d.records.len(),"files":d.files.len(),"bytes":size,"fields":d.fields()},
+    "revision":d.revision,"schema":d.schema,"source":source,"records":d.records,"files":d.files,"bytes":size,
+    "exportable":{"records":d.records,"files":d.files,"bytes":size,"fields":d.fields},
     "currentDigest":a.current,"authority":a.authority,"enabled":enabled,"tasks":tasks,"recent":recent,"delegates":delegates}),
     )
 }

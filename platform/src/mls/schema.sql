@@ -27,6 +27,9 @@ CREATE INDEX IF NOT EXISTS mls_kp_available_dream
     WHERE consumed_at IS NULL;
 CREATE INDEX IF NOT EXISTS mls_kp_cleanup
     ON mls_key_package(expires_at, consumed_at);
+CREATE INDEX IF NOT EXISTS mls_kp_consumed_at
+    ON mls_key_package(consumed_at)
+    WHERE consumed_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS mls_group (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

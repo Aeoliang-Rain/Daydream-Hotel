@@ -1,7 +1,7 @@
 //! The file owner authorizes independent readers and a finite ceiling of
 //! possible readers of one live record. Neither path confers write access.
 use super::*;
-use crate::{control, files, hotel::id, volume::Volume};
+use crate::{control, files, hotel::id};
 const MISSING: Fault = Fault(404, "FILE_NOT_FOUND");
 const STALE_POLICY: Fault = Fault(409, "FILE_POLICY_CHANGED");
 #[derive(Deserialize)]
@@ -107,11 +107,11 @@ impl Access<'_> {
 
 pub(crate) async fn run(
     t: &Transaction<'_>,
-    disk: &Volume,
     scope: (Uuid, Uuid, i64),
     manifest: &Value,
     data: &Value,
     folder: Uuid,
+    fetch_plan: &mut Option<files::FetchPlan>,
 ) -> Res<Value> {
     let (uid, app, epoch) = scope;
     let access = Access {
@@ -151,7 +151,8 @@ pub(crate) async fn run(
             .await?
             .ok_or(MISSING)?;
         }
-        return files::fetch(t, disk, owner, app, op).await;
+        *fetch_plan = Some(files::plan_fetch(t, owner, app, op).await?);
+        return Ok(Value::Null);
     }
     if owner != uid {
         return Err(MISSING);

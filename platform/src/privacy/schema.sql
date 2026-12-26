@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS cloud_login(
     bound text NOT NULL, expires timestamptz NOT NULL, ended boolean NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS cloud_login_ttl ON cloud_login(expires);
+CREATE INDEX IF NOT EXISTS cloud_login_actor_active ON cloud_login(actor,expires) WHERE NOT ended;
 CREATE TABLE IF NOT EXISTS cloud_object(
     dream uuid NOT NULL REFERENCES dream, resource text NOT NULL, kind text NOT NULL,
     object_id uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
@@ -15,6 +16,7 @@ CREATE TABLE IF NOT EXISTS cloud_folder(
     file_id uuid PRIMARY KEY REFERENCES attachment ON DELETE CASCADE,
     object_id uuid NOT NULL REFERENCES cloud_object(object_id)
 );
+CREATE INDEX IF NOT EXISTS cloud_folder_object ON cloud_folder(object_id,file_id);
 CREATE TABLE IF NOT EXISTS cloud_run(
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     actor uuid NOT NULL, dream uuid NOT NULL, package text NOT NULL, source text NOT NULL,
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS cloud_prompt(
 CREATE INDEX IF NOT EXISTS cloud_expires ON cloud_run(expires);
 CREATE INDEX IF NOT EXISTS cloud_run_dream_package ON cloud_run(dream,package);
 CREATE INDEX IF NOT EXISTS cloud_prompt_expires ON cloud_prompt(expires);
+CREATE INDEX IF NOT EXISTS cloud_prompt_object ON cloud_prompt(object_id);
 CREATE TABLE IF NOT EXISTS cloud_manage_prompt(
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     actor uuid NOT NULL REFERENCES traveler,
@@ -86,6 +89,7 @@ CREATE TABLE IF NOT EXISTS cloud_manage_prompt(
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS cloud_manage_prompt_expires ON cloud_manage_prompt(expires);
+CREATE INDEX IF NOT EXISTS cloud_manage_prompt_active ON cloud_manage_prompt(actor,operation,expires) WHERE action_taken IS NULL;
 -- Keep the declaration lineage even when a resource leaves the manifest.
 CREATE TABLE IF NOT EXISTS privacy_extent(
     dream uuid NOT NULL REFERENCES dream, location text NOT NULL, resource text NOT NULL,

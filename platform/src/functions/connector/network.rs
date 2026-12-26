@@ -7,11 +7,14 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
-    time::Duration,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime},
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Service {
     id: String,
@@ -30,19 +33,145 @@ pub(super) struct Route {
     pub(super) whitelist: bool,
 }
 
-fn file(name: &str) -> Res<Vec<u8>> {
-    let path = std::env::var_os(name).ok_or(UNAVAILABLE)?;
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn stat_file(name: &str) -> Res<FileStamp> {
+    let path = PathBuf::from(std::env::var_os(name).ok_or(UNAVAILABLE)?);
     let meta = std::fs::symlink_metadata(&path).map_err(|_| UNAVAILABLE)?;
     if !meta.is_file() || meta.len() > 256 * 1024 {
         return Err(UNAVAILABLE);
     }
+    #[cfg(unix)]
+    let (ino, ctime, ctime_nsec) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    Ok(FileStamp {
+        path,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+        #[cfg(unix)]
+        ctime,
+        #[cfg(unix)]
+        ctime_nsec,
+    })
+}
+
+fn read_checked(path: &Path) -> Res<Vec<u8>> {
     std::fs::read(path).map_err(|_| UNAVAILABLE)
 }
-fn key() -> Res<aead::LessSafeKey> {
-    let mut bytes = file("FUNCTION_MASTER_FILE")?;
-    let key = aead::UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| UNAVAILABLE);
+
+fn key() -> Res<Arc<aead::LessSafeKey>> {
+    static CACHE: OnceLock<Mutex<Option<(FileStamp, Arc<aead::LessSafeKey>)>>> = OnceLock::new();
+    let stamp = stat_file("FUNCTION_MASTER_FILE")?;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_stamp, cached_key)) = guard.as_ref()
+        && *cached_stamp == stamp
+    {
+        return Ok(cached_key.clone());
+    }
+    let mut bytes = read_checked(&stamp.path)?;
+    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &bytes).map_err(|_| UNAVAILABLE);
     bytes.fill(0);
-    Ok(aead::LessSafeKey::new(key?))
+    let loaded = Arc::new(aead::LessSafeKey::new(unbound?));
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((stamp, loaded.clone()));
+    }
+    Ok(loaded)
+}
+
+fn services() -> Res<Arc<Vec<Service>>> {
+    static CACHE: OnceLock<Mutex<Option<(FileStamp, Arc<Vec<Service>>)>>> = OnceLock::new();
+    let stamp = stat_file("FUNCTION_CONNECTORS_FILE")?;
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_stamp, cached_services)) = guard.as_ref()
+        && *cached_stamp == stamp
+    {
+        return Ok(cached_services.clone());
+    }
+    let raw = read_checked(&stamp.path)?;
+    let parsed: Vec<Service> = serde_json::from_slice(&raw).map_err(|_| UNAVAILABLE)?;
+    let loaded = Arc::new(parsed);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((stamp, loaded.clone()));
+    }
+    Ok(loaded)
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ClientKey {
+    host: String,
+    port: u16,
+    address: Ipv4Addr,
+    relay_ca: Option<String>,
+}
+
+const MAX_CACHED_CLIENTS: usize = 64;
+
+fn shared_client(
+    host: &str,
+    port: u16,
+    address: Ipv4Addr,
+    relay_ca: Option<&str>,
+) -> Res<Client> {
+    static CLIENTS: OnceLock<Mutex<HashMap<ClientKey, Client>>> = OnceLock::new();
+    let key = ClientKey {
+        host: host.to_owned(),
+        port,
+        address,
+        relay_ca: relay_ca.map(str::to_owned),
+    };
+    let map = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock()
+        && let Some(client) = guard.get(&key)
+    {
+        return Ok(client.clone());
+    }
+    let mut cfg = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .resolve(host, SocketAddr::new(address.into(), port))
+        .http1_only();
+    if let Some(ca) = relay_ca {
+        // An explicit loopback TLS relay requires its own CA and exact DNS
+        // name. Only the deployment configuration can provision this route.
+        if address != Ipv4Addr::LOCALHOST {
+            return Err(DENIED);
+        }
+        let root = reqwest::Certificate::from_pem(ca.as_bytes()).map_err(|_| UNAVAILABLE)?;
+        cfg = cfg
+            .tls_built_in_root_certs(false)
+            .add_root_certificate(root);
+    } else if !public(address) {
+        return Err(DENIED);
+    }
+    let built = cfg.build().map_err(|_| UNAVAILABLE)?;
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() >= MAX_CACHED_CLIENTS {
+            guard.clear();
+        }
+        guard.insert(key, built.clone());
+    }
+    Ok(built)
 }
 pub(super) fn seal(text: &str, context: &str) -> Res<Vec<u8>> {
     if !(16..=4096).contains(&text.len()) || !text.bytes().all(|b| b.is_ascii_graphic()) {
@@ -98,9 +227,8 @@ fn public(ip: Ipv4Addr) -> bool {
 }
 
 pub(super) fn route(spec: &Spec) -> Res<Route> {
-    let services: Vec<Service> =
-        serde_json::from_slice(&file("FUNCTION_CONNECTORS_FILE")?).map_err(|_| UNAVAILABLE)?;
-    let mut found = services.into_iter().filter(|s| s.id == spec.service);
+    let services = services()?;
+    let mut found = services.iter().filter(|s| s.id == spec.service);
     let service = found.next().ok_or(DENIED)?;
     if found.next().is_some() || service.endpoint != spec.target || spec.ceiling > service.max_cost
     {
@@ -109,28 +237,7 @@ pub(super) fn route(spec: &Spec) -> Res<Route> {
     let url = endpoint(&service.endpoint)?;
     let host = url.domain().ok_or(DENIED)?;
     let port = url.port_or_known_default().ok_or(DENIED)?;
-    let mut cfg = Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(4))
-        .resolve(host, SocketAddr::new(service.address.into(), port))
-        .http1_only();
-    if let Some(ca) = &service.relay_ca {
-        // An explicit loopback TLS relay requires its own CA and exact DNS
-        // name. Only the deployment configuration can provision this route.
-        if service.address != Ipv4Addr::LOCALHOST {
-            return Err(DENIED);
-        }
-        let root = reqwest::Certificate::from_pem(ca.as_bytes()).map_err(|_| UNAVAILABLE)?;
-        cfg = cfg
-            .tls_built_in_root_certs(false)
-            .add_root_certificate(root);
-    } else if !public(service.address) {
-        return Err(DENIED);
-    }
+    let client = shared_client(host, port, service.address, service.relay_ca.as_deref())?;
     let binding = digest(
         json!([
             spec.service,
@@ -143,8 +250,8 @@ pub(super) fn route(spec: &Spec) -> Res<Route> {
     );
     Ok(Route {
         binding,
-        client: cfg.build().map_err(|_| UNAVAILABLE)?,
-        endpoint: service.endpoint,
+        client,
+        endpoint: service.endpoint.clone(),
         whitelist: service.whitelist,
     })
 }
@@ -199,5 +306,33 @@ impl Route {
             return Err(PENDING);
         }
         Ok((r.state, r.cost))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_client_reuses_entries_and_blocks_private_addresses() {
+        assert!(!public(Ipv4Addr::LOCALHOST));
+        assert!(!public(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!public(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!public(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(public(Ipv4Addr::new(1, 1, 1, 1)));
+
+        assert!(shared_client("api.example.test", 443, Ipv4Addr::new(10, 0, 0, 1), None).is_err());
+        assert!(
+            shared_client(
+                "api.example.test",
+                443,
+                Ipv4Addr::new(1, 1, 1, 1),
+                Some("not-a-pem")
+            )
+            .is_err()
+        );
+        assert!(shared_client("api.example.test", 443, Ipv4Addr::new(1, 1, 1, 1), None).is_ok());
+        // Second lookup with identical key hits the cache cleanly.
+        assert!(shared_client("api.example.test", 443, Ipv4Addr::new(1, 1, 1, 1), None).is_ok());
     }
 }
