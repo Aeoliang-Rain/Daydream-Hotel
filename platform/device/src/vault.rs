@@ -570,20 +570,10 @@ impl DeviceVault {
         expected_epoch: u64,
     ) -> Result<String> {
         let gid = mls_gid(expected_group_id_b64)?;
-        let mut candidate = MlsDevice::import_snapshot(
-            &self.mls.export_snapshot()?,
-        )?;
-
-        let summary = candidate.join_from_welcome(welcome_b64)?;
-
-        require(
-            summary.group_id_b64 == encode(&gid) && summary.epoch == expected_epoch,
-            Error::Integrity,
-        )?;
-
-        let result = wire(&summary)?;
-        self.mls = candidate;
-        Ok(result)
+        let summary = self
+            .mls
+            .join_from_welcome_expected(welcome_b64, &gid, expected_epoch)?;
+        wire(&summary)
     }
 
     #[wasm_bindgen(js_name = mlsProcessCommit)]

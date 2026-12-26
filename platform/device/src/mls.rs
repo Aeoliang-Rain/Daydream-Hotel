@@ -39,6 +39,61 @@ pub const MLS_CIPHERSUITE: CipherSuite = CipherSuite::CURVE25519_AES128;
 pub const MLS_CIPHERSUITE_ID: u16 = 1;
 
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+const INITIAL_SNAPSHOT_CAPACITY: usize = 64 * 1024;
+const SNAPSHOT_EXACT_CHECK_MARGIN: usize = 64 * 1024;
+
+fn b64_len(raw: usize) -> usize {
+    raw.div_ceil(3).saturating_mul(4)
+}
+
+struct CountingWriter {
+    count: usize,
+    limit: Option<usize>,
+}
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let next = self.count.saturating_add(bytes.len());
+        if self.limit.is_some_and(|max| next > max) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "MLS snapshot exceeds maximum size",
+            ));
+        }
+        self.count = next;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn group_memory_json_bytes(gid: &[u8], mem: &GroupMemory) -> usize {
+    let mut bytes = b64_len(gid.len())
+        .saturating_add(36)
+        .saturating_add(b64_len(mem.state_data.len()));
+    for ep in &mem.epochs {
+        bytes = bytes
+            .saturating_add(36)
+            .saturating_add(b64_len(ep.data.len()));
+    }
+    bytes
+}
+
+fn key_package_json_bytes(id_len: usize, pkg: &KeyPackageData) -> usize {
+    let mut counter = CountingWriter {
+        count: 0,
+        limit: None,
+    };
+    let body = if serde_json::to_writer(&mut counter, pkg).is_ok() {
+        counter.count
+    } else {
+        // Conservative upper bound if serialization counting ever failed.
+        pkg.key_package_bytes.len().saturating_mul(4).saturating_add(512)
+    };
+    b64_len(id_len).saturating_add(4).saturating_add(body)
+}
 
 const MAX_RETAINED_EPOCHS: usize = 2;
 const MAX_LEGACY_RESTORE_EPOCHS: usize = 8;
@@ -184,8 +239,14 @@ struct GroupMemory {
 }
 
 #[derive(Clone, Default)]
+struct GroupStoreState {
+    groups: BTreeMap<Vec<u8>, GroupMemory>,
+    estimated_json_bytes: usize,
+}
+
+#[derive(Clone, Default)]
 pub struct SnapshotGroupStore {
-    inner: Arc<Mutex<BTreeMap<Vec<u8>, GroupMemory>>>,
+    inner: Arc<Mutex<GroupStoreState>>,
 }
 
 impl SnapshotGroupStore {
@@ -197,15 +258,30 @@ impl SnapshotGroupStore {
         })
     }
 
+    fn len(&self) -> Result<usize> {
+        Ok(locked(&self.inner)
+            .map_err(|_| Error::Integrity)?
+            .groups
+            .len())
+    }
+
+    fn estimated_json_bytes(&self) -> Result<usize> {
+        Ok(locked(&self.inner)
+            .map_err(|_| Error::Integrity)?
+            .estimated_json_bytes)
+    }
+
     fn contains(&self, gid: &[u8]) -> Result<bool> {
         Ok(locked(&self.inner)
             .map_err(|_| Error::Integrity)?
+            .groups
             .contains_key(gid))
     }
 
     fn ids(&self) -> Result<Vec<Vec<u8>>> {
         Ok(locked(&self.inner)
             .map_err(|_| Error::Integrity)?
+            .groups
             .keys()
             .cloned()
             .collect())
@@ -213,9 +289,10 @@ impl SnapshotGroupStore {
 
     fn dump(&self) -> Result<BTreeMap<String, StoredGroupRecord>> {
         let guard = locked(&self.inner).map_err(|_| Error::Integrity)?;
-        require(guard.len() <= MAX_GROUPS, Error::Invalid)?;
+        require(guard.groups.len() <= MAX_GROUPS, Error::Invalid)?;
 
         Ok(guard
+            .groups
             .iter()
             .map(|(gid, mem)| {
                 (
@@ -239,6 +316,7 @@ impl SnapshotGroupStore {
     fn restore(map: BTreeMap<String, StoredGroupRecord>) -> Result<Self> {
         require(map.len() <= MAX_GROUPS, Error::Invalid)?;
         let mut out = BTreeMap::new();
+        let mut estimated_json_bytes = 0usize;
 
         for (encoded_gid, rec) in map {
             let gid = decode_bounded(&encoded_gid, 128)?;
@@ -272,34 +350,41 @@ impl SnapshotGroupStore {
                 }
             }
 
-            require(
-                out.insert(gid, GroupMemory { state_data, epochs }).is_none(),
-                Error::Invalid,
-            )?;
+            let mem = GroupMemory { state_data, epochs };
+            let entry_bytes = group_memory_json_bytes(&gid, &mem);
+            require(out.insert(gid, mem).is_none(), Error::Invalid)?;
+            estimated_json_bytes = estimated_json_bytes.saturating_add(entry_bytes);
         }
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(out)),
+            inner: Arc::new(Mutex::new(GroupStoreState {
+                groups: out,
+                estimated_json_bytes,
+            })),
         })
     }
 
     fn clear_prior_epochs(&self, gid: &[u8]) -> Result<()> {
-        if let Some(mem) = locked(&self.inner)
-            .map_err(|_| Error::Integrity)?
-            .get_mut(gid)
-        {
+        let mut guard = locked(&self.inner).map_err(|_| Error::Integrity)?;
+        if let Some(mem) = guard.groups.get_mut(gid) {
+            let old_bytes = group_memory_json_bytes(gid, mem);
             for mut ep in mem.epochs.drain(..) {
                 ep.data.zeroize();
             }
+            let new_bytes = group_memory_json_bytes(gid, mem);
+            guard.estimated_json_bytes = guard
+                .estimated_json_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
         }
         Ok(())
     }
 
     fn delete_group(&self, gid: &[u8]) -> Result<()> {
-        if let Some(mut mem) = locked(&self.inner)
-            .map_err(|_| Error::Integrity)?
-            .remove(gid)
-        {
+        let mut guard = locked(&self.inner).map_err(|_| Error::Integrity)?;
+        if let Some(mut mem) = guard.groups.remove(gid) {
+            let old_bytes = group_memory_json_bytes(gid, &mem);
+            guard.estimated_json_bytes = guard.estimated_json_bytes.saturating_sub(old_bytes);
             mem.state_data.zeroize();
             for mut ep in mem.epochs.drain(..) {
                 ep.data.zeroize();
@@ -317,6 +402,7 @@ impl GroupStateStorage for SnapshotGroupStore {
         group_id: &[u8],
     ) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, Self::Error> {
         Ok(locked(&self.inner)?
+            .groups
             .get(group_id)
             .map(|g| g.state_data.clone()))
     }
@@ -327,6 +413,7 @@ impl GroupStateStorage for SnapshotGroupStore {
         epoch_id: u64,
     ) -> std::result::Result<Option<Zeroizing<Vec<u8>>>, Self::Error> {
         Ok(locked(&self.inner)?
+            .groups
             .get(group_id)
             .and_then(|g| g.epochs.iter().find(|e| e.id == epoch_id))
             .map(|e| e.data.clone()))
@@ -338,18 +425,24 @@ impl GroupStateStorage for SnapshotGroupStore {
         epoch_inserts: Vec<EpochRecord>,
         epoch_updates: Vec<EpochRecord>,
     ) -> std::result::Result<(), Self::Error> {
-        let mut map = locked(&self.inner)?;
+        let mut store = locked(&self.inner)?;
 
         if state.id.is_empty()
             || state.id.len() > 128
             || state.data.is_empty()
             || state.data.len() > MAX_SNAPSHOT_BYTES
-            || (!map.contains_key(&state.id) && map.len() >= MAX_GROUPS)
+            || (!store.groups.contains_key(&state.id) && store.groups.len() >= MAX_GROUPS)
         {
             return Err(StoreError);
         }
 
-        let mut next = map.get(&state.id).cloned().unwrap_or(GroupMemory {
+        let old_bytes = store
+            .groups
+            .get(&state.id)
+            .map(|existing| group_memory_json_bytes(&state.id, existing))
+            .unwrap_or(0);
+
+        let mut next = store.groups.get(&state.id).cloned().unwrap_or(GroupMemory {
             state_data: Zeroizing::new(Vec::new()),
             epochs: VecDeque::new(),
         });
@@ -384,7 +477,12 @@ impl GroupStateStorage for SnapshotGroupStore {
             }
         }
 
-        map.insert(state.id, next);
+        let new_bytes = group_memory_json_bytes(&state.id, &next);
+        store.groups.insert(state.id, next);
+        store.estimated_json_bytes = store
+            .estimated_json_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(new_bytes);
         Ok(())
     }
 
@@ -393,14 +491,21 @@ impl GroupStateStorage for SnapshotGroupStore {
         group_id: &[u8],
     ) -> std::result::Result<Option<u64>, Self::Error> {
         Ok(locked(&self.inner)?
+            .groups
             .get(group_id)
             .and_then(|g| g.epochs.back().map(|e| e.id)))
     }
 }
 
 #[derive(Clone, Default)]
+struct KeyPackageStoreState {
+    packages: BTreeMap<Vec<u8>, (KeyPackageData, usize)>,
+    estimated_json_bytes: usize,
+}
+
+#[derive(Clone, Default)]
 pub struct SnapshotKeyPackageStore {
-    inner: Arc<Mutex<BTreeMap<Vec<u8>, KeyPackageData>>>,
+    inner: Arc<Mutex<KeyPackageStoreState>>,
 }
 
 impl SnapshotKeyPackageStore {
@@ -412,21 +517,49 @@ impl SnapshotKeyPackageStore {
         })
     }
 
+    fn len(&self) -> Result<usize> {
+        Ok(locked(&self.inner)
+            .map_err(|_| Error::Integrity)?
+            .packages
+            .len())
+    }
+
+    fn estimated_json_bytes(&self) -> Result<usize> {
+        Ok(locked(&self.inner)
+            .map_err(|_| Error::Integrity)?
+            .estimated_json_bytes)
+    }
+
     fn prune_for_insert(&mut self, now_secs: u64, needed: usize) -> Result<()> {
         require(needed <= MAX_PACKAGES, Error::Invalid)?;
-        let mut map = locked(&self.inner).map_err(|_| Error::Integrity)?;
-        map.retain(|_, pkg| pkg.expiration > now_secs);
+        let mut store = locked(&self.inner).map_err(|_| Error::Integrity)?;
+        let mut removed_bytes = 0usize;
+        store.packages.retain(|_, (pkg, size)| {
+            if pkg.expiration > now_secs {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(*size);
+                false
+            }
+        });
+        store.estimated_json_bytes = store.estimated_json_bytes.saturating_sub(removed_bytes);
         let limit = MAX_PACKAGES - needed;
-        while map.len() > limit {
-            let oldest = map
+        while store.packages.len() > limit {
+            let oldest = store
+                .packages
                 .iter()
-                .min_by(|(id_a, pkg_a), (id_b, pkg_b)| {
-                    pkg_a.expiration.cmp(&pkg_b.expiration).then_with(|| id_a.cmp(id_b))
+                .min_by(|(id_a, (pkg_a, _)), (id_b, (pkg_b, _))| {
+                    pkg_a
+                        .expiration
+                        .cmp(&pkg_b.expiration)
+                        .then_with(|| id_a.cmp(id_b))
                 })
                 .map(|(id, _)| id.clone());
             match oldest {
                 Some(id) => {
-                    map.remove(&id);
+                    if let Some((_, size)) = store.packages.remove(&id) {
+                        store.estimated_json_bytes = store.estimated_json_bytes.saturating_sub(size);
+                    }
                 }
                 None => break,
             }
@@ -436,10 +569,11 @@ impl SnapshotKeyPackageStore {
 
     fn dump(&self) -> Result<BTreeMap<String, KeyPackageData>> {
         let guard = locked(&self.inner).map_err(|_| Error::Integrity)?;
-        require(guard.len() <= MAX_PACKAGES, Error::Invalid)?;
+        require(guard.packages.len() <= MAX_PACKAGES, Error::Invalid)?;
         Ok(guard
+            .packages
             .iter()
-            .map(|(id, data)| (encode(id), data.clone()))
+            .map(|(id, (data, _))| (encode(id), data.clone()))
             .collect())
     }
 
@@ -452,6 +586,7 @@ impl SnapshotKeyPackageStore {
 
         require(map.len() <= MAX_PACKAGES, Error::Invalid)?;
         let mut out = BTreeMap::new();
+        let mut estimated_json_bytes = 0usize;
 
         for (encoded_id, data) in map {
             let id = decode_bounded(&encoded_id, 32)?;
@@ -480,11 +615,16 @@ impl SnapshotKeyPackageStore {
                 Error::Integrity,
             )?;
 
-            require(out.insert(id, data).is_none(), Error::Invalid)?;
+            let entry_bytes = key_package_json_bytes(id.len(), &data);
+            require(out.insert(id, (data, entry_bytes)).is_none(), Error::Invalid)?;
+            estimated_json_bytes = estimated_json_bytes.saturating_add(entry_bytes);
         }
 
         Ok(Self {
-            inner: Arc::new(Mutex::new(out)),
+            inner: Arc::new(Mutex::new(KeyPackageStoreState {
+                packages: out,
+                estimated_json_bytes,
+            })),
         })
     }
 }
@@ -493,7 +633,10 @@ impl KeyPackageStorage for SnapshotKeyPackageStore {
     type Error = StoreError;
 
     fn delete(&mut self, id: &[u8]) -> std::result::Result<(), Self::Error> {
-        locked(&self.inner)?.remove(id);
+        let mut store = locked(&self.inner)?;
+        if let Some((_, size)) = store.packages.remove(id) {
+            store.estimated_json_bytes = store.estimated_json_bytes.saturating_sub(size);
+        }
         Ok(())
     }
 
@@ -502,13 +645,16 @@ impl KeyPackageStorage for SnapshotKeyPackageStore {
         id: Vec<u8>,
         pkg: KeyPackageData,
     ) -> std::result::Result<(), Self::Error> {
-        let mut map = locked(&self.inner)?;
+        let mut store = locked(&self.inner)?;
 
-        if id.len() != 32 || map.len() >= MAX_PACKAGES || map.contains_key(&id) {
+        if id.len() != 32 || store.packages.len() >= MAX_PACKAGES || store.packages.contains_key(&id)
+        {
             return Err(StoreError);
         }
 
-        map.insert(id, pkg);
+        let entry_bytes = key_package_json_bytes(id.len(), &pkg);
+        store.packages.insert(id, (pkg, entry_bytes));
+        store.estimated_json_bytes = store.estimated_json_bytes.saturating_add(entry_bytes);
         Ok(())
     }
 
@@ -516,7 +662,10 @@ impl KeyPackageStorage for SnapshotKeyPackageStore {
         &self,
         id: &[u8],
     ) -> std::result::Result<Option<KeyPackageData>, Self::Error> {
-        Ok(locked(&self.inner)?.get(id).cloned())
+        Ok(locked(&self.inner)?
+            .packages
+            .get(id)
+            .map(|(data, _)| data.clone()))
     }
 }
 
@@ -779,6 +928,71 @@ impl MlsDevice {
         })
     }
 
+    fn estimated_snapshot_bytes(&self) -> Result<usize> {
+        let header = 512usize
+            .saturating_add(self.identity.instance_id.len())
+            .saturating_add(self.identity.user_id.len())
+            .saturating_add(self.identity.device_id.len());
+        let pending_bytes: usize = self
+            .pending_commits
+            .values()
+            .map(|b| {
+                192usize
+                    .saturating_add(b.group_id_b64.len().saturating_mul(2))
+                    .saturating_add(b.commit_b64.len())
+                    .saturating_add(b.welcome_b64.as_ref().map_or(4, |w| w.len().saturating_add(2)))
+                    .saturating_add(b.next_tree_hash_hex.len())
+            })
+            .sum();
+        let used_bytes = self.used_packages.len().saturating_mul(48);
+        Ok(header
+            .saturating_add(self.kp_store.estimated_json_bytes()?)
+            .saturating_add(self.group_store.estimated_json_bytes()?)
+            .saturating_add(pending_bytes)
+            .saturating_add(used_bytes))
+    }
+
+    fn build_snapshot(&self) -> Result<DeviceSnapshot> {
+        require(
+            self.pending_commits.len() <= MAX_GROUPS
+                && self.used_packages.len() <= MAX_USED_PACKAGES,
+            Error::Invalid,
+        )?;
+        Ok(DeviceSnapshot {
+            format: "daydream.mls.device/1".into(),
+            ciphersuite: MLS_CIPHERSUITE_ID,
+            identity: self.identity.clone(),
+            signing_secret_b64: SecretText(encode(&*self.signing_secret)),
+            signing_public_b64: encode(&self.signing_public),
+            key_packages: self.kp_store.dump()?,
+            groups: self.group_store.dump()?,
+            pending_commits: self.pending_commits.clone(),
+            used_packages: self.used_packages.iter().cloned().collect(),
+        })
+    }
+
+    fn check_snapshot_limits(&self) -> Result<()> {
+        require(
+            self.pending_commits.len() <= MAX_GROUPS
+                && self.used_packages.len() <= MAX_USED_PACKAGES
+                && self.kp_store.len()? <= MAX_PACKAGES
+                && self.group_store.len()? <= MAX_GROUPS,
+            Error::Invalid,
+        )?;
+        let estimated = self.estimated_snapshot_bytes()?;
+        if estimated <= MAX_SNAPSHOT_BYTES.saturating_sub(SNAPSHOT_EXACT_CHECK_MARGIN) {
+            return Ok(());
+        }
+        // Only perform an exact, zero-buffer serialized size count when approaching the 4 MiB cliff.
+        let snap = self.build_snapshot()?;
+        let mut counter = CountingWriter {
+            count: 0,
+            limit: Some(MAX_SNAPSHOT_BYTES),
+        };
+        serde_json::to_writer(&mut counter, &snap).map_err(|_| Error::Invalid)?;
+        Ok(())
+    }
+
     // No operation publishes partially mutated state.
     fn transaction<T>(
         &mut self,
@@ -787,8 +1001,9 @@ impl MlsDevice {
         let mut next = self.fork()?;
         let output = operation(&mut next)?;
 
-        // Reject mutations that cannot subsequently be persisted.
-        drop(next.export_snapshot()?);
+        // Reject mutations that cannot subsequently be persisted via O(1) incremental
+        // size accounting (falling back to zero-buffer exact counting near the 4 MiB cap).
+        next.check_snapshot_limits()?;
 
         *self = next;
         Ok(output)
@@ -862,27 +1077,12 @@ impl MlsDevice {
     }
 
     pub fn export_snapshot(&self) -> Result<Zeroizing<String>> {
-        require(
-            self.pending_commits.len() <= MAX_GROUPS
-                && self.used_packages.len() <= MAX_USED_PACKAGES,
-            Error::Invalid,
-        )?;
+        let snap = self.build_snapshot()?;
+        let initial_cap = self
+            .estimated_snapshot_bytes()?
+            .clamp(INITIAL_SNAPSHOT_CAPACITY, MAX_SNAPSHOT_BYTES);
 
-        let snap = DeviceSnapshot {
-            format: "daydream.mls.device/1".into(),
-            ciphersuite: MLS_CIPHERSUITE_ID,
-            identity: self.identity.clone(),
-            signing_secret_b64: SecretText(encode(&*self.signing_secret)),
-            signing_public_b64: encode(&self.signing_public),
-            key_packages: self.kp_store.dump()?,
-            groups: self.group_store.dump()?,
-            pending_commits: self.pending_commits.clone(),
-            used_packages: self.used_packages.iter().cloned().collect(),
-        };
-
-        let mut writer = SnapshotWriter(Zeroizing::new(Vec::with_capacity(
-            MAX_SNAPSHOT_BYTES,
-        )));
+        let mut writer = SnapshotWriter(Zeroizing::new(Vec::with_capacity(initial_cap)));
 
         serde_json::to_writer(&mut writer, &snap).map_err(|_| Error::Invalid)?;
 
@@ -984,7 +1184,7 @@ impl MlsDevice {
                 let guard = locked(&device.group_store.inner)
                     .map_err(|_| Error::Integrity)?;
 
-                let record = guard.get(gid).ok_or(Error::Integrity)?;
+                let record = guard.groups.get(gid).ok_or(Error::Integrity)?;
 
                 require(
                     record.epochs.len() <= MAX_RETAINED_EPOCHS
@@ -1397,6 +1597,24 @@ impl MlsDevice {
     }
 
     pub fn join_from_welcome(&mut self, welcome: &str) -> Result<MlsGroupSummary> {
+        self.join_from_welcome_inner(welcome, None)
+    }
+
+    pub fn join_from_welcome_expected(
+        &mut self,
+        welcome: &str,
+        expected_gid: &[u8],
+        expected_epoch: u64,
+    ) -> Result<MlsGroupSummary> {
+        valid_gid(expected_gid)?;
+        self.join_from_welcome_inner(welcome, Some((expected_gid, expected_epoch)))
+    }
+
+    fn join_from_welcome_inner(
+        &mut self,
+        welcome: &str,
+        expected: Option<(&[u8], u64)>,
+    ) -> Result<MlsGroupSummary> {
         self.transaction(|next| {
             let msg = read_message(welcome, MAX_CONTROL_BYTES)?;
             let refs = msg.welcome_key_package_references();
@@ -1430,6 +1648,12 @@ impl MlsDevice {
 
             let summary = next.check_group(&gid, &group)?;
             require(summary.epoch > 0, Error::Integrity)?;
+            if let Some((wanted_gid, wanted_epoch)) = expected {
+                require(
+                    gid.as_slice() == wanted_gid && summary.epoch == wanted_epoch,
+                    Error::Integrity,
+                )?;
+            }
 
             group.write_to_storage().map_err(|_| Error::Integrity)?;
 
@@ -1920,45 +2144,48 @@ mod tests {
         let mut device = MlsDevice::generate("hotel", "alice", "pc").unwrap();
         // Fill the KeyPackage store to MAX_PACKAGES with expired entries.
         {
-            let mut map = locked(&device.kp_store.inner).unwrap();
+            let mut store = locked(&device.kp_store.inner).unwrap();
             for i in 0..MAX_PACKAGES {
                 let mut id = [0u8; 32];
                 id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                map.insert(
-                    id.to_vec(),
-                    KeyPackageData::new(vec![1; 16], vec![2; 32].into(), vec![3; 32].into(), 1),
-                );
+                let pkg = KeyPackageData::new(vec![1; 16], vec![2; 32].into(), vec![3; 32].into(), 1);
+                let sz = key_package_json_bytes(id.len(), &pkg);
+                store.packages.insert(id.to_vec(), (pkg, sz));
+                store.estimated_json_bytes = store.estimated_json_bytes.saturating_add(sz);
             }
-            assert_eq!(map.len(), MAX_PACKAGES);
+            assert_eq!(store.packages.len(), MAX_PACKAGES);
         }
         // 1025th generation prunes expired entries and succeeds.
         let fresh = device.generate_key_package().unwrap();
         assert_eq!(fresh.ciphersuite, MLS_CIPHERSUITE_ID);
-        assert_eq!(locked(&device.kp_store.inner).unwrap().len(), 1);
+        assert_eq!(locked(&device.kp_store.inner).unwrap().packages.len(), 1);
 
         // Fill to MAX_PACKAGES with non-expired entries, then batch-generate 16:
         // oldest unused entries are evicted cleanly so cap is never wedged.
         let far_future = MlsTime::now().seconds_since_epoch().saturating_add(86_400);
         {
-            let mut map = locked(&device.kp_store.inner).unwrap();
+            let mut store = locked(&device.kp_store.inner).unwrap();
             for i in 0..(MAX_PACKAGES - 1) {
                 let mut id = [0xAAu8; 32];
                 id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-                map.insert(
-                    id.to_vec(),
-                    KeyPackageData::new(
-                        vec![1; 16],
-                        vec![2; 32].into(),
-                        vec![3; 32].into(),
-                        far_future + i as u64,
-                    ),
+                let pkg = KeyPackageData::new(
+                    vec![1; 16],
+                    vec![2; 32].into(),
+                    vec![3; 32].into(),
+                    far_future + i as u64,
                 );
+                let sz = key_package_json_bytes(id.len(), &pkg);
+                store.packages.insert(id.to_vec(), (pkg, sz));
+                store.estimated_json_bytes = store.estimated_json_bytes.saturating_add(sz);
             }
-            assert_eq!(map.len(), MAX_PACKAGES);
+            assert_eq!(store.packages.len(), MAX_PACKAGES);
         }
         let batch = device.generate_key_packages(16).unwrap();
         assert_eq!(batch.len(), 16);
-        assert_eq!(locked(&device.kp_store.inner).unwrap().len(), MAX_PACKAGES);
+        assert_eq!(
+            locked(&device.kp_store.inner).unwrap().packages.len(),
+            MAX_PACKAGES
+        );
 
         // Advance 5 self-update epochs and verify snapshot retains exactly MAX_RETAINED_EPOCHS (2).
         let mut alice = MlsDevice::generate("hotel", "alice", "pc-epochs").unwrap();
@@ -2227,5 +2454,47 @@ mod tests {
             b"post-removal-inflight-5"
         );
         assert!(bob.decrypt_application(gid, &ct_e5_inflight).is_err());
+    }
+
+    #[test]
+    fn incremental_size_accounting_tracks_batch_64_kps_and_expected_welcome_rolls_back() {
+        let mut alice = MlsDevice::generate("hotel", "alice", "alice-batch").unwrap();
+        let mut bob = MlsDevice::generate("hotel", "bob", "bob-batch").unwrap();
+
+        // Batch 64 KeyPackages in one transaction with incremental accounting.
+        let batch = bob.generate_key_packages(64).unwrap();
+        assert_eq!(batch.len(), 64);
+
+        let est = bob.estimated_snapshot_bytes().unwrap();
+        let snap = bob.export_snapshot().unwrap();
+        // Estimate must stay above or closely track actual serialized length and fit inside cap.
+        assert!(snap.len() < MAX_SNAPSHOT_BYTES);
+        assert!(
+            est >= snap.len().saturating_sub(4096) && est <= snap.len().saturating_add(16384),
+            "incremental estimate {est} drifted from actual snapshot len {}",
+            snap.len()
+        );
+
+        // Verify join_from_welcome_expected rolls back atomically on wrong group/epoch
+        // without consuming the KeyPackage or performing a snapshot round-trip.
+        let gid = b"welcome-rollback-room";
+        alice.create_group(gid).unwrap();
+        let add = alice
+            .prepare_add_member(gid, &batch[0].package_b64)
+            .unwrap();
+        alice.confirm_pending_commit(gid).unwrap();
+        let welcome = add.welcome_b64.as_deref().unwrap();
+
+        assert!(
+            bob.join_from_welcome_expected(welcome, b"wrong-room", 1)
+                .is_err()
+        );
+        assert!(bob.join_from_welcome_expected(welcome, gid, 2).is_err());
+        assert!(bob.group_summary(gid).is_err());
+
+        // Exact expected gid + epoch still succeeds cleanly because prior failures rolled back.
+        let joined = bob.join_from_welcome_expected(welcome, gid, 1).unwrap();
+        assert_eq!(joined.epoch, 1);
+        assert_eq!(joined.group_id_b64, encode(gid));
     }
 }

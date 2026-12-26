@@ -542,8 +542,87 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   assert.equal(locked.ok, false);
   assert.equal(locked.code, "PASSWORD_LOCKED");
   assert.equal(idbOpens, 1, "worker must reuse single open IDB handle");
+
+  // PERF-P1-3: Hot vault cache reuses in-memory DeviceVault across repeated syncSealItem /
+  // syncOpenItem / mlsGroupSummary / 64-KP batch calls without re-invoking DeviceVault.resume,
+  // and cleanly invalidates when IndexedDB revision advances externally (multi-tab write).
+  const origResume = DeviceVault.resume;
+  let resumeCalls = 0;
+  DeviceVault.resume = (...a) => {
+    resumeCalls += 1;
+    return origResume.apply(DeviceVault, a);
+  };
+  try {
+    const syncKey = crypto.getRandomValues(new Uint8Array(32));
+    const syncScope = {
+      instanceId: "inst-w",
+      userId: "alice-w",
+      dreamId: "dream-hot",
+      objectId: "obj-hot",
+      keyVersion: 1,
+      itemId: "item-1",
+      revision: 1,
+    };
+    const commitsBeforeHot = idbWriteCommits;
+    for (let i = 0; i < 10; i++) {
+      const sealedItem = await callWorker({
+        ...base,
+        op: "syncSealItem",
+        args: {
+          deviceId: device.deviceId,
+          keyBytes: new Uint8Array(syncKey),
+          scope: { ...syncScope, itemId: `item-${i}` },
+          plaintext: new TextEncoder().encode(`payload-${i}`),
+        },
+      });
+      assert.equal(sealedItem.ok, true);
+      const openedItem = await callWorker({
+        ...base,
+        op: "syncOpenItem",
+        args: {
+          deviceId: device.deviceId,
+          keyBytes: new Uint8Array(syncKey),
+          packet: sealedItem.value,
+        },
+      });
+      assert.equal(openedItem.ok, true);
+      assert.equal(new TextDecoder().decode(openedItem.value), `payload-${i}`);
+    }
+    assert.equal(
+      resumeCalls,
+      0,
+      "hot vault cache must avoid DeviceVault.resume on repeated sync ops",
+    );
+    assert.equal(idbWriteCommits, commitsBeforeHot, "read-only sync ops must not commit to IDB");
+
+    // Batch 64 KeyPackages in worker executes in a single IDB commit using cached hot vault.
+    const batch64 = await callWorker({
+      ...base,
+      op: "mlsGenerateKeyPackages",
+      args: { deviceId: device.deviceId, count: 64 },
+    });
+    assert.equal(batch64.ok, true);
+    assert.equal(batch64.value.packages.length, 64);
+    assert.equal(resumeCalls, 0, "64-KP batch must reuse hot vault without resume");
+    assert.equal(idbWriteCommits - commitsBeforeHot, 1, "64-KP batch must commit once");
+
+    // Simulate another tab updating IndexedDB revision -> hot vault MUST invalidate & resume fresh.
+    const scopeKey = JSON.stringify(["inst-w", "alice-w"]);
+    const record = storeData.get(scopeKey);
+    storeData.set(scopeKey, { ...record, revision: (record.revision ?? 0) + 1 });
+    const afterExternalUpdate = await callWorker({
+      ...base,
+      op: "mlsGroupSummary",
+      args: { deviceId: device.deviceId, groupIdB64: gid },
+    });
+    assert.equal(afterExternalUpdate.ok, true);
+    assert.equal(resumeCalls, 1, "external IDB revision bump must invalidate hot vault and resume");
+  } finally {
+    DeviceVault.resume = origResume;
+  }
+
   globalThis.fetch = origFetch;
   console.log(
-    "Worker.js IDB handle reuse, read-only zero-commit, buffer wipe & sealed UnlockGuard lockout OK",
+    "Worker.js IDB handle reuse, hot vault cache, read-only zero-commit, buffer wipe & sealed UnlockGuard lockout OK",
   );
 }

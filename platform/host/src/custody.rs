@@ -1177,14 +1177,8 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
             let count = args["count"]
                 .as_u64()
                 .filter(|&n| (1..=64).contains(&n))
-                .ok_or(())? as usize;
-            let mut packages = Vec::with_capacity(count);
-            for _ in 0..count {
-                let wire = vault.mls_generate_key_package().map_err(|_| ())?;
-                let parsed: Value = serde_json::from_str(&wire).map_err(|_| ())?;
-                packages.push(parsed);
-            }
-            Ok(PendingOutput::Json(json!({ "packages": packages })))
+                .ok_or(())? as u32;
+            parse_json(vault.mls_generate_key_packages(count))
         }
         "mlsCreateGroup" => parse_json(vault.mls_create_group(gid()?)),
         "mlsPrepareAddMember" => {
