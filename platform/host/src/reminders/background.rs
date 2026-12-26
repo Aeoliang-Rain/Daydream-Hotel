@@ -117,8 +117,10 @@ impl Login {
             let envelope = self.inbox(json!({"op":"pull"})).await?;
             for item in envelope["items"].as_array()?.iter().take(16) {
                 if let Some(job) = self.authorize(item).await {
-                    let lock = self.local.connection.lock().await;
-                    self.current(&lock)?;
+                    {
+                        let lock = self.local.connection.lock().await;
+                        self.current(&lock)?;
+                    }
                     let _ = device(job).await.ok()?;
                 }
             }

@@ -14,15 +14,17 @@ impl Hub {
                 if input.len() != 64 || !input.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(bad());
                 }
-                self.approve(
-                    &json!({"id":uuid(d,"id")?,"duration":"once","perMinute":1}),
-                    Scope {
-                        binding: json!({"digest":input,"dream":"studio.local"}),
-                        object: None,
-                        actions: BTreeMap::new(),
-                        views: vec!["compile".to_owned()],
-                    },
-                )
+                Ok(self
+                    .approve_in_memory(
+                        &json!({"id":uuid(d,"id")?,"duration":"once","perMinute":1}),
+                        Scope {
+                            binding: json!({"digest":input,"dream":"studio.local"}),
+                            object: None,
+                            actions: BTreeMap::new(),
+                            views: vec!["compile".to_owned()],
+                        },
+                    )?
+                    .0)
             }
             _ => Err(bad()),
         }

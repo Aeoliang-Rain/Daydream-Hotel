@@ -216,10 +216,136 @@ fn post_wm_close_for_pid(pid: u32) {
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(pid as isize)) };
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn write_bootstrap_redirect(
+    profile: &std::path::Path,
+    target_url: &str,
+) -> std::io::Result<(PathBuf, String)> {
+    let escaped_target = target_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let bootstrap_path = profile.join("bootstrap.html");
+    let bootstrap_html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={escaped_target}\">"
+    );
+    std::fs::write(&bootstrap_path, bootstrap_html)?;
+    let file_url = Url::from_file_path(&bootstrap_path)
+        .map_err(|_| std::io::Error::other("Invalid bootstrap path"))?;
+    Ok((bootstrap_path, file_url.to_string()))
+}
+
+#[cfg(any(windows, test))]
+fn verify_ancestor_chain_creation_times<F>(
+    root_pid: u32,
+    root_created_at: u64,
+    candidate_pid: u32,
+    parents: &std::collections::HashMap<u32, u32>,
+    mut creation_time: F,
+) -> bool
+where
+    F: FnMut(u32) -> Option<u64>,
+{
+    if candidate_pid == 0 || root_pid == 0 || root_created_at == 0 {
+        return false;
+    }
+    if candidate_pid == root_pid {
+        return true;
+    }
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = candidate_pid;
+    let mut reached_root = false;
+    for _ in 0..16 {
+        if chain.contains(&cur) {
+            return false;
+        }
+        chain.push(cur);
+        let Some(&parent) = parents.get(&cur) else {
+            break;
+        };
+        if parent == 0 || parent == cur {
+            break;
+        }
+        if parent == root_pid {
+            reached_root = true;
+            break;
+        }
+        cur = parent;
+    }
+    if !reached_root {
+        return false;
+    }
+    let mut prev_created = root_created_at;
+    for &pid in chain.iter().rev() {
+        let Some(created) = creation_time(pid) else {
+            return false;
+        };
+        if created == 0 || created < prev_created {
+            return false;
+        }
+        prev_created = created;
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) struct JobHandle(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl JobHandle {
+    fn create_for_process(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::{
+            Win32::{
+                Foundation::HANDLE,
+                System::JobObjects::{
+                    AssignProcessToJobObject, CreateJobObjectW,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    JobObjectExtendedLimitInformation, SetInformationJobObject,
+                },
+            },
+            core::PCWSTR,
+        };
+        // SAFETY: CreateJobObjectW returns a newly created kernel handle that we immediately
+        // wrap in OwnedHandle so it is always closed on drop.
+        let job = unsafe {
+            let raw = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            OwnedHandle::from_raw_handle(raw.0)
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` is properly initialized and sized for JobObjectExtendedLimitInformation.
+        unsafe {
+            SetInformationJobObject(
+                HANDLE(job.as_raw_handle()),
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), proc_handle).ok()?;
+        }
+        Some(Self(job))
+    }
+
+    fn as_raw(&self) -> windows::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        windows::Win32::Foundation::HANDLE(self.0.as_raw_handle())
+    }
+
+    fn terminate(&self) {
+        use windows::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: valid Job Object handle owned by self.
+        let _ = unsafe { TerminateJobObject(self.as_raw(), 0) };
+    }
+}
+
 #[cfg(windows)]
 pub(crate) struct SpawnedBrowser {
     pid: u32,
     process: std::os::windows::io::OwnedHandle,
+    job: Option<Arc<JobHandle>>,
     created_at: u64,
     close_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
@@ -260,13 +386,26 @@ impl SpawnedBrowser {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         use windows::Win32::Foundation::HANDLE;
         let process = child.as_handle().try_clone_to_owned().ok()?;
-        let created_at = Self::creation_time(HANDLE(process.as_raw_handle()));
+        let proc_raw = HANDLE(process.as_raw_handle());
+        let created_at = Self::creation_time(proc_raw);
+        let job = JobHandle::create_for_process(proc_raw).map(Arc::new);
         Some(Self {
             pid: child.id(),
             process,
+            job,
             created_at,
             close_tx: std::sync::Mutex::new(close_tx),
         })
+    }
+
+    fn job_handle(&self) -> Option<Arc<JobHandle>> {
+        self.job.clone()
+    }
+
+    pub(crate) fn terminate_job(&self) {
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
     }
 
     pub(crate) fn close(&self) {
@@ -293,23 +432,44 @@ impl SpawnedBrowser {
 
     fn owns_pid(&self, candidate_pid: u32) -> bool {
         use std::collections::HashMap;
-        use windows::Win32::{
-            Foundation::CloseHandle,
-            System::{
-                Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                    TH32CS_SNAPPROCESS,
+        use windows::{
+            Win32::{
+                Foundation::CloseHandle,
+                System::{
+                    Diagnostics::ToolHelp::{
+                        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                        TH32CS_SNAPPROCESS,
+                    },
+                    JobObjects::IsProcessInJob,
+                    Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
                 },
-                Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
             },
+            core::BOOL,
         };
         if candidate_pid == 0 || !self.is_alive() {
             return false;
         }
+        // Primary path: kernel-enforced Windows Job Object membership (immune to PID reuse).
+        if let Some(job) = &self.job {
+            // SAFETY: valid process and job handles with initialized out-param.
+            let in_job = unsafe {
+                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, candidate_pid) {
+                    Ok(h) => {
+                        let mut result = BOOL(0);
+                        let ok = IsProcessInJob(h, Some(job.as_raw()), &mut result).is_ok();
+                        let _ = CloseHandle(h);
+                        ok && result.as_bool()
+                    }
+                    Err(_) => false,
+                }
+            };
+            return in_job;
+        }
         if candidate_pid == self.pid {
             return true;
         }
-        // Walk process tree (msedge.exe spawns NetworkService child process).
+        // Fallback path when job assignment was unavailable: verify EVERY hop in the
+        // ancestor chain has monotonically non-decreasing creation time >= self.created_at.
         let parents = unsafe {
             let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
                 return false;
@@ -330,40 +490,22 @@ impl SpawnedBrowser {
             let _ = CloseHandle(snap);
             map
         };
-        let mut cur = candidate_pid;
-        let mut descendant = false;
-        for _ in 0..16 {
-            let Some(&parent) = parents.get(&cur) else {
-                break;
-            };
-            if parent == 0 || parent == cur {
-                break;
-            }
-            if parent == self.pid {
-                descendant = true;
-                break;
-            }
-            cur = parent;
-        }
-        if !descendant {
-            return false;
-        }
-        if self.created_at > 0 {
-            let child_created = unsafe {
-                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, candidate_pid) {
+        verify_ancestor_chain_creation_times(
+            self.pid,
+            self.created_at,
+            candidate_pid,
+            &parents,
+            |pid| unsafe {
+                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                     Ok(h) => {
                         let t = Self::creation_time(h);
                         let _ = CloseHandle(h);
-                        t
+                        (t > 0).then_some(t)
                     }
-                    Err(_) => return false,
+                    Err(_) => None,
                 }
-            };
-            if child_created == 0 || child_created < self.created_at {
-                return false;
-            }
-        }
-        true
+            },
+        )
     }
 
     pub(crate) fn owns_tcp_peer(&self, peer_addr: SocketAddr, local_port: u16) -> bool {
@@ -539,6 +681,12 @@ struct Access {
     boot: Option<String>,
     born: std::time::Instant,
     initial: String,
+    #[cfg(windows)]
+    renderer: Option<Arc<SpawnedBrowser>>,
+    #[cfg(windows)]
+    require_renderer: bool,
+    #[cfg(windows)]
+    bootstrap_file: Option<PathBuf>,
 }
 impl Access {
     fn new(initial: &str) -> Self {
@@ -552,31 +700,129 @@ impl Access {
             boot: Some(secret()),
             born: std::time::Instant::now(),
             initial: initial.into(),
+            #[cfg(windows)]
+            renderer: None,
+            #[cfg(windows)]
+            require_renderer: false,
+            #[cfg(windows)]
+            bootstrap_file: None,
         }
     }
 }
 #[cfg(any(windows, target_os = "android"))]
 fn rotate(s: &Local, next: &str) -> String {
     let mut key = s.access.lock().unwrap();
-    *key = Access::new(next);
-    key.boot.clone().unwrap()
-}
-async fn activate(State(s): State<Shared>, h: HeaderMap) -> Outcome<Json<Value>> {
+    let mut fresh = Access::new(next);
     #[cfg(windows)]
-    let context = s.connection.lock().await.as_ref().filter(|c|c.binding.owner.is_some()).map(|c|c.binding.generation.clone());
+    {
+        fresh.renderer = key.renderer.clone();
+        fresh.require_renderer = key.require_renderer;
+        fresh.bootstrap_file = key.bootstrap_file.take();
+    }
+    let boot = fresh.boot.clone().unwrap();
+    *key = fresh;
+    boot
+}
+#[cfg(windows)]
+pub(crate) fn arm_desktop_window(
+    s: &Local,
+    mut next: Access,
+    browser: Arc<SpawnedBrowser>,
+    bootstrap_file: PathBuf,
+) {
+    next.renderer = Some(browser);
+    next.require_renderer = true;
+    next.bootstrap_file = Some(bootstrap_file);
+    let old_bootstrap = {
+        let mut key = s.access.lock().unwrap();
+        let old = key.bootstrap_file.take();
+        *key = next;
+        old
+    };
+    if let Some(path) = old_bootstrap {
+        let _ = std::fs::remove_file(path);
+    }
+}
+#[cfg(windows)]
+pub(crate) fn disarm_desktop_window(s: &Local) {
+    let old_bootstrap = {
+        let mut key = s.access.lock().unwrap();
+        let old = key.bootstrap_file.take();
+        let mut fresh = Access::new("new");
+        fresh.boot = None;
+        fresh.renderer = None;
+        fresh.require_renderer = true;
+        *key = fresh;
+        old
+    };
+    if let Some(path) = old_bootstrap {
+        let _ = std::fs::remove_file(path);
+    }
+}
+async fn activate(
+    State(s): State<Shared>,
+    extensions: axum::http::Extensions,
+    h: HeaderMap,
+) -> Outcome<Json<Value>> {
+    #[cfg(windows)]
+    {
+        let (renderer, require_renderer) = {
+            let key = s.access.lock().unwrap();
+            (key.renderer.clone(), key.require_renderer)
+        };
+        if renderer.is_some() || require_renderer {
+            let browser = renderer
+                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?;
+            let peer = extensions
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?
+                .0;
+            let port = s.port;
+            let owns = tokio::task::spawn_blocking(move || browser.owns_tcp_peer(peer, port))
+                .await
+                .unwrap_or(false);
+            if !owns {
+                return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
+            }
+        }
+    }
     #[cfg(not(windows))]
-    let context:Option<String>=None;
-    let mut key = s.access.lock().unwrap();
-    let boot = key
-        .boot
+    let _ = extensions;
+    #[cfg(windows)]
+    let context = s
+        .connection
+        .lock()
+        .await
         .as_ref()
-        .filter(|_| key.born.elapsed() < Duration::from_secs(90))
-        .ok_or_else(signed_out)?;
-    verify(&s, &h, boot)?;
-    key.boot.take();
+        .filter(|c| c.binding.owner.is_some())
+        .map(|c| c.binding.generation.clone());
+    #[cfg(not(windows))]
+    let context: Option<String> = None;
+    let (ticket, initial, bootstrap_to_remove) = {
+        let mut key = s.access.lock().unwrap();
+        let boot = key
+            .boot
+            .as_ref()
+            .filter(|_| key.born.elapsed() < Duration::from_secs(90))
+            .ok_or_else(signed_out)?;
+        verify(&s, &h, boot)?;
+        key.boot.take();
+        #[cfg(windows)]
+        let bootstrap = key.bootstrap_file.take();
+        #[cfg(not(windows))]
+        let bootstrap: Option<PathBuf> = None;
+        (key.ticket.clone(), key.initial.clone(), bootstrap)
+    };
+    if let Some(path) = bootstrap_to_remove {
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
+    }
     Ok(Json(json!({
-        "session":key.ticket,"initial":key.initial,"context":context,
-        "platform":std::env::consts::OS
+        "session": ticket,
+        "initial": initial,
+        "context": context,
+        "platform": std::env::consts::OS
     })))
 }
 fn check(s: &Local, h: &HeaderMap) -> Outcome<()> {
@@ -656,21 +902,22 @@ pub(crate) async fn revoke_cloud_session(
     }
     Ok(())
 }
-async fn fetch_staged_me(
-    c: &Connection,
+async fn fetch_staged_me_parts(
+    http: &reqwest::Client,
+    entry: &str,
+    routing: &str,
     session: &str,
     visit: Option<&HeaderValue>,
     privacy: Option<&approval::Session>,
 ) -> Value {
-    let Ok(cookie) = combine(&c.routing, session) else {
+    let Ok(cookie) = combine(routing, session) else {
         return Value::Null;
     };
-    let mut req = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
+    let mut req = http
+        .post(format!("{entry}/client/rpc"))
         .timeout(Duration::from_secs(4))
         .header(header::COOKIE, cookie)
-        .header("origin", &c.entry)
+        .header("origin", entry)
         .header("x-daydream", "4")
         .json(&json!({"command":"me","data":{}}));
     if let Some(p) = privacy {
@@ -690,6 +937,18 @@ async fn connect(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
+    {
+        let lock = s.connection.lock().await;
+        check(&s, &h)?;
+        if lock
+            .as_ref()
+            .is_some_and(|v| v.session.is_some() || v.pending.is_some() || v.staged.is_some())
+        {
+            return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+        }
+    }
+    let c = resolve(&s, v).await?;
+    let out = json!({"instance":c.instance,"product":s.product,"modes":c.modes,"legal":c.legal});
     let mut lock = s.connection.lock().await;
     check(&s, &h)?;
     if lock
@@ -698,8 +957,6 @@ async fn connect(
     {
         return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
     }
-    let c = resolve(&s, v).await?;
-    let out = json!({"instance":c.instance,"product":s.product,"modes":c.modes,"legal":c.legal});
     *lock = Some(c);
     Ok(Json(out))
 }
@@ -1034,6 +1291,8 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
     })
 }
+const PRIVACY_TUNNEL_MAX_STREAMS: usize = 6;
+
 struct Pending {
     #[cfg(any(windows,target_os="android"))]
     tool: Option<automation::login::Candidate>,
@@ -1041,7 +1300,7 @@ struct Pending {
     state: String,
     credential: String,
     expires: tokio::time::Instant,
-    channel: Option<BrowserChannel>,
+    channel: Option<Arc<BrowserChannel>>,
     #[cfg(windows)]
     auth_browser: Option<Arc<SpawnedBrowser>>,
 }
@@ -1049,25 +1308,24 @@ struct Pending {
 struct BrowserChannel {
     authority: String,
     streams: tls_channel::Window,
-    single_stream: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(windows)]
     browser: Option<Arc<SpawnedBrowser>>,
 }
 impl BrowserChannel {
     fn new(url: &Url) -> Option<Self> {
+        Self::new_bounded(url, 8)
+    }
+    fn new_privacy(url: &Url) -> Option<Self> {
+        Self::new_bounded(url, PRIVACY_TUNNEL_MAX_STREAMS)
+    }
+    fn new_bounded(url: &Url, limit: usize) -> Option<Self> {
         let authority = format!("{}:{}", url.host()?, url.port_or_known_default()?);
         Some(Self {
             authority,
-            streams: tls_channel::Window::new(),
-            single_stream: None,
+            streams: tls_channel::Window::with_limit(limit),
             #[cfg(windows)]
             browser: None,
         })
-    }
-    fn new_single_stream(url: &Url) -> Option<Self> {
-        let mut ch = Self::new(url)?;
-        ch.single_stream = Some(Arc::new(tokio::sync::Semaphore::new(1)));
-        Some(ch)
     }
     #[cfg(windows)]
     fn attach_browser(&mut self, browser: Arc<SpawnedBrowser>) {
@@ -1094,39 +1352,25 @@ impl BrowserChannel {
             .iter()
             .any(|k| r.headers().contains_key(k))
     }
-    fn accepts_peer(&self, r: &axum::extract::Request, local_port: u16) -> Outcome<()> {
-        if !self.accepts(r) {
-            return Err(fail(StatusCode::FORBIDDEN, "AUTH_TARGET_DENIED"));
-        }
-        #[cfg(windows)]
-        {
-            let browser = self
-                .browser
-                .as_ref()
-                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?;
-            let peer = r
-                .extensions()
-                .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?;
-            if !browser.owns_tcp_peer(peer.0, local_port) {
-                return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
-            }
-        }
-        #[cfg(not(windows))]
-        let _ = local_port;
-        Ok(())
+    #[cfg(windows)]
+    fn owns_peer(&self, peer: SocketAddr, local_port: u16) -> bool {
+        self.browser
+            .as_ref()
+            .is_some_and(|browser| browser.owns_tcp_peer(peer, local_port))
     }
-    fn acquire_lease(
-        &self,
-        remain: Duration,
-    ) -> Option<(tls_channel::Lease, Option<tokio::sync::OwnedSemaphorePermit>)> {
-        let extra = match &self.single_stream {
-            Some(cap) => Some(cap.clone().try_acquire_owned().ok()?),
-            None => None,
-        };
-        let lease = self.streams.acquire(remain)?;
-        Some((lease, extra))
+    fn acquire_lease(&self, remain: Duration) -> Option<tls_channel::Lease> {
+        self.streams.acquire(remain)
     }
+}
+fn valid_loopback_host(headers: &HeaderMap, port: u16) -> bool {
+    if headers.get_all(header::HOST).iter().count() != 1 {
+        return false;
+    }
+    let expected = format!("127.0.0.1:{port}");
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| host == expected)
 }
 // CONNECT is accepted only on the existing application listener. Never use
 // the request URI as an outbound URL. The browser terminates TLS with the
@@ -1140,84 +1384,155 @@ async fn browser_channel(
         if req.uri().authority().is_some() {
             return Err(bad());
         }
+        // SEC-P2-1: Exact loopback Host guard prevents DNS-rebinding reads against /client/info and routes.
+        if !valid_loopback_host(req.headers(), s.port) {
+            return Err(fail(StatusCode::FORBIDDEN, "UNTRUSTED_HOST"));
+        }
+        #[cfg(windows)]
+        {
+            let path = req.uri().path();
+            if path.starts_with("/client/")
+                && !matches!(
+                    path,
+                    "/client/callback" | "/client/callback/done" | "/client/activate"
+                )
+            {
+                let renderer = s.access.lock().unwrap().renderer.clone();
+                if let Some(browser) = renderer {
+                    let peer = req
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                        .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?
+                        .0;
+                    let port = s.port;
+                    let owns =
+                        tokio::task::spawn_blocking(move || browser.owns_tcp_peer(peer, port))
+                            .await
+                            .unwrap_or(false);
+                    if !owns {
+                        return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
+                    }
+                }
+            }
+        }
         return Ok(next.run(req).await);
     }
-    let (request, lease, extra_permit) = {
+    let (request, channel, remain, peer_err, limit_status, limit_err) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(signed_out)?;
-        #[cfg(windows)]
-        let community = c
-            .binding
-            .community
-            .as_ref()
-            .map(|v| v.proxy(c, &req, s.port));
-        #[cfg(not(windows))]
-        let community: Option<
-            Outcome<(
-                reqwest::RequestBuilder,
-                tls_channel::Lease,
-                Option<tokio::sync::OwnedSemaphorePermit>,
-            )>,
-        > = None;
-        if let Some(result) = community {
-            result?
-        } else if let Some(privacy) = c.privacy.as_ref() {
-            privacy.tunnel(c, &req, s.port)?
+        // Route CONNECT strictly by matching target authority so active privacy/manage
+        // tunnels and Studio community windows coexist cleanly without shadowing each other.
+        if let Some(privacy) = c.privacy.as_ref().filter(|p| p.accepts_target(&req)) {
+            let (r, ch, dur) = privacy.prepare_tunnel(c, &req)?;
+            (
+                r,
+                ch,
+                dur,
+                "PRIVACY_LOGIN_REQUIRED",
+                StatusCode::FORBIDDEN,
+                "PRIVACY_LOGIN_REQUIRED",
+            )
         } else {
-            let p = c.pending.as_ref().ok_or_else(signed_out)?;
-            let remain = p
-                .expires
-                .checked_duration_since(tokio::time::Instant::now())
-                .ok_or_else(signed_out)?;
-            let tunnel = p
-                .channel
+            #[cfg(windows)]
+            let community_match = c
+                .binding
+                .community
                 .as_ref()
-                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_TARGET_DENIED"))?;
-            tunnel.accepts_peer(&req, s.port)?;
-            let (lease, extra) = tunnel
-                .acquire_lease(remain)
-                .ok_or_else(|| fail(StatusCode::TOO_MANY_REQUESTS, "AUTH_STREAM_LIMIT"))?;
-            let r = c
-                .http
-                .get(format!("{}/client/identity-tunnel", c.entry))
-                .header(header::ORIGIN, &c.entry)
-                .header("x-daydream", "4")
-                .header(header::COOKIE, combine(&c.routing, &p.credential)?);
-            (r, lease, extra)
+                .filter(|w| w.accepts_target(&req))
+                .map(|w| w.prepare_proxy(c, &req));
+            #[cfg(not(windows))]
+            let community_match: Option<
+                Outcome<(reqwest::RequestBuilder, Arc<BrowserChannel>, Duration)>,
+            > = None;
+
+            if let Some(res) = community_match {
+                let (r, ch, dur) = res?;
+                (
+                    r,
+                    ch,
+                    dur,
+                    "COMMUNITY_DENIED",
+                    StatusCode::FORBIDDEN,
+                    "COMMUNITY_DENIED",
+                )
+            } else if let Some(p) = c.pending.as_ref() {
+                let remain = p
+                    .expires
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .ok_or_else(signed_out)?;
+                let tunnel = p
+                    .channel
+                    .as_ref()
+                    .filter(|ch| ch.accepts(&req))
+                    .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_TARGET_DENIED"))?;
+                let r = c
+                    .http
+                    .get(format!("{}/client/identity-tunnel", c.entry))
+                    .header(header::ORIGIN, &c.entry)
+                    .header("x-daydream", "4")
+                    .header(header::COOKIE, combine(&c.routing, &p.credential)?);
+                (
+                    r,
+                    tunnel.clone(),
+                    remain,
+                    "AUTH_PEER_DENIED",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "AUTH_STREAM_LIMIT",
+                )
+            } else {
+                #[cfg(windows)]
+                if c.binding.community.is_some() {
+                    return Err(fail(StatusCode::FORBIDDEN, "COMMUNITY_DENIED"));
+                }
+                if c.privacy.is_some() {
+                    return Err(fail(StatusCode::FORBIDDEN, "PRIVACY_LOGIN_REQUIRED"));
+                }
+                return Err(signed_out());
+            }
         }
     };
-    let out = tls_channel::open(request).await.ok_or_else(upstream)?;
-    if let Some(extra) = extra_permit {
-        let incoming = hyper::upgrade::on(&mut req);
-        tokio::spawn(async move {
-            let _extra = extra;
-            lease
-                .run(async move {
-                    let mut outgoing = out;
-                    if let Ok(stream) = incoming.await {
-                        let _ = tokio::io::copy_bidirectional(
-                            &mut hyper_util::rt::TokioIo::new(stream),
-                            &mut outgoing,
-                        )
-                        .await;
-                    }
-                })
-                .await;
-        });
-    } else {
-        tls_channel::relay(lease, hyper::upgrade::on(&mut req), out);
+    // Verify Windows TCP peer ownership off-thread with ZERO locks held (`PERF-P1-4`).
+    #[cfg(windows)]
+    {
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .ok_or_else(|| fail(StatusCode::FORBIDDEN, peer_err))?
+            .0;
+        let port = s.port;
+        let ch_for_peer = channel.clone();
+        let owns = tokio::task::spawn_blocking(move || ch_for_peer.owns_peer(peer, port))
+            .await
+            .unwrap_or(false);
+        if !owns {
+            return Err(fail(StatusCode::FORBIDDEN, peer_err));
+        }
     }
+    #[cfg(not(windows))]
+    let _ = peer_err;
+    let lease = channel
+        .acquire_lease(remain)
+        .ok_or_else(|| fail(limit_status, limit_err))?;
+    let out = tls_channel::open(request).await.ok_or_else(upstream)?;
+    tls_channel::relay(lease, hyper::upgrade::on(&mut req), out);
     Ok(StatusCode::OK.into_response())
 }
 
 #[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum ProfileMode {
+    Auth { tunnel: bool },
+    Community,
+}
+
+#[cfg(windows)]
 fn open_isolated(url: &Url, tunnel: bool, port: u16) -> Outcome<Arc<SpawnedBrowser>> {
-    open_profile(url, tunnel, port, None)
+    open_profile(url, ProfileMode::Auth { tunnel }, port, None)
 }
 #[cfg(windows)]
 fn open_profile(
     url: &Url,
-    tunnel: bool,
+    mode: ProfileMode,
     port: u16,
     done: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Outcome<Arc<SpawnedBrowser>> {
@@ -1232,23 +1547,12 @@ fn open_profile(
         .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))?;
     // Write a user-only (0700-ACL) bootstrap redirect so secret prompt/start IDs never appear
     // in msedge.exe argv (`SEC-01`).
-    let escaped_target = url
-        .as_str()
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let bootstrap_path = profile.join("bootstrap.html");
-    let bootstrap_html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={escaped_target}\">"
-    );
-    let launch_target = if std::fs::write(&bootstrap_path, bootstrap_html).is_ok()
-        && let Ok(file_url) = Url::from_file_path(&bootstrap_path)
-    {
-        file_url.to_string()
-    } else {
-        let _ = std::fs::remove_dir_all(&profile);
-        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
+    let launch_target = match write_bootstrap_redirect(&profile, url.as_str()) {
+        Ok((_, file_url)) => file_url,
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&profile);
+            return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
+        }
     };
     let mut cmd = std::process::Command::new(edge);
     cmd.args([
@@ -1266,19 +1570,23 @@ fn open_profile(
     if let Some(spki) = loopback_test_ca_spki(url) {
         cmd.arg(format!("--ignore-certificate-errors-spki-list={spki}"));
     }
-    if done.is_some() {
-        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
-            .arg("--proxy-bypass-list=<-loopback>")
-            .arg("--disable-background-mode")
-            .arg("--disable-quic")
-            .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
-            .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
-    } else if tunnel {
-        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
-            .arg(format!(
-                "--proxy-bypass-list=<-loopback>;http://127.0.0.1:{port}"
-            ))
-            .arg("--disable-quic");
+    match mode {
+        ProfileMode::Community => {
+            cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+                .arg("--proxy-bypass-list=<-loopback>")
+                .arg("--disable-background-mode")
+                .arg("--disable-quic")
+                .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
+                .arg("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+        }
+        ProfileMode::Auth { tunnel: true } => {
+            cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"))
+                .arg(format!(
+                    "--proxy-bypass-list=<-loopback>;http://127.0.0.1:{port}"
+                ))
+                .arg("--disable-quic");
+        }
+        ProfileMode::Auth { tunnel: false } => {}
     }
     let mut agent = cmd.arg(launch_target).spawn().map_err(|_| {
         let _ = std::fs::remove_dir_all(&profile);
@@ -1292,11 +1600,15 @@ fn open_profile(
         let _ = std::fs::remove_dir_all(&profile);
         return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
     };
+    let job = browser.job_handle();
+    let kill_on_done_drop = matches!(mode, ProfileMode::Community);
     std::thread::spawn(move || {
         // End the dedicated temporary profile on close signal, community disconnect, or user exit.
         loop {
             match agent.try_wait() {
-                Ok(None) if done.as_ref().is_some_and(|s| s.is_closed()) => {
+                Ok(None)
+                    if kill_on_done_drop && done.as_ref().is_some_and(|s| s.is_closed()) =>
+                {
                     let _ = agent.kill();
                     break;
                 }
@@ -1320,6 +1632,11 @@ fn open_profile(
             }
         }
         let _ = agent.wait();
+        // Terminate any lingering Edge child processes (Crashpad/NetworkService/GPU) in this
+        // Job Object so temp-dir + bootstrap.html cleanup succeeds cleanly (`SEC-P1-3`).
+        if let Some(job) = job {
+            job.terminate();
+        }
         if let Some(callback) = done {
             let _ = callback.send(());
         }
@@ -1350,36 +1667,51 @@ async fn login(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
-    let mut lock = s.connection.lock().await;
-    check(&s, &h)?;
-    let c = lock.as_mut().ok_or_else(bad)?;
-    let mode = v["mode"].as_str().unwrap_or("external");
-    if !c.modes.iter().any(|m| m == mode) {
-        return Err(fail(StatusCode::FORBIDDEN, "AUTH_METHOD_DISABLED"));
-    }
-    if c.pending.is_some() || c.session.is_some() || c.staged.is_some() {
-        return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
-    }
-    #[cfg(any(windows,target_os="android"))]
-    let tool = c.automation.bind_login(v.get("pairing"))?;
-    let tunnel = c.tunnel && mode == "internal";
-    let mut start = c
-        .http
-        .post(format!("{}/client/login", c.entry))
-        .query(&[("mode", mode)])
-        .json(&json!({"legal":v["legal"]}))
-        .header("origin", &c.entry)
-        .header("x-daydream", "4")
-        .header("x-loopback-port", s.port);
-    #[cfg(any(windows,target_os="android"))]
-    if let Some(candidate) = &tool {
-        let mut header = HeaderValue::from_str(&candidate.header()).map_err(|_| bad())?;
-        header.set_sensitive(true);
-        start = start.header("x-hotel-login-tool", header)
-    }
-    if tunnel {
-        start = start.header("x-identity-transport", "tunnel")
-    }
+    let mode = v["mode"].as_str().unwrap_or("external").to_owned();
+    let (start, tunnel, session_gen, http_snap, entry_snap, routing_snap, tool) = {
+        let mut lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let c = lock.as_mut().ok_or_else(bad)?;
+        if !c.modes.iter().any(|m| m == &mode) {
+            return Err(fail(StatusCode::FORBIDDEN, "AUTH_METHOD_DISABLED"));
+        }
+        if c.pending.is_some() || c.session.is_some() || c.staged.is_some() {
+            return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+        }
+        #[cfg(any(windows, target_os = "android"))]
+        let tool = c.automation.bind_login(v.get("pairing"))?;
+        #[cfg(not(any(windows, target_os = "android")))]
+        let tool = ();
+        let tunnel = c.tunnel && mode == "internal";
+        let mut start = c
+            .http
+            .post(format!("{}/client/login", c.entry))
+            .query(&[("mode", mode.as_str())])
+            .json(&json!({"legal":v["legal"]}))
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .header("x-loopback-port", s.port);
+        #[cfg(any(windows, target_os = "android"))]
+        if let Some(candidate) = &tool {
+            let mut header = HeaderValue::from_str(&candidate.header()).map_err(|_| bad())?;
+            header.set_sensitive(true);
+            start = start.header("x-hotel-login-tool", header)
+        }
+        if tunnel {
+            start = start.header("x-identity-transport", "tunnel")
+        }
+        (
+            start,
+            tunnel,
+            c.session_gen,
+            c.http.clone(),
+            c.entry.clone(),
+            c.routing.clone(),
+            tool,
+        )
+    };
+    #[cfg(not(any(windows, target_os = "android")))]
+    let _ = tool;
     let reply = start.send().await.map_err(|_| upstream())?;
     if !reply.status().is_success() {
         return Err(upstream());
@@ -1416,6 +1748,7 @@ async fn login(
             && (get("code_challenge_method") != "S256"
                 || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)))
     {
+        let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
         return Err(upstream());
     }
     let ticket_expires_at = value["ticketExpiresAt"].as_u64();
@@ -1436,45 +1769,83 @@ async fn login(
         None
     };
     #[cfg(windows)]
-    if mode == "internal" {
-        let browser = open_isolated(&url, tunnel, s.port)?;
+    let auth_browser = if mode == "internal" {
+        let launch_url = url.clone();
+        let port = s.port;
+        let browser = match tokio::task::spawn_blocking(move || open_isolated(&launch_url, tunnel, port))
+            .await
+            .map_err(|_| upstream())?
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
+                return Err(e);
+            }
+        };
         if let Some(ch) = channel.as_mut() {
             ch.attach_browser(browser.clone());
         }
-        c.pending = Some(Pending {
-            tool,
-            login: approval::Login {
-                internal: true,
-                tunnel: true,
-                origin: url.origin().ascii_serialization(),
-            },
-            state,
-            credential: pending,
-            channel,
-            auth_browser: Some(browser),
-            expires: tokio::time::Instant::now() + Duration::from_secs(300),
-        });
-        return Ok(Json(with_expiry(json!({"opened":true,"mode":mode}))));
-    }
-    c.pending = Some(Pending {
-        #[cfg(any(windows,target_os="android"))]
+        Some(browser)
+    } else {
+        None
+    };
+    let pending_entry = Pending {
+        #[cfg(any(windows, target_os = "android"))]
         tool,
         login: approval::Login {
             internal: mode == "internal",
-            tunnel: mode == "internal" && (tunnel || cfg!(windows)),
+            tunnel,
             origin: url.origin().ascii_serialization(),
         },
         state,
-        credential: pending,
-        channel,
+        credential: pending.clone(),
+        channel: channel.map(Arc::new),
         #[cfg(windows)]
-        auth_browser: None,
+        auth_browser: auth_browser.clone(),
         expires: tokio::time::Instant::now() + Duration::from_secs(300),
-    });
+    };
+    {
+        let mut lock = s.connection.lock().await;
+        let still_valid = check(&s, &h).is_ok()
+            && lock.as_ref().is_some_and(|c| {
+                c.session_gen == session_gen
+                    && c.pending.is_none()
+                    && c.session.is_none()
+                    && c.staged.is_none()
+            });
+        if !still_valid {
+            drop(lock);
+            #[cfg(windows)]
+            if let Some(browser) = auth_browser {
+                browser.close();
+            }
+            let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
+            return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
+        }
+        lock.as_mut().unwrap().pending = Some(pending_entry);
+    }
+    #[cfg(windows)]
+    if mode == "internal" {
+        return Ok(Json(with_expiry(json!({"opened":true,"mode":mode}))));
+    }
     #[cfg(target_os = "android")]
     if mode == "internal" {
-        if android::login(url.as_str(), s.port, tunnel).is_err() {
-            c.pending = None;
+        let auth_url = url.to_string();
+        let port = s.port;
+        let opened = tokio::task::spawn_blocking(move || android::login(&auth_url, port, tunnel))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some();
+        if !opened {
+            let mut lock = s.connection.lock().await;
+            if let Some(c) = lock.as_mut()
+                && c.session_gen == session_gen
+            {
+                c.pending = None;
+            }
+            drop(lock);
+            let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
             return Err(fail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "ISOLATED_LOGIN_REQUIRED",
@@ -1496,24 +1867,64 @@ async fn callback_with_confirm(
     start_confirm: fn(&Shared, &mut Connection, &Value),
 ) -> Outcome<Response> {
     let query = raw.filter(|v| v.len() < 8192).ok_or_else(bad)?;
-    let params = url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>();
-    let states = params
+    let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let states: Vec<(String, String)> = params
         .iter()
         .filter(|(k, _)| k == "state")
-        .collect::<Vec<_>>();
-    let mut lock = s.connection.lock().await;
-    let c = lock.as_mut().ok_or_else(bad)?;
-    if c.session.is_some()
-        || c.staged.is_some()
-        || states.len() != 1
-        || !c
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.expires > tokio::time::Instant::now() && p.state == states[0].1)
-    {
-        return Err(signed_out());
-    }
-    let pending = c.pending.take().unwrap();
+        .cloned()
+        .collect();
+    // Retire a cancelled operation at the hotel as well, without forwarding
+    // an ambiguous code or allowing any consent from this failed sign-in.
+    let mut codes = params.iter().filter(|(k, _)| k == "code");
+    let cancelled = params.iter().any(|(k, _)| k == "error")
+        || codes.next().is_none_or(|(_, v)| v.is_empty())
+        || codes.next().is_some();
+    let forward_params = if cancelled && !states.is_empty() {
+        vec![states[0].clone()]
+    } else {
+        params
+    };
+    let (pending, http, entry, routing, session_gen, binding_retention, req) = {
+        let mut lock = s.connection.lock().await;
+        let c = lock.as_mut().ok_or_else(bad)?;
+        if c.session.is_some()
+            || c.staged.is_some()
+            || states.len() != 1
+            || !c.pending.as_ref().is_some_and(|p| {
+                p.expires > tokio::time::Instant::now()
+                    && bool::from(p.state.as_bytes().ct_eq(states[0].1.as_bytes()))
+            })
+        {
+            return Err(signed_out());
+        }
+        let pending = c.pending.take().unwrap();
+        let req = c
+            .http
+            .get(format!("{}/client/callback", c.entry))
+            .query(&forward_params)
+            .header(header::COOKIE, combine(&c.routing, &pending.credential)?);
+        let req = if pending.login.tunnel {
+            req.header("x-hotel-privacy-transport", "tunnel")
+        } else {
+            req
+        };
+        #[cfg(any(windows, target_os = "android"))]
+        let binding_retention: login_policy::AccountRetention = c.binding.policy.into();
+        #[cfg(not(any(windows, target_os = "android")))]
+        let binding_retention =
+            login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal);
+        (
+            pending,
+            c.http.clone(),
+            c.entry.clone(),
+            c.routing.clone(),
+            c.session_gen,
+            binding_retention,
+            req,
+        )
+    };
     #[cfg(windows)]
     let auth_browser = pending.auth_browser;
     #[cfg(windows)]
@@ -1526,28 +1937,7 @@ async fn callback_with_confirm(
             });
         }
     };
-    // Retire a cancelled operation at the hotel as well, without forwarding
-    // an ambiguous code or allowing any consent from this failed sign-in.
-    let mut codes = params.iter().filter(|(k, _)| k == "code");
-    let cancelled = params.iter().any(|(k, _)| k == "error")
-        || codes.next().is_none_or(|(_, v)| v.is_empty())
-        || codes.next().is_some();
-    let params = if cancelled {
-        vec![states[0].clone()]
-    } else {
-        params
-    };
-    let res = c
-        .http
-        .get(format!("{}/client/callback", c.entry))
-        .query(&params)
-        .header(header::COOKIE, combine(&c.routing, &pending.credential)?);
-    let res = if pending.login.tunnel {
-        res.header("x-hotel-privacy-transport", "tunnel")
-    } else {
-        res
-    };
-    let res = match res.send().await {
+    let res = match req.send().await {
         Ok(r) => r,
         Err(_) => {
             #[cfg(windows)]
@@ -1586,12 +1976,15 @@ async fn callback_with_confirm(
             v
         });
     let privacy = approval::Session::receive(pending.login, res.headers());
-    let me_preview = fetch_staged_me(c, &session, visit.as_ref(), privacy.as_ref()).await;
-    #[cfg(any(windows, target_os = "android"))]
-    let binding_retention: login_policy::AccountRetention = c.binding.policy.into();
-    #[cfg(not(any(windows, target_os = "android")))]
-    let binding_retention =
-        login_policy::AccountRetention::for_preset(login_policy::LoginPreset::Personal);
+    let me_preview = fetch_staged_me_parts(
+        &http,
+        &entry,
+        &routing,
+        &session,
+        visit.as_ref(),
+        privacy.as_ref(),
+    )
+    .await;
     let (chosen_preset, retention) = choices::effective_staged_retention(
         me_preview["loginChoices"]["preset"].as_str(),
         binding_retention,
@@ -1627,29 +2020,38 @@ async fn callback_with_confirm(
     ) {
         Ok(staged) => staged,
         Err(_) => {
-            let http = c.http.clone();
-            let entry = c.entry.clone();
-            let routing = c.routing.clone();
-            drop(lock);
             let _ = revoke_cloud_session(&http, &entry, &routing, &session).await;
             #[cfg(windows)]
             close_auth_later(auth_browser, s.port);
             return Err(signed_out());
         }
     };
-    c.network = Default::default();
-    c.staged = Some(StagedLogin {
-        operation_id: op_id,
-        session,
-        visit,
-        privacy,
-        #[cfg(any(windows, target_os = "android"))]
-        tool: pending.tool,
-        #[cfg(windows)]
-        auth_browser,
-    });
-    c.choices = staged_choices;
-    start_confirm(&s, c, &me_preview);
+    {
+        let mut lock = s.connection.lock().await;
+        let Some(c) = lock
+            .as_mut()
+            .filter(|c| c.session_gen == session_gen && c.session.is_none() && c.staged.is_none())
+        else {
+            drop(lock);
+            let _ = revoke_cloud_session(&http, &entry, &routing, &session).await;
+            #[cfg(windows)]
+            close_auth_later(auth_browser, s.port);
+            return Err(signed_out());
+        };
+        c.network = Default::default();
+        c.staged = Some(StagedLogin {
+            operation_id: op_id,
+            session,
+            visit,
+            privacy,
+            #[cfg(any(windows, target_os = "android"))]
+            tool: pending.tool,
+            #[cfg(windows)]
+            auth_browser,
+        });
+        c.choices = staged_choices;
+        start_confirm(&s, c, &me_preview);
+    }
     Ok((
         StatusCode::SEE_OTHER,
         [
@@ -2028,17 +2430,30 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     #[cfg(not(any(windows, target_os = "android")))]
     let permission = None;
     #[cfg(any(windows, target_os = "android"))]
-    let guard = if s.product=="traveler" && body["command"]=="local" {
-        let mut g=locker::Pending::prepare(lock.as_mut().ok_or_else(signed_out)?,s.port,&body["data"])?;
-        if let Some(pending)=g.as_mut(){
+    let guard = if s.product == "traveler" && body["command"] == "local" {
+        if let Some((scope, vault, epoch)) =
+            locker::Pending::inspect(lock.as_ref().ok_or_else(signed_out)?, s.port, &body["data"])?
+        {
             drop(lock);
-            pending.approve().await?;
-            lock=s.connection.lock().await;
-            check(&s,&h)?;
+            let pref = locker::load_preference(vault).await?;
+            lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let current = lock.as_mut().ok_or_else(signed_out)?;
+            current.binding.verify(&h)?;
+            let mut g =
+                locker::Pending::prepare_with_pref(current, s.port, scope, epoch, &pref)?;
+            drop(lock);
+            g.approve().await?;
+            lock = s.connection.lock().await;
+            check(&s, &h)?;
             lock.as_ref().ok_or_else(signed_out)?.binding.verify(&h)?;
+            Some(g)
+        } else {
+            None
         }
-        g
-    }else{None};
+    } else {
+        None
+    };
     let c = lock.as_mut().ok_or_else(signed_out)?;
     if matches!(
         body["command"].as_str(),
@@ -2403,7 +2818,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
             let (status, parsed_body) = remote.ok_or_else(upstream)?;
             if status == StatusCode::UNAUTHORIZED {
+                #[cfg(any(windows, target_os = "android"))]
                 let reason = parsed_body.and_then(Result::ok);
+                #[cfg(not(any(windows, target_os = "android")))]
+                let _ = parsed_body;
                 #[cfg(any(windows, target_os = "android"))]
                 let cleanup = invalidate_legal_login_value(c, reason.as_ref()).await;
                 #[cfg(any(windows, target_os = "android"))]
@@ -2451,9 +2869,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .await
             .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
         #[cfg(windows)]
-        let answer={
-            let mut checked=answer;
-            automation::media::effect(c,&body["data"],&mut checked).await?;
+        let answer = {
+            let mut checked = answer;
+            let current_gen = c.session_gen;
+            drop(lock);
+            automation::media::effect(&s, current_gen, &body["data"], &mut checked).await?;
             checked
         };
         return Ok(Json(answer).into_response());
@@ -2613,7 +3033,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 return Err(upstream());
             }
             if status == StatusCode::UNAUTHORIZED {
+                #[cfg(any(windows, target_os = "android"))]
                 let reason = value.and_then(Result::ok);
+                #[cfg(not(any(windows, target_os = "android")))]
+                let _ = value;
                 let mut lock = s.connection.lock().await;
                 if let Some(c) = lock.as_mut()
                     && c.session_gen == session_gen
@@ -2927,22 +3350,43 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             c.runs.bind(Arc::new(vault));
         }
         #[cfg(any(windows, target_os = "android"))]
-        if initial_verification && s.product == "traveler" {
-            c.automation.restore(&c.binding, &cookie);
+        if initial_verification && s.product == "traveler"
+            && let Some((vault, login)) = c.automation.prepare_restore(&c.binding, &cookie)
+        {
+            drop(lock);
+            let vault_for_load = vault.clone();
+            let loaded = tokio::task::spawn_blocking(move || vault_for_load.load("automation-v1"))
+                .await
+                .unwrap_or(Err("LOCAL_STORAGE_UNAVAILABLE"));
+            lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock.as_mut().ok_or_else(signed_out)?;
+            if c.session_gen != session_gen || c.session.as_deref() != Some(snap_cookie.as_str()) {
+                return Err(signed_out());
+            }
+            c.binding.verify(&h)?;
+            c.automation.apply_restored(vault, login, loaded);
         }
+        let c = lock.as_mut().ok_or_else(signed_out)?;
         value["disconnected"] = json!(c.disconnected);
         choices::confirm(&s, c, &mut value);
     }
+    let c = lock.as_mut().ok_or_else(signed_out)?;
     #[cfg(any(windows, target_os = "android"))]
     let mut post_sync_save: Option<(profiles::offline::Vault, String, Value)> = None;
     #[cfg(any(windows, target_os = "android"))]
     let mut post_sync_forget: Option<(profiles::offline::Vault, String)> = None;
-    if from_server && status.is_success() {
+    let should_present_approval = from_server && status.is_success();
+    if should_present_approval {
         if s.product == "traveler" {
-            #[cfg(any(windows,target_os="android"))]
-            if cmd=="revoke" && body["data"]["cap"]=="open"
-                && reminders::clear(c,Some(&body["data"]["dream"])).await.is_err() {
-                value["reminders"]=json!("SYSTEM_CLEANUP_REQUIRED");
+            #[cfg(any(windows, target_os = "android"))]
+            if cmd == "revoke"
+                && body["data"]["cap"] == "open"
+                && reminders::clear(c, Some(&body["data"]["dream"]))
+                    .await
+                    .is_err()
+            {
+                value["reminders"] = json!("SYSTEM_CLEANUP_REQUIRED");
             }
             let owner = connection_owner(c).map(str::to_owned);
             c.sync_keys.observe_rpc(
@@ -2979,10 +3423,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 post_sync_forget = Some((vault, dream.to_owned()));
             }
         }
-        approval::present(c, s.port, cmd, &body["data"], &mut value).await?;
     }
     let is_disconnected = c.disconnected;
     drop(lock);
+    if should_present_approval {
+        approval::present_shared(&s, session_gen, cmd, &body["data"], &mut value).await?;
+    }
     #[cfg(any(windows, target_os = "android"))]
     if let Some((vault, dream, snapshot)) = post_sync_save {
         let _ = tokio::task::spawn_blocking(move || vault.save_sync_packets(&dream, snapshot)).await;
@@ -3200,7 +3646,7 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
         .await
     }))
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod android;
 #[cfg(test)]
 mod tests {
@@ -3221,8 +3667,16 @@ mod tests {
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:54321"));
         h.insert("x-native-session", HeaderValue::from_static("boot"));
         assert!(check(&s, &h).is_err());
-        assert!(activate(State(s.clone()), h.clone()).await.is_ok());
-        assert!(activate(State(s.clone()), h.clone()).await.is_err());
+        assert!(
+            activate(State(s.clone()), axum::http::Extensions::new(), h.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            activate(State(s.clone()), axum::http::Extensions::new(), h.clone())
+                .await
+                .is_err()
+        );
         h.insert("x-native-session", HeaderValue::from_static("session"));
         assert!(check(&s, &h).is_ok());
         #[cfg(any(windows, target_os = "android"))]
@@ -3230,10 +3684,16 @@ mod tests {
             let next = rotate(&s, "new");
             assert!(check(&s, &h).is_err());
             h.insert("x-native-session", HeaderValue::from_str(&next).unwrap());
-            let reply = activate(State(s.clone()), h.clone()).await.unwrap();
+            let reply = activate(State(s.clone()), axum::http::Extensions::new(), h.clone())
+                .await
+                .unwrap();
             assert_eq!(reply.0["initial"], "new");
             assert_eq!(reply.0["platform"], std::env::consts::OS);
-            assert!(activate(State(s.clone()), h.clone()).await.is_err());
+            assert!(
+                activate(State(s.clone()), axum::http::Extensions::new(), h.clone())
+                    .await
+                    .is_err()
+            );
             h.insert(
                 "x-native-session",
                 HeaderValue::from_str(reply.0["session"].as_str().unwrap()).unwrap(),
@@ -3897,21 +4357,23 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn sec01_connect_rejects_untrusted_peer_pid_and_enforces_single_stream_cap() {
+    async fn sec01_connect_rejects_untrusted_peer_pid_and_enforces_bounded_stream_cap() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // 1. Single-stream privacy tunnel cap: 2nd concurrent acquire fails while 1st is held.
-        let ch = BrowserChannel::new_single_stream(
+        // 1. Bounded multi-stream privacy tunnel cap: 6 concurrent streams succeed, 7th fails.
+        let ch = BrowserChannel::new_privacy(
             &Url::parse("https://id.example.test/_ddh/privacy/00000000-0000-0000-0000-000000000001")
                 .unwrap(),
         )
         .unwrap();
-        let first = ch.acquire_lease(Duration::from_secs(30));
-        assert!(first.is_some());
+        let mut leases = Vec::new();
+        for _ in 0..PRIVACY_TUNNEL_MAX_STREAMS {
+            leases.push(ch.acquire_lease(Duration::from_secs(30)).expect("within cap"));
+        }
         assert!(
             ch.acquire_lease(Duration::from_secs(30)).is_none(),
-            "privacy tunnel must cap at 1 concurrent stream"
+            "privacy tunnel must cap at {PRIVACY_TUNNEL_MAX_STREAMS} concurrent streams"
         );
-        drop(first);
+        drop(leases.pop());
         assert!(ch.acquire_lease(Duration::from_secs(30)).is_some());
 
         // 2. Non-Edge socket sending CONNECT to active privacy tunnel MUST receive 403 Forbidden.
@@ -3930,7 +4392,7 @@ mod tests {
         let decoy_browser = Arc::new(SpawnedBrowser::from_child(&decoy).unwrap());
 
         let target_url = Url::parse("https://id.example.test:443/_ddh/start/test").unwrap();
-        let mut pending_ch = BrowserChannel::new_single_stream(&target_url).unwrap();
+        let mut pending_ch = BrowserChannel::new_privacy(&target_url).unwrap();
         pending_ch.attach_browser(decoy_browser);
 
         {
@@ -3967,7 +4429,7 @@ mod tests {
                     state: "s".repeat(43),
                     credential: format!("__Host-ddh-traveler-pending={}", "p".repeat(43)),
                     expires: tokio::time::Instant::now() + Duration::from_secs(60),
-                    channel: Some(pending_ch),
+                    channel: Some(Arc::new(pending_ch)),
                     auth_browser: None,
                 }),
                 staged: None,
@@ -5087,6 +5549,259 @@ mod tests {
             assert!(check(&host, &h).is_err());
         }
 
+        srv.abort();
+    }
+
+    #[test]
+    fn sec_p1_3_ancestor_creation_time_blocks_pid_reuse_and_dead_intermediates() {
+        use std::collections::HashMap;
+        // Genuine tree: root(100, t=1000) -> mid(200, t=1100) -> leaf(300, t=1200)
+        let parents = HashMap::from([(200u32, 100u32), (300u32, 200u32)]);
+        let times = HashMap::from([(100u32, 1000u64), (200u32, 1100u64), (300u32, 1200u64)]);
+        assert!(verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            300,
+            &parents,
+            |pid| times.get(&pid).copied()
+        ));
+        assert!(verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            100,
+            &parents,
+            |pid| times.get(&pid).copied()
+        ));
+
+        // PID reuse attack: attacker leaf(300, t=1200) claims parent mid(200, t=500 < root t=1000)
+        let reused_times = HashMap::from([(100u32, 1000u64), (200u32, 500u64), (300u32, 1200u64)]);
+        assert!(!verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            300,
+            &parents,
+            |pid| reused_times.get(&pid).copied()
+        ));
+
+        // Monotonic violation: leaf(300, t=1050) older than mid(200, t=1100)
+        let inverted_times =
+            HashMap::from([(100u32, 1000u64), (200u32, 1100u64), (300u32, 1050u64)]);
+        assert!(!verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            300,
+            &parents,
+            |pid| inverted_times.get(&pid).copied()
+        ));
+
+        // Dead intermediate: mid(200) exited so creation_time returns None
+        let missing_mid = HashMap::from([(100u32, 1000u64), (300u32, 1200u64)]);
+        assert!(!verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            300,
+            &parents,
+            |pid| missing_mid.get(&pid).copied()
+        ));
+
+        // Cycle protection: 200 -> 300 -> 200
+        let cyclic = HashMap::from([(200u32, 300u32), (300u32, 200u32)]);
+        assert!(!verify_ancestor_chain_creation_times(
+            100,
+            1000,
+            300,
+            &cyclic,
+            |pid| times.get(&pid).copied()
+        ));
+    }
+
+    #[test]
+    fn sec_p1_2_bootstrap_redirect_escapes_html_and_builds_file_url() {
+        let dir = std::env::temp_dir().join(format!("ddh-boot-test-{}", uuid::Uuid::new_v4()));
+        create_private_temp_dir(&dir).unwrap();
+        let target = "http://127.0.0.1:45678/#boot=secret&x=<script>\"";
+        let (path, file_url) = write_bootstrap_redirect(&dir, target).unwrap();
+        assert!(file_url.starts_with("file:///"));
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("http-equiv=\"refresh\""));
+        assert!(contents.contains("secret&amp;x=&lt;script&gt;&quot;"));
+        assert!(!contents.contains("<script>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sec_p2_1_loopback_router_rejects_dns_rebinding_missing_and_duplicate_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let dir = std::env::temp_dir().join(format!("ddh-host-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            r#"<html data-product="traveler">ok</html>"#,
+        )
+        .unwrap();
+        let (url, _shared, server) = listener(dir.clone(), "traveler".into()).await.unwrap();
+        let port = Url::parse(&url).unwrap().port().unwrap();
+        let srv = tokio::spawn(server);
+
+        let send_raw = |raw: String| async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+                .await;
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // Exact 127.0.0.1:{port} succeeds on / and /client/info.
+        let ok_root = send_raw(format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(ok_root.starts_with("HTTP/1.1 200 OK\r\n"), "ok_root={ok_root}");
+
+        let ok_info = send_raw(format!(
+            "GET /client/info HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ))
+        .await;
+        assert!(ok_info.starts_with("HTTP/1.1 200 OK\r\n"), "ok_info={ok_info}");
+
+        // DNS rebinding / localhost / wrong port / duplicate Host / missing Host (HTTP/1.0) all rejected!
+        for bad_req in [
+            format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET / HTTP/1.1\r\nHost: evil.rebind:{port}\r\nConnection: close\r\n\r\n"),
+            format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                port.wrapping_add(1)
+            ),
+            format!(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.rebind:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            "GET / HTTP/1.0\r\nConnection: close\r\n\r\n".to_owned(),
+            format!("GET /client/info HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"),
+            format!("GET /client/info HTTP/1.1\r\nHost: evil.rebind:{port}\r\nConnection: close\r\n\r\n"),
+            "GET /client/info HTTP/1.0\r\nConnection: close\r\n\r\n".to_owned(),
+        ] {
+            let r = send_raw(bad_req.clone()).await;
+            assert!(
+                r.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                    || r.starts_with("HTTP/1.0 403 Forbidden\r\n")
+                    || r.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 403/400 for {bad_req:?}, got {r:?}"
+            );
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sec_p0_3_login_internal_respects_direct_transport_when_tunnel_disabled() {
+        let seen_transport = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_clone = seen_transport.clone();
+        let app = Router::new().route(
+            "/client/login",
+            post(move |headers: HeaderMap| {
+                let seen_clone = seen_clone.clone();
+                async move {
+                    let hdr = headers
+                        .get("x-identity-transport")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_clone.lock().unwrap().push(hdr);
+                    let cookie = format!("__Host-ddh-traveler-pending={}; HttpOnly", "c".repeat(43));
+                    let start_id = "a".repeat(43);
+                    let native_state = "s".repeat(43);
+                    (
+                        [(header::SET_COOKIE, HeaderValue::from_str(&cookie).unwrap())],
+                        Json(json!({
+                            "authorize": format!("https://login.example/_ddh/start/{start_id}"),
+                            "nativeState": native_state,
+                            "mode": "internal",
+                            "nativeIdentityTransport": "direct"
+                        })),
+                    )
+                }
+            }),
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(tcp, app).await.unwrap() });
+
+        let host: Shared = Arc::new(Local {
+            access: std::sync::Mutex::new(Access::new("ticket")),
+            port: 45555,
+            product: "traveler".into(),
+            connection: tokio::sync::Mutex::new(Some(Connection {
+                disconnected: false,
+                choices: choices::Choices::default(),
+                privacy: None,
+                visit: None,
+                runs: Default::default(),
+                network: Default::default(),
+                sync_keys: Default::default(),
+                #[cfg(any(windows, target_os = "android"))]
+                automation: Default::default(),
+                #[cfg(any(windows, target_os = "android"))]
+                binding: profiles::Binding::new(
+                    profiles::Route {
+                        entry: format!("http://{addr}"),
+                        proxy: String::new(),
+                        headers: Default::default(),
+                    },
+                    &json!({}),
+                )
+                .unwrap(),
+                #[cfg(windows)]
+                surfaces: None,
+                entry: format!("http://{addr}"),
+                routing: String::new(),
+                instance: uuid::Uuid::new_v4().to_string(),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                pending: None,
+                staged: None,
+                tunnel: false,
+                session: None,
+                modes: vec!["internal".into(), "external".into()],
+                legal: json!({}),
+                session_gen: next_session_gen(),
+                #[cfg(any(windows, target_os = "android"))]
+                verified_custody: None,
+                #[cfg(any(windows, target_os = "android"))]
+                custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
+            })),
+        });
+        let session_ticket = host.access.lock().unwrap().ticket.clone();
+        let mut h = HeaderMap::new();
+        h.insert("origin", HeaderValue::from_static("http://127.0.0.1:45555"));
+        h.insert(
+            "x-native-session",
+            HeaderValue::from_str(&session_ticket).unwrap(),
+        );
+
+        let res = login(
+            State(host.clone()),
+            h,
+            Json(json!({"mode": "internal"})),
+        )
+        .await;
+        // Upstream /client/login MUST NOT receive x-identity-transport: tunnel when c.tunnel == false.
+        assert!(res.is_ok(), "direct internal login failed: {:?}", res.err());
+        assert_eq!(seen_transport.lock().unwrap().as_slice(), &[None]);
+        let guard = host.connection.lock().await;
+        let pending = guard
+            .as_ref()
+            .and_then(|c| c.pending.as_ref())
+            .expect("pending login stored in direct internal mode");
+        assert!(
+            !pending.login.tunnel,
+            "Pending.login.tunnel must stay false when Connection.tunnel is false"
+        );
+        assert!(
+            pending.channel.is_none(),
+            "Pending.channel must stay None when Connection.tunnel is false"
+        );
         srv.abort();
     }
 }

@@ -176,27 +176,43 @@ pub fn notification_target(value: &str) -> Option<String> {
     let scope = Store::local().ok()?.load(token, None)?;
     Some(target(scope["account"].as_str()?, token))
 }
-pub(super) async fn redeem(c: &Connection, v: &Value) -> Outcome<Json<Value>> {
+pub(super) async fn redeem_parts(
+    http: reqwest::Client,
+    entry: String,
+    routing: String,
+    cookie: String,
+    account: String,
+    disconnected: bool,
+    v: &Value,
+) -> Outcome<Json<Value>> {
     let denied = || fail(StatusCode::FORBIDDEN, "NOTIFICATION_EXPIRED");
     let ticket = v["ticket"]
         .as_str()
         .and_then(parse_ticket)
         .ok_or_else(denied)?;
-    if c.disconnected {
+    if disconnected {
         return Err(denied());
     }
-    let cookie = c.session.as_ref().ok_or_else(signed_out)?;
-    let account = owner(c)?;
-    let entry = c.entry.clone();
+    let entry_for_load = entry.clone();
     let scope = tokio::task::spawn_blocking(move || {
-        Store::local().ok()?.load(ticket, Some((&account, &entry)))
+        Store::local().ok()?.load(ticket, Some((&account, &entry_for_load)))
     })
     .await
     .map_err(|_| upstream())?
     .ok_or_else(denied)?;
-    verify(c, cookie, scope).await
+    verify_parts(&http, &entry, &routing, &cookie, scope).await
 }
+#[cfg(test)]
 pub(super) async fn verify(c: &Connection, cookie: &str, scope: Value) -> Outcome<Json<Value>> {
+    verify_parts(&c.http, &c.entry, &c.routing, cookie, scope).await
+}
+pub(super) async fn verify_parts(
+    http: &reqwest::Client,
+    entry: &str,
+    routing: &str,
+    cookie: &str,
+    scope: Value,
+) -> Outcome<Json<Value>> {
     let mut item = scope["item"].clone();
     let kind = scope["kind"].as_str().ok_or_else(bad)?;
     let wake = kind == "wake";
@@ -205,11 +221,10 @@ pub(super) async fn verify(c: &Connection, cookie: &str, scope: Value) -> Outcom
     } else {
         ("notifications", scope["query"].clone())
     };
-    let response = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
-        .header(header::COOKIE, combine(&c.routing, cookie)?)
-        .header("origin", &c.entry)
+    let response = http
+        .post(format!("{entry}/client/rpc"))
+        .header(header::COOKIE, combine(routing, cookie)?)
+        .header("origin", entry)
         .header("x-daydream", "4")
         .json(&json!({"command":command,"data":data}))
         .send()

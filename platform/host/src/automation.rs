@@ -62,6 +62,7 @@ pub(super) struct Hub {
     login: login::Login,
     tools: BTreeMap<String, Tool>,
     store: Option<ledger::Store>,
+    ledger_io: Arc<tokio::sync::Mutex<()>>,
     storage_error: bool,
     receipts: VecDeque<ledger::Receipt>,
     pending_reads: BTreeMap<String, object::Pending>,
@@ -281,7 +282,7 @@ impl Hub {
         }
         result
     }
-    fn restrict(&mut self, key: &str, operation: &str) -> Outcome<Value> {
+    fn restrict_in_memory(&mut self, key: &str, operation: &str) -> Outcome<(Value, Option<Arc<tokio::sync::Mutex<()>>>)> {
         self.expire();
         let persistent = self.durable(key);
         if operation == "revoke" {
@@ -311,11 +312,16 @@ impl Hub {
         self.pending_reads.remove(key);
         self.session_reads.remove(key);
         self.views.retain(|v| v.grant != key);
-        if persistent {
+        let io = persistent.then(|| self.ledger_io.clone());
+        self.log(key, operation, "ok");
+        Ok((json!({"ok":true}), io))
+    }
+    fn restrict(&mut self, key: &str, operation: &str) -> Outcome<Value> {
+        let (out, io) = self.restrict_in_memory(key, operation)?;
+        if io.is_some() {
             self.sync()?;
         }
-        self.log(key, operation, "ok");
-        Ok(json!({"ok":true}))
+        Ok(out)
     }
 }
 
@@ -463,7 +469,7 @@ fn view_list(v: &Value) -> Outcome<Vec<String>> {
     }
     Ok(scopes)
 }
-async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Value> {
+async fn allow(s: &Shared, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Value> {
     let mut binding = manifest(d)?;
     let (context, check) = {
         let mut lock = s.connection.lock().await;
@@ -529,15 +535,35 @@ async fn allow(s: &Local, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<Va
             return Err(stale());
         }
     }
-    let mut lock = s.connection.lock().await;
-    let c = controls(s, h, &mut lock)?;
-    if c.binding.generation != context {
-        return Err(stale());
+    let (out, sync_plan) = {
+        let mut lock = s.connection.lock().await;
+        let c = controls(s, h, &mut lock)?;
+        if c.binding.generation != context {
+            return Err(stale());
+        }
+        let (out, persistent_key_io) = c.automation.approve_in_memory(d, scope)?;
+        (
+            out,
+            persistent_key_io.map(|(k, io)| (c.session_gen, k, io)),
+        )
+    };
+    if let Some((session_gen, key, io)) = sync_plan
+        && let Err(e) = ledger::sync_ledger(s, session_gen, io).await
+    {
+        let mut lock = s.connection.lock().await;
+        if let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) {
+            c.automation.tools.remove(&key);
+        }
+        return Err(e);
     }
-    c.automation.approve(d, scope)
+    Ok(out)
 }
 impl Hub {
-    fn approve(&mut self, d: &Value, scope: Scope) -> Outcome<Value> {
+    fn approve_in_memory(
+        &mut self,
+        d: &Value,
+        scope: Scope,
+    ) -> Outcome<(Value, Option<(String, Arc<tokio::sync::Mutex<()>>)>)> {
         self.expire();
         let key = uuid(d, "id")?;
         if scope.views.iter().any(|v| v == microphone::KIND)
@@ -600,12 +626,20 @@ impl Hub {
             seen: BTreeMap::new(),
             inflight: None,
         });
-        if persistent && let Err(e) = self.sync() {
+        let sync_io = persistent.then(|| (key.clone(), self.ledger_io.clone()));
+        self.log(&key, "authorize", "ok");
+        Ok((json!({"ok":true}), sync_io))
+    }
+    #[cfg(test)]
+    fn approve(&mut self, d: &Value, scope: Scope) -> Outcome<Value> {
+        let (out, sync_io) = self.approve_in_memory(d, scope)?;
+        if let Some((key, _)) = sync_io
+            && let Err(e) = self.sync()
+        {
             self.tools.remove(&key);
             return Err(e);
         }
-        self.log(&key, "authorize", "ok");
-        Ok(json!({"ok":true}))
+        Ok(out)
     }
     fn grant(&self, key: &str) -> Outcome<(&Tool, &Grant)> {
         let t = self
@@ -620,7 +654,12 @@ impl Hub {
             .ok_or_else(denied)?;
         Ok((t, g))
     }
-    fn prepare(&mut self, key: &str, d: &Value, user: String) -> Outcome<Action> {
+    fn prepare_in_memory(
+        &mut self,
+        key: &str,
+        d: &Value,
+        user: String,
+    ) -> Outcome<(Action, Option<Arc<tokio::sync::Mutex<()>>>)> {
         let request = uuid(d, "request")?;
         let t = self
             .tools
@@ -686,7 +725,13 @@ impl Hub {
                     + Duration::from_secs(if g.scope.object.is_some() { 120 } else { 30 }),
             ),
         };
-        if self.durable(key)
+        let io = self.durable(key).then(|| self.ledger_io.clone());
+        Ok((action, io))
+    }
+    #[cfg(test)]
+    fn prepare(&mut self, key: &str, d: &Value, user: String) -> Outcome<Action> {
+        let (action, io) = self.prepare_in_memory(key, d, user)?;
+        if io.is_some()
             && let Err(e) = self.sync()
         {
             if let Some(g) = self.tools.get_mut(key).and_then(|t| t.grant.as_mut()) {
@@ -697,7 +742,11 @@ impl Hub {
         }
         Ok(action)
     }
-    fn finish(&mut self, a: &Action, success: bool) -> Outcome<()> {
+    fn finish_in_memory(
+        &mut self,
+        a: &Action,
+        success: bool,
+    ) -> Outcome<(bool, Option<Arc<tokio::sync::Mutex<()>>>)> {
         self.pending_reads.remove(&a.key);
         let valid =
             self.view_valid(a) && a.until > Instant::now() && a.lease.load(Ordering::Acquire);
@@ -716,13 +765,24 @@ impl Hub {
             "interrupted"
         };
         grant.seen.insert(a.request.clone(), status.to_owned());
-        if grant.once {
+        let io = if grant.once {
             self.remember(&a.key, &a.request, status);
             self.tools.remove(&a.key);
+            None
         } else if self.durable(&a.key) {
+            Some(self.ledger_io.clone())
+        } else {
+            None
+        };
+        self.log(&a.key, &a.name, status);
+        Ok((valid, io))
+    }
+    #[cfg(test)]
+    fn finish(&mut self, a: &Action, success: bool) -> Outcome<()> {
+        let (valid, io) = self.finish_in_memory(a, success)?;
+        if io.is_some() {
             self.sync()?;
         }
-        self.log(&a.key, &a.name, status);
         valid.then_some(()).ok_or_else(stale)
     }
 }
@@ -814,37 +874,49 @@ pub(super) async fn console(
             return Err(denied());
         }
     }
-    let mut lock = s.connection.lock().await;
-    let c = controls(&s, &h, &mut lock)?;
-    if (op == "validateView" || (op == "answerView" && d["status"] == "ok"))
-        && !microphone::valid(c, &uuid(&d, "id")?)
-    {
-        return Err(stale());
+    let (out, sync_plan) = {
+        let mut lock = s.connection.lock().await;
+        let c = controls(&s, &h, &mut lock)?;
+        if (op == "validateView" || (op == "answerView" && d["status"] == "ok"))
+            && !microphone::valid(c, &uuid(&d, "id")?)
+        {
+            return Err(stale());
+        }
+        match op {
+            "list" => (c.automation.status(), None),
+            "changeObject" => (c.automation.change_object(&uuid(&d, "id")?)?, None),
+            "reviewObject" => {
+                let key = uuid(&d, "id")?;
+                let pending = c.automation.pending_reads.get(&key).ok_or_else(stale)?;
+                if d["pendingRead"] != pending.id || d.as_object().is_none_or(|m| m.len() != 3) {
+                    return Err(stale());
+                }
+                let action = c.automation.pending_reads.remove(&key).ok_or_else(stale)?;
+                action.start.send(()).map_err(|_| stale())?;
+                (json!({"opened":true}), None)
+            }
+            "pauseViews" | "resumeViews" => {
+                let result = c.automation.set_views_paused(op == "pauseViews");
+                let io = c
+                    .automation
+                    .tools
+                    .keys()
+                    .any(|k| c.automation.durable(k))
+                    .then(|| (c.session_gen, c.automation.ledger_io.clone()));
+                (result, io)
+            }
+            "revoke" | "pause" | "resume" | "cancel" => {
+                let (result, io) = c.automation.restrict_in_memory(&uuid(&d, "id")?, op)?;
+                (result, io.map(|io| (c.session_gen, io)))
+            }
+            "takeView" | "validateView" | "answerView" => (c.automation.views(&d)?, None),
+            _ => return Err(bad()),
+        }
+    };
+    if let Some((session_gen, io)) = sync_plan {
+        ledger::sync_ledger(&s, session_gen, io).await?;
     }
-    Ok(Json(match op {
-        "list" => c.automation.status(),
-        "changeObject" => c.automation.change_object(&uuid(&d, "id")?)?,
-        "reviewObject" => {
-            let key = uuid(&d, "id")?;
-            let pending = c.automation.pending_reads.get(&key).ok_or_else(stale)?;
-            if d["pendingRead"] != pending.id || d.as_object().is_none_or(|m| m.len() != 3) {
-                return Err(stale());
-            }
-            let action = c.automation.pending_reads.remove(&key).ok_or_else(stale)?;
-            action.start.send(()).map_err(|_| stale())?;
-            json!({"opened":true})
-        }
-        "pauseViews" | "resumeViews" => {
-            let result = c.automation.set_views_paused(op == "pauseViews");
-            if c.automation.tools.keys().any(|k| c.automation.durable(k)) {
-                c.automation.sync()?;
-            }
-            result
-        }
-        "revoke" | "pause" | "resume" | "cancel" => c.automation.restrict(&uuid(&d, "id")?, op)?,
-        "takeView" | "validateView" | "answerView" => c.automation.views(&d)?,
-        _ => return Err(bad()),
-    }))
+    Ok(Json(out))
 }
 fn trusted_transport(s: &Local, h: &HeaderMap) -> Outcome<()> {
     tool_transport(s, h, "traveler")
@@ -1028,16 +1100,25 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
 }
 async fn transact(s: Shared, a: Action, d: Value, visited: bool) -> Outcome<Json<Value>> {
     let response = dispatch(&s, &a, &d).await;
-    let mut lock = s.connection.lock().await;
-    let c = lock.as_mut().ok_or_else(signed_out)?;
-    // Serialize the last permission check with the response commit. A revoke
-    // between the read and this point must also discard a completed result.
-    let response = if visited && !a.using_choice(c) {
-        Err(stale())
-    } else {
-        response
+    let (response, valid, sync_plan) = {
+        let mut lock = s.connection.lock().await;
+        let c = lock.as_mut().ok_or_else(signed_out)?;
+        // Serialize the last permission check with the response commit. A revoke
+        // between the read and this point must also discard a completed result.
+        let response = if visited && !a.using_choice(c) {
+            Err(stale())
+        } else {
+            response
+        };
+        let (valid, io) = c.automation.finish_in_memory(&a, response.is_ok())?;
+        (response, valid, io.map(|io| (c.session_gen, io)))
     };
-    c.automation.finish(&a, response.is_ok())?;
+    if let Some((session_gen, io)) = sync_plan {
+        ledger::sync_ledger(&s, session_gen, io).await?;
+    }
+    if !valid {
+        return Err(stale());
+    }
     response.map(|v| Json(json!({"value":v})))
 }
 pub(super) async fn client(
@@ -1069,22 +1150,42 @@ pub(super) async fn client(
         return c.automation.receipt(&h, &uuid(&d, "request")?).map(Json);
     }
     let key = c.automation.identity(&h)?;
+    let session_gen = c.session_gen;
     match op {
         "discover" => {
             drop(lock);
             discover(&s, &key).await.map(Json)
         }
         "invoke" => {
-            let action = c.automation.prepare(&key, &d, user)?;
+            let (action, sync_io) = c.automation.prepare_in_memory(&key, &d, user)?;
             let visited = action.using_choice(c);
             drop(lock);
+            if let Some(io) = sync_io
+                && let Err(e) = ledger::sync_ledger(&s, session_gen, io).await
+            {
+                let mut lock = s.connection.lock().await;
+                if let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen)
+                    && let Some(g) = c.automation.tools.get_mut(&key).and_then(|t| t.grant.as_mut())
+                {
+                    g.inflight = None;
+                    g.seen.insert(action.request.clone(), "interrupted".into());
+                }
+                return Err(e);
+            }
             // A dropped HTTP response must not allow duplicate execution or
             // leave a grant marked in flight indefinitely.
             tokio::spawn(transact(s, action, d, visited))
                 .await
                 .map_err(|_| stale())?
         }
-        "cancel" | "revoke" => c.automation.restrict(&key, op).map(Json),
+        "cancel" | "revoke" => {
+            let (out, sync_io) = c.automation.restrict_in_memory(&key, op)?;
+            drop(lock);
+            if let Some(io) = sync_io {
+                ledger::sync_ledger(&s, session_gen, io).await?;
+            }
+            Ok(Json(out))
+        }
         _ => Err(denied()),
     }
 }

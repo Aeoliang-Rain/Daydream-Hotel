@@ -17,9 +17,10 @@ fn unavailable() -> Error {
 fn store(c: &Connection) -> Outcome<profiles::offline::Vault> {
     c.binding.vault().ok_or_else(unavailable)
 }
-fn preference(c: &Connection) -> Outcome<Value> {
-    let value = store(c)?
-        .load("vault-policy")
+pub(super) async fn load_preference(vault: profiles::offline::Vault) -> Outcome<Value> {
+    let value = tokio::task::spawn_blocking(move || vault.load("vault-policy"))
+        .await
+        .map_err(|_| unavailable())?
         .map_err(|_| unavailable())?
         .unwrap_or_else(|| json!({"mode":"timed"}));
     Guard::parse(&value).ok_or_else(unavailable)?;
@@ -52,35 +53,43 @@ pub(super) async fn control(
         let epoch = os::epoch();
         drop(lock);
         let confirmed = verify(s.port).await?;
-        lock = s.connection.lock().await;
-        check(s, h)?;
-        let current = lock.as_mut().ok_or_else(signed_out)?;
-        current.binding.verify(h)?;
-        if current.session.is_none()
-            || epoch == 0
-            || epoch != os::epoch()
-            || !os::foreground(s.port)
-            || confirmed.elapsed() >= Duration::from_secs(15)
-            || current.choices.locks.generation() != generation
-        {
-            return Err(locked());
-        }
-        current.choices.locks.clear();
-        store(current)?
-            .save_vault_rule(data.clone())
+        let vault = {
+            let mut lock = s.connection.lock().await;
+            check(s, h)?;
+            let current = lock.as_mut().ok_or_else(signed_out)?;
+            current.binding.verify(h)?;
+            if current.session.is_none()
+                || epoch == 0
+                || epoch != os::epoch()
+                || !os::foreground(s.port)
+                || confirmed.elapsed() >= Duration::from_secs(15)
+                || current.choices.locks.generation() != generation
+            {
+                return Err(locked());
+            }
+            current.choices.locks.clear();
+            store(current)?
+        };
+        let to_save = data.clone();
+        tokio::task::spawn_blocking(move || vault.save_vault_rule(to_save))
+            .await
+            .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?;
         data.clone()
     } else {
         drop(lock);
         availability().await?;
-        lock = s.connection.lock().await;
-        check(s, h)?;
-        let current = lock.as_ref().ok_or_else(signed_out)?;
-        current.binding.verify(h)?;
-        if current.session.is_none() {
-            return Err(signed_out());
-        }
-        preference(current)?
+        let vault = {
+            let lock = s.connection.lock().await;
+            check(s, h)?;
+            let current = lock.as_ref().ok_or_else(signed_out)?;
+            current.binding.verify(h)?;
+            if current.session.is_none() {
+                return Err(signed_out());
+            }
+            store(current)?
+        };
+        load_preference(vault).await?
     };
     Ok(Json(json!({"enabled":enabled,"rule":rule})).into_response())
 }
@@ -128,7 +137,11 @@ pub(super) struct Pending {
     fresh: Option<Instant>,
 }
 impl Pending {
-    pub(super) fn prepare(c: &mut Connection, port: u16, v: &Value) -> Outcome<Option<Self>> {
+    pub(super) fn inspect(
+        c: &Connection,
+        port: u16,
+        v: &Value,
+    ) -> Outcome<Option<(Value, profiles::offline::Vault, u64)>> {
         let Some(scope) = c
             .runs
             .vault_scope(v)
@@ -140,19 +153,31 @@ impl Pending {
         if epoch == 0 {
             return Err(unavailable());
         }
-        if v["userActivation"] != true || epoch == 0 || !os::foreground(port) {
+        if v["userActivation"] != true || !os::foreground(port) {
+            return Err(locked());
+        }
+        Ok(Some((scope, store(c)?, epoch)))
+    }
+    pub(super) fn prepare_with_pref(
+        c: &mut Connection,
+        port: u16,
+        scope: Value,
+        epoch: u64,
+        pref: &Value,
+    ) -> Outcome<Self> {
+        if epoch == 0 || os::epoch() != epoch || !os::foreground(port) {
             return Err(locked());
         }
         let rule = Guard::parse(&scope["app"])
             .ok_or_else(unavailable)?
             .restrict(Guard::parse(&scope["policy"]["rule"]).ok_or_else(unavailable)?)
-            .restrict(Guard::parse(&preference(c)?).ok_or_else(unavailable)?);
+            .restrict(Guard::parse(pref).ok_or_else(unavailable)?);
         let mut key = scope.clone();
         key.as_object_mut().ok_or_else(locked)?.remove("request");
         let id = key.to_string();
         let locks = &mut c.choices.locks;
         let needs_prompt = !locks.live(&id, rule, epoch, Instant::now());
-        Ok(Some(Self {
+        Ok(Self {
             scope,
             id,
             port,
@@ -161,7 +186,7 @@ impl Pending {
             generation: locks.generation(),
             needs_prompt,
             fresh: None,
-        }))
+        })
     }
     pub(super) async fn approve(&mut self) -> Outcome<()> {
         if self.needs_prompt {

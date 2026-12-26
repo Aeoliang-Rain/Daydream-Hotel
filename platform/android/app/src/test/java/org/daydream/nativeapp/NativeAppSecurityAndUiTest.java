@@ -91,6 +91,15 @@ public final class NativeAppSecurityAndUiTest {
         assertFalse(
                 ApprovalActivity.validParts("https", "id.example.test", null, null, null, "/_ddh/manage/" + uuid.toUpperCase()),
                 "reject uppercase uuid");
+        assertTrue(ApprovalActivity.shouldAbortOnMainFrameError(true), "abort main-frame error to avoid leaking prompt URL");
+        assertFalse(ApprovalActivity.shouldAbortOnMainFrameError(false), "ignore subresource error");
+    }
+
+    private static void testHotelGenerationGuard() {
+        assertFalse(HotelActivity.isCurrentGeneration(0L, 0L), "generation 0 is never active");
+        assertFalse(HotelActivity.isCurrentGeneration(-1L, -1L), "negative generation rejected");
+        assertTrue(HotelActivity.isCurrentGeneration(2L, 2L), "matching positive generation active");
+        assertFalse(HotelActivity.isCurrentGeneration(1L, 2L), "stale generation rejected after recreate");
     }
 
     private static void testCloudPermLabels() {
@@ -418,6 +427,7 @@ public final class NativeAppSecurityAndUiTest {
 
     public static void main(String[] args) throws Exception {
         testApprovalValid();
+        testHotelGenerationGuard();
         testCloudPermLabels();
         testRetentionCascade();
         testCharArrayUtf8AndZeroing();

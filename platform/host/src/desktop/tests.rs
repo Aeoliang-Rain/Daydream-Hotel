@@ -123,3 +123,86 @@ fn shortcut_requests_stay_ordered_and_private_to_the_current_window() {
     clear_shortcuts(a);
     assert!(take_shortcut(a).is_none());
 }
+
+#[tokio::test]
+async fn sec_p0_3_tray_hide_clears_active_task_but_preserves_privacy_login_guard() {
+    let dir = std::env::temp_dir().join(format!("ddh-hide-privacy-{}", Uuid::new_v4()));
+    let web = dir.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        r#"<html data-product="traveler"></html>"#,
+    )
+    .unwrap();
+    let mut win = Window::new(&dir, "traveler", None, false).await.unwrap();
+    let mut hdrs = axum::http::HeaderMap::new();
+    let guard_val = "g".repeat(43);
+    hdrs.insert(crate::approval::GUARD, guard_val.parse().unwrap());
+    let mut session = crate::approval::Session::receive(
+        crate::approval::Login {
+            internal: true,
+            tunnel: true,
+            origin: "https://approval.example".into(),
+        },
+        &hdrs,
+    )
+    .unwrap();
+    session.install_test_active(Uuid::new_v4(), false);
+    assert!(
+        session.has_active(),
+        "active approval task must be present before tray hide"
+    );
+    let mut binding = crate::profiles::Binding::new(
+        crate::profiles::Route {
+            entry: "https://hotel.example".into(),
+            proxy: String::new(),
+            headers: Default::default(),
+        },
+        &json!({}),
+    )
+    .unwrap();
+    binding.policy.background = true;
+    binding.owner = Some("traveler-1".into());
+    {
+        let mut conn = win.local.connection.lock().await;
+        *conn = Some(crate::Connection {
+            disconnected: false,
+            choices: crate::choices::Choices::default(),
+            privacy: Some(session),
+            visit: None,
+            runs: Default::default(),
+            network: Default::default(),
+            sync_keys: Default::default(),
+            automation: Default::default(),
+            binding,
+            surfaces: None,
+            entry: "https://hotel.example".into(),
+            routing: String::new(),
+            instance: Uuid::new_v4().to_string(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            pending: None,
+            staged: None,
+            tunnel: true,
+            session: Some("session-cookie".into()),
+            modes: vec!["internal".into()],
+            legal: json!({}),
+            session_gen: 1,
+            verified_custody: None,
+            custody_cache: Arc::new(Mutex::new(crate::custody::VaultSessionCache::default())),
+        });
+    }
+    assert!(win.hide().await, "background-enabled session stays alive on tray hide");
+    {
+        let conn = win.local.connection.lock().await;
+        let privacy = conn
+            .as_ref()
+            .unwrap()
+            .privacy
+            .as_ref()
+            .expect("privacy guard must survive tray hide");
+        assert!(!privacy.has_active());
+        assert_eq!(privacy.guard.as_bytes(), guard_val.as_bytes());
+    }
+    drop(win);
+    let _ = std::fs::remove_dir_all(&dir);
+}

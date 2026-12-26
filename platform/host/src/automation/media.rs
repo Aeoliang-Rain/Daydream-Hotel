@@ -59,24 +59,55 @@ fn current(c: &Connection, app: &str, session: &Value) -> Outcome<Value> {
     }
     Ok(row)
 }
-pub(crate) async fn effect(c: &mut Connection, d: &Value, result: &mut Value) -> Outcome<()> {
-    let app = text(d, "dream")?;
-    if result["media"] == "pause" || d["method"] == "release" {
-        c.automation.deck.stop(app);
-    } else if result["media"] == "play" {
-        c.automation.deck.stop(app);
-        if d["continueOnce"] != true {
-            return Ok(());
+pub(crate) async fn effect(
+    s: &Shared,
+    session_gen: u64,
+    d: &Value,
+    result: &mut Value,
+) -> Outcome<()> {
+    let app = text(d, "dream")?.to_owned();
+    let probe_plan = {
+        let mut lock = s.connection.lock().await;
+        let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) else {
+            return Err(signed_out());
+        };
+        if result["media"] == "pause" || d["method"] == "release" {
+            c.automation.deck.stop(&app);
+            None
+        } else if result["media"] == "play" {
+            c.automation.deck.stop(&app);
+            if d["continueOnce"] != true {
+                return Ok(());
+            }
+            if c.automation.detached {
+                return Err(denied());
+            }
+            let row = current(c, &app, &d["session"])?;
+            let probe = probe(c, &canonical(&row)?, CAP, None)?;
+            Some((probe, row))
+        } else {
+            None
         }
+    };
+    let Some((probe, row)) = probe_plan else {
+        return Ok(());
+    };
+    if verify_at_hotel(probe, CAP).await?["epoch"] != row["epoch"] {
+        return Err(stale());
+    }
+    let grant = id();
+    {
+        let mut lock = s.connection.lock().await;
+        let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) else {
+            return Err(signed_out());
+        };
         if c.automation.detached {
             return Err(denied());
         }
-        let row = current(c, app, &d["session"])?;
-        let probe = probe(c, &canonical(&row)?, CAP, None)?;
-        if verify_at_hotel(probe, CAP).await?["epoch"] != row["epoch"] {
+        let live = current(c, &app, &d["session"])?;
+        if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
             return Err(stale());
         }
-        let grant = id();
         c.automation
             .deck
             .pending
@@ -84,9 +115,9 @@ pub(crate) async fn effect(c: &mut Connection, d: &Value, result: &mut Value) ->
         c.automation
             .deck
             .pending
-            .insert(app.to_string(), (Instant::now(), grant.clone(), row));
-        result["outputGrant"] = json!(grant);
+            .insert(app, (Instant::now(), grant.clone(), row));
     }
+    result["outputGrant"] = json!(grant);
     Ok(())
 }
 fn media_error() -> Fault {
@@ -138,21 +169,23 @@ pub(crate) async fn play(
     if bytes.len() != n {
         return Err(bad());
     }
-    let mut guard = s.connection.lock().await;
-    let c = controls(&s, &h, &mut guard)?;
-    if c.binding.generation != generation || c.automation.detached {
-        return Err(stale());
-    }
-    let (_, issued, _) = c.automation.deck.pending.get(&app).ok_or_else(stale)?;
-    if !bool::from(issued.as_bytes().ct_eq(grant.as_bytes())) {
-        return Err(stale());
-    }
-    c.automation.deck.pending.remove(&app);
-    let live = current(c, &app, &row["session"])?;
-    if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
-        return Err(stale());
-    }
-    let check = probe(c, &canonical(&row)?, CAP, None)?;
+    let check = {
+        let mut guard = s.connection.lock().await;
+        let c = controls(&s, &h, &mut guard)?;
+        if c.binding.generation != generation || c.automation.detached {
+            return Err(stale());
+        }
+        let (_, issued, _) = c.automation.deck.pending.get(&app).ok_or_else(stale)?;
+        if !bool::from(issued.as_bytes().ct_eq(grant.as_bytes())) {
+            return Err(stale());
+        }
+        c.automation.deck.pending.remove(&app);
+        let live = current(c, &app, &row["session"])?;
+        if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
+            return Err(stale());
+        }
+        probe(c, &canonical(&row)?, CAP, None)?
+    };
     if verify_at_hotel(check, CAP).await?["epoch"] != row["epoch"] {
         return Err(stale());
     }
@@ -162,14 +195,25 @@ pub(crate) async fn play(
         .flatten()
         .ok_or_else(media_error)?;
     let id = id();
-    c.automation.deck.active.insert(
-        app.clone(),
-        Track {
-            id: id.clone(),
-            binding: row,
-            output,
-        },
-    );
+    {
+        let mut guard = s.connection.lock().await;
+        let c = controls(&s, &h, &mut guard)?;
+        if c.binding.generation != generation || c.automation.detached {
+            return Err(stale());
+        }
+        let live = current(c, &app, &row["session"])?;
+        if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
+            return Err(stale());
+        }
+        c.automation.deck.active.insert(
+            app.clone(),
+            Track {
+                id: id.clone(),
+                binding: row,
+                output,
+            },
+        );
+    }
     tokio::spawn(monitor(Arc::downgrade(&s), app, id));
     Ok(Json(json!({"playing":true})))
 }

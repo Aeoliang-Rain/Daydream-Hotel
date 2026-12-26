@@ -94,6 +94,20 @@ fn valid(c: &Connection, a: &Action) -> Outcome<()> {
     Ok(())
 }
 
+async fn already_allowed_blocking(store: profiles::offline::Vault, scope: Value) -> Outcome<bool> {
+    tokio::task::spawn_blocking(move || store.already_allowed(&scope))
+        .await
+        .map_err(|_| denied())?
+        .map_err(|_| denied())
+}
+
+async fn remember_read_blocking(store: profiles::offline::Vault, scope: Value) -> Outcome<()> {
+    tokio::task::spawn_blocking(move || store.remember_read(&scope))
+        .await
+        .map_err(|_| denied())?
+        .map_err(|_| denied())
+}
+
 pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
     let grant = a.scope.object.as_ref().ok_or_else(denied)?;
     if grant["resource"]["location"] == "cloud" {
@@ -107,36 +121,44 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
         "frontendDigest":hash(a.key.as_bytes()),"local":"酒店内置存储服务","localDigest":"daydream-owner-objects/1",
         "mode":a.args["mode"]
     });
-    let (store, ask, remembered, automatic) = {
-        let mut lock = s.connection.lock().await;
-        let c = lock.as_mut().ok_or_else(stale)?;
+    let private = grant["resource"]["classification"] == "private";
+    let (store, automatic, needs_remember_check) = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(stale)?;
         valid(c, a)?;
         let store = c.binding.vault().ok_or_else(stale)?;
-        let private = grant["resource"]["classification"] == "private";
         // Only the exact connection displayed at sign-in may use the
         // session's local choice. A post-login pairing never inherits it.
         let automatic =
             private && c.automation.proof(&a.key).is_some() && c.choices.allows_private();
-        let remembered = private
-            && !c.automation.session_reads.contains(&a.key)
-            && store.already_allowed(&scope).map_err(|_| denied())?;
-        let ask =
-            if private && !automatic && !remembered && !c.automation.session_reads.contains(&a.key)
-            {
-                let (tx, rx) = oneshot::channel();
-                c.automation.pending_reads.insert(
-                    a.key.clone(),
-                    Pending {
-                        id: id(),
-                        until: a.until,
-                        start: tx,
-                    },
-                );
-                Some(rx)
-            } else {
-                None
-            };
-        (store, ask, remembered, automatic)
+        let needs_remember_check = private && !c.automation.session_reads.contains(&a.key);
+        (store, automatic, needs_remember_check)
+    };
+    let remembered = if needs_remember_check {
+        already_allowed_blocking(store.clone(), scope.clone()).await?
+    } else {
+        false
+    };
+    let ask = if private && !automatic && !remembered {
+        let mut lock = s.connection.lock().await;
+        let c = lock.as_mut().ok_or_else(stale)?;
+        valid(c, a)?;
+        if !c.automation.session_reads.contains(&a.key) {
+            let (tx, rx) = oneshot::channel();
+            c.automation.pending_reads.insert(
+                a.key.clone(),
+                Pending {
+                    id: id(),
+                    until: a.until,
+                    start: tx,
+                },
+            );
+            Some(rx)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let decision = if let Some(request) = ask {
         tokio::time::timeout_at(a.until.into(), request)
@@ -164,27 +186,28 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
     if verified["epoch"] != target["epoch"] {
         return Err(stale());
     }
-    let mut lock = s.connection.lock().await;
-    let c = lock.as_mut().ok_or_else(stale)?;
-    valid(c, a)?;
-    if automatic && !c.choices.allows_private() {
+    if remembered && !already_allowed_blocking(store.clone(), scope.clone()).await? {
         return Err(stale());
     }
-    if remembered && !store.already_allowed(&scope).map_err(|_| denied())? {
-        return Err(stale());
-    }
-    c.runs
-        .accepted("check", target, &mut verified)
-        .await
-        .map_err(|_| stale())?;
     if decision == 3 {
-        store.remember_read(&scope).map_err(|_| denied())?
+        remember_read_blocking(store.clone(), scope.clone()).await?;
     }
-    if decision == 2 {
-        c.automation.session_reads.insert(a.key.clone());
-    }
-    let runs = c.runs.clone();
-    drop(lock);
+    let runs = {
+        let mut lock = s.connection.lock().await;
+        let c = lock.as_mut().ok_or_else(stale)?;
+        valid(c, a)?;
+        if automatic && !c.choices.allows_private() {
+            return Err(stale());
+        }
+        c.runs
+            .accepted("check", target, &mut verified)
+            .await
+            .map_err(|_| stale())?;
+        if decision == 2 {
+            c.automation.session_reads.insert(a.key.clone());
+        }
+        c.runs.clone()
+    };
     let (lease, until) = (a.lease.clone(), a.until);
     let row = runs
         .object_result(scope.clone(), move || {
@@ -192,14 +215,18 @@ pub(super) async fn read(s: &Shared, a: &Action) -> Outcome<Value> {
         })
         .await
         .map_err(|_| denied())?;
-    let lock = s.connection.lock().await;
-    let c = lock.as_ref().ok_or_else(stale)?;
-    valid(c, a)?;
-    if automatic && !c.choices.allows_private() {
+    if (remembered || decision == 3)
+        && !already_allowed_blocking(store.clone(), scope.clone()).await?
+    {
         return Err(stale());
     }
-    if (remembered || decision == 3) && !store.already_allowed(&scope).map_err(|_| denied())? {
-        return Err(stale());
+    {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(stale)?;
+        valid(c, a)?;
+        if automatic && !c.choices.allows_private() {
+            return Err(stale());
+        }
     }
     output(&a.args, &row)
 }

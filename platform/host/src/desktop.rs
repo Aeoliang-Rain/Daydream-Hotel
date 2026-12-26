@@ -73,6 +73,7 @@ struct Window {
     local: Shared,
     server: JoinHandle<io::Result<()>>,
     visible: Option<Child>,
+    browser: Option<Arc<SpawnedBrowser>>,
     verifier: Option<crate::system_verification::Registration>,
     profile: Option<String>,
     scratch: Option<PathBuf>,
@@ -82,6 +83,8 @@ struct Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.server.abort();
+        disarm_desktop_window(&self.local);
+        self.browser = None;
         if !self.visible() {
             self.cleanup();
         }
@@ -129,10 +132,13 @@ impl Window {
         manager: bool,
     ) -> io::Result<Self> {
         let (_, local, server) = listener(dir.join("web"), product.to_owned()).await?;
+        // Background/unshown windows must not carry an active boot token until `show()` arms them.
+        local.access.lock().unwrap().boot = None;
         Ok(Self {
             local,
             server: tokio::spawn(server),
             visible: None,
+            browser: None,
             verifier: None,
             scratch: None,
             background: None,
@@ -235,7 +241,8 @@ impl Window {
                 .as_ref()
                 .is_some_and(|c| c.binding.owner.is_some() && c.session.is_some())
         };
-        let boot = rotate(&self.local, if signed { "live" } else { initial });
+        let next_access = Access::new(if signed { "live" } else { initial });
+        let boot = next_access.boot.as_deref().unwrap();
         let mut url = format!("http://127.0.0.1:{}/#native={boot}", self.local.port);
         if let Some(target) = shortcut {
             if !shortcut::valid_target(target) {
@@ -247,9 +254,17 @@ impl Window {
         let profile = std::env::temp_dir().join(format!("daydream-{}", Uuid::new_v4()));
         self.cleanup();
         crate::create_private_temp_dir(&profile)?;
-        self.scratch = Some(profile.clone());
-        let child = Command::new(edge)
-            .arg(format!("--app={url}"))
+        // Pass the one-time boot token via a user-only (0700-ACL) bootstrap.html
+        // redirect rather than msedge.exe CLI argv (`SEC-P1-2`).
+        let (bootstrap_path, launch_url) = match crate::write_bootstrap_redirect(&profile, &url) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(err);
+            }
+        };
+        let mut child = match Command::new(edge)
+            .arg(format!("--app={launch_url}"))
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .args(crate::EDGE_UI_ARGS)
@@ -259,9 +274,25 @@ impl Window {
             .arg("--disable-background-mode")
             .arg("--window-size=1280,840")
             .arg(format!("--user-data-dir={}", profile.display()))
-            .spawn()?;
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                return Err(err);
+            }
+        };
+        let Some(browser) = crate::SpawnedBrowser::from_child(&child).map(Arc::new) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&profile);
+            return Err(io::Error::other("Unable to bind browser process"));
+        };
+        crate::arm_desktop_window(&self.local, next_access, browser.clone(), bootstrap_path);
+        self.scratch = Some(profile);
         self.background.take();
         self.verifier = crate::system_verification::register(self.local.port, &child);
+        self.browser = Some(browser);
         self.visible = Some(child);
         let theme_port = self.local.port;
         let dark = preferences::effective_dark_mode(&self.local.product);
@@ -278,16 +309,22 @@ impl Window {
     async fn hide(&mut self) -> bool {
         self.verifier = None;
         self.visible = None;
+        // Terminate Job Object and disarm renderer BEFORE cleanup so any lingering
+        // Edge child processes exit immediately and never lock bootstrap.html.
+        crate::disarm_desktop_window(&self.local);
+        if let Some(browser) = self.browser.take() {
+            browser.terminate_job();
+        }
         self.cleanup();
-        // No previous browser session may address an account running headless.
-        rotate(&self.local, "new");
         clear_shortcuts(self.local.port);
         let mut lock = self.local.connection.lock().await;
         let Some(c) = lock.as_mut() else { return false };
         if !allowed(c) {
             return false;
         }
-        c.privacy = None;
+        if let Some(p) = c.privacy.as_mut() {
+            p.clear_active();
+        }
         c.choices.locks.clear();
         c.runs.end_window();
         c.automation.end_views();
@@ -296,9 +333,13 @@ impl Window {
     }
     async fn release(&mut self) {
         self.background.take();
-        rotate(&self.local, "new");
+        crate::disarm_desktop_window(&self.local);
+        if let Some(browser) = self.browser.take() {
+            browser.terminate_job();
+        }
         let mut lock = self.local.connection.lock().await;
         if let Some(c) = lock.take() {
+            drop(lock);
             let _ = profiles::release(&c, &self.local.product, false).await;
         }
     }
@@ -427,30 +468,34 @@ impl Coordinator {
         }
         Ok(())
     }
-    async fn end_last(&self) -> bool {
-        let pref = profiles::desktop_list(&self.product)
-            .await
-            .unwrap_or_default();
-        match pref["exit"].as_str() {
-            Some("stay") => false,
-            Some("quit") => true,
-            _ => {
-                let title = self.title.clone();
-                let (stay, remember) = tokio::task::spawn_blocking(move || tray::ask(&title))
-                    .await
-                    .unwrap_or((false, false));
-                if remember {
-                    let _ = profiles::exit_setting(
-                        &self.product,
-                        if stay { "stay" } else { "quit" }.to_owned(),
-                    )
-                    .await;
+    fn spawn_end_last(&self) -> tokio::sync::oneshot::Receiver<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let product = self.product.clone();
+        let title = self.title.clone();
+        tokio::spawn(async move {
+            let pref = profiles::desktop_list(&product).await.unwrap_or_default();
+            let should_quit = match pref["exit"].as_str() {
+                Some("stay") => false,
+                Some("quit") => true,
+                _ => {
+                    let (stay, remember) = tokio::task::spawn_blocking(move || tray::ask(&title))
+                        .await
+                        .unwrap_or((false, false));
+                    if remember {
+                        let _ = profiles::exit_setting(
+                            &product,
+                            if stay { "stay" } else { "quit" }.to_owned(),
+                        )
+                        .await;
+                    }
+                    !stay
                 }
-                !stay
-            }
-        }
+            };
+            let _ = tx.send(should_quit);
+        });
+        rx
     }
-    async fn tick(&mut self) -> bool {
+    async fn tick(&mut self, retiring: &mut tokio::task::JoinSet<()>) -> bool {
         let mut closed = false;
         for i in (0..self.windows.len()).rev() {
             let w = &mut self.windows[i];
@@ -458,14 +503,17 @@ impl Coordinator {
                 closed = true;
                 if !w.hide().await {
                     let mut retired = self.windows.remove(i);
-                    // Wait for borrowed credentials to be released even if
-                    // this was the final window and the service exits now.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), retired.release()).await;
+                    // Release borrowed credentials asynchronously so slow upstream logout
+                    // never stalls tray actions, shortcuts or exit handling.
+                    retiring.spawn(async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), retired.release()).await;
+                    });
                 }
             }
         }
         self.refresh();
-        closed && self.windows.iter().all(|w| w.visible.is_none()) && self.end_last().await
+        closed && self.windows.iter().all(|w| w.visible.is_none())
     }
 }
 fn rows(book: &Value) -> &[Value] {
@@ -545,30 +593,54 @@ pub async fn run(dir: PathBuf, product: String, target: Option<String>) -> io::R
     manager.initial(target).await?;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     let mut exiting: Option<std::time::Instant> = None;
+    let mut exit_prompt: Option<tokio::sync::oneshot::Receiver<bool>> = None;
+    let mut retiring = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
           event=rx.recv()=>{
              match event{
                Some(Event::Quit)|None=>{
+                  exit_prompt = None;
                   for w in &mut manager.windows{
                      if w.visible(){tray::window(w.visible.as_ref().unwrap().id(),true)}
                   }
                   exiting=Some(std::time::Instant::now());
                },
-               Some(event)=>{if exiting.is_none(){let _=manager.show(event).await;}}
+               Some(event)=>{
+                  if exiting.is_none(){
+                     let _=manager.show(event).await;
+                     if manager.windows.iter().any(|w| w.visible.is_some()) {
+                        exit_prompt = None;
+                     }
+                  }
+               }
              }
           }
+          decision = async {
+             match exit_prompt.as_mut() {
+                Some(rx) => rx.await.ok(),
+                None => std::future::pending().await,
+             }
+          } => {
+             exit_prompt = None;
+             if decision == Some(true) && manager.windows.iter().all(|w| w.visible.is_none()) {
+                break;
+             }
+          }
+          Some(_) = retiring.join_next(), if !retiring.is_empty() => {}
           _=poll.tick()=>{
              if let Some(start)=exiting{
                 if !manager.windows.iter_mut().any(|w|w.visible()){break}
                 // The browser can veto WM_CLOSE for unsaved changes.
                 if start.elapsed()>=Duration::from_secs(4){exiting=None}
              }
-             if exiting.is_none() && manager.tick().await{break}
+             if exiting.is_none() && manager.tick(&mut retiring).await && exit_prompt.is_none() {
+                exit_prompt = Some(manager.spawn_end_last());
+             }
           }
         }
     }
-    let mut shutdown = tokio::task::JoinSet::new();
+    let mut shutdown = retiring;
     for mut w in manager.windows {
         shutdown.spawn(async move {
             w.release().await;

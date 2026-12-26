@@ -218,7 +218,14 @@ async fn dispatch(p: Arc<Panel>, input: Value) -> Result<Value> {
     let action = action.to_owned();
     if matches!(action.as_str(), "start" | "cancel" | "verify") {
         let proof = input["fingerprint"].as_str().unwrap_or("").to_owned();
-        let job = job::Job::prepare(&p, &action, &proof, input["package"].as_str())?;
+        let package = input["package"].as_str().map(str::to_owned);
+        let prep_panel = p.clone();
+        let prep_action = action.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            job::Job::prepare(&prep_panel, &prep_action, &proof, package.as_deref())
+        })
+        .await
+        .map_err(|_| IO)??;
         p.progress(json!({"phase":"confirm"}));
         let worker = p.clone();
         tokio::spawn(async move {

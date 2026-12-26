@@ -1199,7 +1199,19 @@ p.sub{{margin:0;font-size:12.5px;color:var(--ddh-muted);line-height:1.55;}}\
 mod isolated_modal {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+    use subtle::ConstantTimeEq;
+
+    const MAX_MODAL_WORKERS: usize = 16;
+
+    fn ct_eq(a: &str, b: &str) -> bool {
+        a.as_bytes().ct_eq(b.as_bytes()).into()
+    }
 
     const ICON_RETENTION: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"4\" width=\"14\" height=\"12\" rx=\"2.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M7 8.5h6M7 11.5h4\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg>";
     const ICON_SDK: &str = "<svg width=\"18\" height=\"18\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"3\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"3\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/><rect x=\"11\" y=\"11\" width=\"6\" height=\"6\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\"/></svg>";
@@ -1575,7 +1587,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
                 _ => {}
             }
         }
-        if csrf.as_deref() != Some(expected_csrf) {
+        if !csrf.as_deref().is_some_and(|v| ct_eq(v, expected_csrf)) {
             return Err("CSRF_MISMATCH");
         }
         if action.as_deref() != Some("confirm") {
@@ -1671,7 +1683,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
             state.bootstrap_consumed = true;
             return Ok(ModalAction::RedirectToToken);
         }
-        if req.method == "GET" && req.path == expected_path {
+        if req.method == "GET" && ct_eq(&req.path, expected_path) {
             if state.get_consumed {
                 return Err(("404 Not Found", "Not found"));
             }
@@ -1685,7 +1697,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
             state.get_consumed = true;
             return Ok(ModalAction::ServeForm);
         }
-        if req.method == "POST" && req.path == expected_path {
+        if req.method == "POST" && ct_eq(&req.path, expected_path) {
             if !state.get_consumed {
                 return Err(("403 Forbidden", "Form not loaded"));
             }
@@ -1971,7 +1983,7 @@ document.addEventListener('keydown',e=>{{if(e.key==='Escape'){{e.preventDefault(
                 _ => {}
             }
         }
-        if csrf.as_deref() != Some(expected_csrf) {
+        if !csrf.as_deref().is_some_and(|v| ct_eq(v, expected_csrf)) {
             return Err("CSRF_MISMATCH");
         }
         match action.as_deref() {
@@ -2015,22 +2027,221 @@ Connection: close\r\n\r\n"
         )
     }
 
-    #[cfg(windows)]
     fn write_response(stream: &mut TcpStream, status: &str, nonce: &str, body: &str) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let response = format_response(status, nonce, body);
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     }
 
-    #[cfg(windows)]
     fn write_redirect(stream: &mut TcpStream, location: &str) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let response = format_redirect(location);
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     }
 
+    struct WorkerPermit(Arc<AtomicUsize>);
+    impl WorkerPermit {
+        fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+            let mut cur = active.load(Ordering::Acquire);
+            while cur < limit {
+                match active.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self(active.clone())),
+                    Err(next) => cur = next,
+                }
+            }
+            None
+        }
+    }
+    impl Drop for WorkerPermit {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) struct ModalServerConfig {
+        pub(super) port: u16,
+        pub(super) expected_host: String,
+        pub(super) expected_origin: String,
+        pub(super) expected_path: String,
+        pub(super) html: String,
+        pub(super) done_html: String,
+        pub(super) nonce: String,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn serve_modal_loop<T, P, F, C>(
+        listener: TcpListener,
+        config: ModalServerConfig,
+        deadline: Instant,
+        peer_check: P,
+        parse_submit: F,
+        mut is_closed: C,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        P: Fn(SocketAddr, u16) -> bool + Send + Sync + 'static,
+        F: Fn(&str) -> Result<Option<T>, &'static str> + Send + Sync + 'static,
+        C: FnMut() -> bool,
+    {
+        let cfg = Arc::new(config);
+        let peer_check = Arc::new(peer_check);
+        let parse_submit = Arc::new(parse_submit);
+        let state = Arc::new(Mutex::new(ModalSessionState::default()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::sync_channel::<Option<T>>(1);
+
+        while Instant::now() < deadline {
+            if let Ok(result) = rx.try_recv() {
+                return result;
+            }
+            match listener.accept() {
+                Ok((mut stream, peer_addr)) => {
+                    if finished.load(Ordering::Acquire) {
+                        drop(stream);
+                        if let Ok(result) = rx.try_recv() {
+                            return result;
+                        }
+                        break;
+                    }
+                    let Some(permit) = WorkerPermit::try_acquire(&active_workers, MAX_MODAL_WORKERS)
+                    else {
+                        write_response(&mut stream, "503 Service Unavailable", &cfg.nonce, "Busy");
+                        continue;
+                    };
+                    let cfg = cfg.clone();
+                    let peer_check = peer_check.clone();
+                    let parse_submit = parse_submit.clone();
+                    let state = state.clone();
+                    let finished = finished.clone();
+                    let tx = tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("modal-http".into())
+                        .spawn(move || {
+                            let _permit = permit;
+                            if !peer_check(peer_addr, cfg.port) {
+                                write_response(
+                                    &mut stream,
+                                    "403 Forbidden",
+                                    &cfg.nonce,
+                                    "Untrusted peer",
+                                );
+                                return;
+                            }
+                            let Some(parsed) = read_http_request(&mut stream) else {
+                                write_response(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    &cfg.nonce,
+                                    "Bad request",
+                                );
+                                return;
+                            };
+                            enum Dispatch {
+                                Redirect,
+                                Form,
+                                Submit(String),
+                                Reject(&'static str, &'static str),
+                            }
+                            let action = {
+                                let Ok(mut guard) = state.lock() else {
+                                    write_response(
+                                        &mut stream,
+                                        "500 Internal Server Error",
+                                        &cfg.nonce,
+                                        "State error",
+                                    );
+                                    return;
+                                };
+                                match validate_modal_request(
+                                    &parsed,
+                                    &cfg.expected_host,
+                                    &cfg.expected_origin,
+                                    &cfg.expected_path,
+                                    &mut guard,
+                                ) {
+                                    Ok(ModalAction::RedirectToToken) => Dispatch::Redirect,
+                                    Ok(ModalAction::ServeForm) => Dispatch::Form,
+                                    Ok(ModalAction::Submit(body)) => {
+                                        Dispatch::Submit(body.to_owned())
+                                    }
+                                    Err((status, msg)) => Dispatch::Reject(status, msg),
+                                }
+                            };
+                            match action {
+                                Dispatch::Redirect => {
+                                    write_redirect(&mut stream, &cfg.expected_path);
+                                }
+                                Dispatch::Form => {
+                                    write_response(&mut stream, "200 OK", &cfg.nonce, &cfg.html);
+                                }
+                                Dispatch::Submit(body) => match parse_submit(&body) {
+                                    Ok(decision) => {
+                                        if finished.swap(true, Ordering::AcqRel) {
+                                            write_response(
+                                                &mut stream,
+                                                "409 Conflict",
+                                                &cfg.nonce,
+                                                "Already submitted",
+                                            );
+                                            return;
+                                        }
+                                        write_response(
+                                            &mut stream,
+                                            "200 OK",
+                                            &cfg.nonce,
+                                            &cfg.done_html,
+                                        );
+                                        let _ = tx.try_send(decision);
+                                    }
+                                    Err(_) => {
+                                        write_response(
+                                            &mut stream,
+                                            "403 Forbidden",
+                                            &cfg.nonce,
+                                            "Invalid request",
+                                        );
+                                    }
+                                },
+                                Dispatch::Reject(status, msg) => {
+                                    write_response(&mut stream, status, &cfg.nonce, msg);
+                                }
+                            }
+                        });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if is_closed() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => break,
+            }
+        }
+        finished.store(true, Ordering::Release);
+        rx.try_recv().ok().flatten()
+    }
+
     #[cfg(windows)]
-    pub(super) fn show_login(req: &LocalLoginRequest) -> Result<Option<LocalLoginDecision>, ()> {
+    fn run_isolated_edge_modal<T, F>(
+        window_size: &str,
+        profile_prefix: &str,
+        path_prefix: &str,
+        done_msg: &str,
+        render: impl FnOnce(&str, &str, &str) -> String,
+        parse_submit: F,
+    ) -> Result<Option<T>, ()>
+    where
+        T: Send + 'static,
+        F: Fn(&str, &str) -> Result<Option<T>, &'static str> + Send + Sync + 'static,
+    {
         let edge = ["ProgramFiles(x86)", "ProgramFiles"]
             .into_iter()
             .filter_map(std::env::var_os)
@@ -2041,15 +2252,27 @@ Connection: close\r\n\r\n"
         let port = listener.local_addr().map_err(|_| ())?.port();
         let _port_guard = crate::register_local_port(port);
         listener.set_nonblocking(true).map_err(|_| ())?;
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let path = format!("/_ddh/local-confirm/{token}");
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let csrf = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let nonce = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let path = format!("{path_prefix}/{token}");
         let expected_host = format!("127.0.0.1:{port}");
         let expected_origin = format!("http://127.0.0.1:{port}");
         // Avoid exposing the secret confirmation token in msedge.exe argv (`SEC-01`).
         let bootstrap_url = format!("{expected_origin}/");
-        let profile = std::env::temp_dir().join(format!("ddh-local-confirm-{}", uuid::Uuid::new_v4()));
+        let profile = std::env::temp_dir().join(format!("{profile_prefix}-{}", uuid::Uuid::new_v4()));
         crate::create_private_temp_dir(&profile).map_err(|_| ())?;
         let mut child = std::process::Command::new(edge)
             .args([
@@ -2059,7 +2282,7 @@ Connection: close\r\n\r\n"
                 "--disable-background-networking",
                 "--disable-sync",
                 "--disable-background-mode",
-                "--window-size=760,780",
+                window_size,
             ])
             .args(crate::EDGE_UI_ARGS)
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -2068,7 +2291,7 @@ Connection: close\r\n\r\n"
             .map_err(|_| {
                 let _ = std::fs::remove_dir_all(&profile);
             })?;
-        let browser = match crate::SpawnedBrowser::from_child(&child) {
+        let browser = match crate::SpawnedBrowser::from_child(&child).map(Arc::new) {
             Some(b) => b,
             None => {
                 let _ = child.kill();
@@ -2077,64 +2300,33 @@ Connection: close\r\n\r\n"
                 return Err(());
             }
         };
-        let html = render_html(req, &path, &csrf, &nonce);
-        let done_html = render_done_html("已收到本机确认结果，可关闭窗口。", &nonce);
+        let html = render(&path, &csrf, &nonce);
+        let done_html = render_done_html(done_msg, &nonce);
         let deadline = Instant::now() + Duration::from_secs(118);
-        let mut state = ModalSessionState::default();
-        let mut outcome: Option<LocalLoginDecision> = None;
-        while Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, peer_addr)) => {
-                    if !browser.owns_tcp_peer(peer_addr, port) {
-                        write_response(&mut stream, "403 Forbidden", &nonce, "Untrusted peer");
-                        continue;
-                    }
-                    let Some(parsed) = read_http_request(&mut stream) else {
-                        write_response(&mut stream, "400 Bad Request", &nonce, "Bad request");
-                        continue;
-                    };
-                    match validate_modal_request(
-                        &parsed,
-                        &expected_host,
-                        &expected_origin,
-                        &path,
-                        &mut state,
-                    ) {
-                        Ok(ModalAction::RedirectToToken) => write_redirect(&mut stream, &path),
-                        Ok(ModalAction::ServeForm) => {
-                            write_response(&mut stream, "200 OK", &nonce, &html);
-                        }
-                        Ok(ModalAction::Submit(body)) => match parse_post(body, &csrf) {
-                            Ok(decision) => {
-                                outcome = decision;
-                                write_response(&mut stream, "200 OK", &nonce, &done_html);
-                                break;
-                            }
-                            Err(_) => {
-                                write_response(
-                                    &mut stream,
-                                    "403 Forbidden",
-                                    &nonce,
-                                    "Invalid request",
-                                );
-                            }
-                        },
-                        Err((status, msg)) => {
-                            write_response(&mut stream, status, &nonce, msg);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-                Err(_) => break,
-            }
-        }
+        let peer_browser = browser.clone();
+        let expected_csrf = csrf.clone();
+        let outcome = serve_modal_loop(
+            listener,
+            ModalServerConfig {
+                port,
+                expected_host,
+                expected_origin,
+                expected_path: path,
+                html,
+                done_html,
+                nonce,
+            },
+            deadline,
+            move |peer_addr, local_port| peer_browser.owns_tcp_peer(peer_addr, local_port),
+            move |body| parse_submit(body, &expected_csrf),
+            || matches!(child.try_wait(), Ok(Some(_))),
+        );
+        // Terminate the entire Edge Job Object before temp-dir cleanup so lingering
+        // GPU/network children release profile locks immediately.
+        browser.terminate_job();
         let _ = child.kill();
         let _ = child.wait();
+        drop(browser);
         for _ in 0..8 {
             if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
                 break;
@@ -2145,117 +2337,27 @@ Connection: close\r\n\r\n"
     }
 
     #[cfg(windows)]
+    pub(super) fn show_login(req: &LocalLoginRequest) -> Result<Option<LocalLoginDecision>, ()> {
+        run_isolated_edge_modal(
+            "--window-size=760,780",
+            "ddh-local-confirm",
+            "/_ddh/local-confirm",
+            "已收到本机确认结果，可关闭窗口。",
+            |path, csrf, nonce| render_html(req, path, csrf, nonce),
+            parse_post,
+        )
+    }
+
+    #[cfg(windows)]
     pub(super) fn show_manage(req: &LocalManageRequest) -> Result<Option<LocalManageDecision>, ()> {
-        let edge = ["ProgramFiles(x86)", "ProgramFiles"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|v| std::path::PathBuf::from(v).join("Microsoft/Edge/Application/msedge.exe"))
-            .find(|v| v.is_file())
-            .ok_or(())?;
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| ())?;
-        let port = listener.local_addr().map_err(|_| ())?.port();
-        let _port_guard = crate::register_local_port(port);
-        listener.set_nonblocking(true).map_err(|_| ())?;
-        let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let csrf = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let nonce = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let path = format!("/_ddh/local-manage/{token}");
-        let expected_host = format!("127.0.0.1:{port}");
-        let expected_origin = format!("http://127.0.0.1:{port}");
-        let bootstrap_url = format!("{expected_origin}/");
-        let profile = std::env::temp_dir().join(format!("ddh-local-manage-{}", uuid::Uuid::new_v4()));
-        crate::create_private_temp_dir(&profile).map_err(|_| ())?;
-        let mut child = std::process::Command::new(edge)
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-background-mode",
-                "--window-size=760,740",
-            ])
-            .args(crate::EDGE_UI_ARGS)
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--app={bootstrap_url}"))
-            .spawn()
-            .map_err(|_| {
-                let _ = std::fs::remove_dir_all(&profile);
-            })?;
-        let browser = match crate::SpawnedBrowser::from_child(&child) {
-            Some(b) => b,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&profile);
-                return Err(());
-            }
-        };
-        let html = render_manage_html(req, &path, &csrf, &nonce);
-        let done_html = render_done_html("已更新本机权限与隐私偏好，可关闭窗口。", &nonce);
-        let deadline = Instant::now() + Duration::from_secs(118);
-        let mut state = ModalSessionState::default();
-        let mut outcome: Option<LocalManageDecision> = None;
-        while Instant::now() < deadline {
-            match listener.accept() {
-                Ok((mut stream, peer_addr)) => {
-                    if !browser.owns_tcp_peer(peer_addr, port) {
-                        write_response(&mut stream, "403 Forbidden", &nonce, "Untrusted peer");
-                        continue;
-                    }
-                    let Some(parsed) = read_http_request(&mut stream) else {
-                        write_response(&mut stream, "400 Bad Request", &nonce, "Bad request");
-                        continue;
-                    };
-                    match validate_modal_request(
-                        &parsed,
-                        &expected_host,
-                        &expected_origin,
-                        &path,
-                        &mut state,
-                    ) {
-                        Ok(ModalAction::RedirectToToken) => write_redirect(&mut stream, &path),
-                        Ok(ModalAction::ServeForm) => {
-                            write_response(&mut stream, "200 OK", &nonce, &html);
-                        }
-                        Ok(ModalAction::Submit(body)) => match parse_manage_post(body, &csrf) {
-                            Ok(decision) => {
-                                outcome = decision;
-                                write_response(&mut stream, "200 OK", &nonce, &done_html);
-                                break;
-                            }
-                            Err(_) => {
-                                write_response(
-                                    &mut stream,
-                                    "403 Forbidden",
-                                    &nonce,
-                                    "Invalid request",
-                                );
-                            }
-                        },
-                        Err((status, msg)) => {
-                            write_response(&mut stream, status, &nonce, msg);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(60));
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        for _ in 0..8 {
-            if std::fs::remove_dir_all(&profile).is_ok() || !profile.exists() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        Ok(outcome)
+        run_isolated_edge_modal(
+            "--window-size=760,740",
+            "ddh-local-manage",
+            "/_ddh/local-manage",
+            "已更新本机权限与隐私偏好，可关闭窗口。",
+            |path, csrf, nonce| render_manage_html(req, path, csrf, nonce),
+            parse_manage_post,
+        )
     }
 }
 #[cfg(windows)]
@@ -4192,5 +4294,97 @@ mod tests {
             "nonce-p",
         );
         assert!(pair_html.contains("<div class=\"group-body\"><div class=\"grid\"><label class=\"row\">"));
+    }
+
+    #[test]
+    fn concurrent_modal_accept_ignores_stalled_preconnect_sockets() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let path = "/_ddh/local-confirm/secret-token-concurrent-test".to_owned();
+        let csrf = "csrf-concurrent-test".to_owned();
+        let nonce = "nonce-concurrent-test".to_owned();
+        let host = format!("127.0.0.1:{port}");
+        let origin = format!("http://127.0.0.1:{port}");
+        let expected_csrf = csrf.clone();
+        let path_clone = path.clone();
+
+        let server = std::thread::spawn(move || {
+            isolated_modal::serve_modal_loop(
+                listener,
+                isolated_modal::ModalServerConfig {
+                    port,
+                    expected_host: host,
+                    expected_origin: origin,
+                    expected_path: path_clone,
+                    html: "<html>form</html>".into(),
+                    done_html: "<html>done</html>".into(),
+                    nonce,
+                },
+                Instant::now() + Duration::from_secs(10),
+                |_addr, _port| true,
+                move |body| isolated_modal::parse_post(body, &expected_csrf),
+                || false,
+            )
+        });
+
+        let started = Instant::now();
+        // Open 4 silent speculative Chromium-style preconnect sockets that send nothing.
+        let mut stalled = Vec::new();
+        for _ in 0..4 {
+            stalled.push(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Perform full GET / -> GET /token -> POST /token while the 4 sockets stay silent.
+        let exchange = |raw: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+
+        let r1 = exchange(&format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: none\r\n\r\n"
+        ));
+        assert!(r1.starts_with("HTTP/1.1 303 See Other\r\n"), "r1={r1}");
+
+        let r2 = exchange(&format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n\r\n"
+        ));
+        assert!(r2.starts_with("HTTP/1.1 200 OK\r\n"), "r2={r2}");
+
+        let bad_body = "csrf=wrong-token&action=confirm&ret_rememberAccount=1";
+        let r_bad = exchange(&format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        ));
+        assert!(r_bad.starts_with("HTTP/1.1 403 Forbidden\r\n"), "r_bad={r_bad}");
+
+        let good_body = format!(
+            "csrf={csrf}&action=confirm&ret_rememberAccount=1&ret_keepLoggedIn=1&perm=notifications"
+        );
+        let r3 = exchange(&format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\n\r\n{good_body}",
+            good_body.len()
+        ));
+        assert!(r3.starts_with("HTTP/1.1 200 OK\r\n"), "r3={r3}");
+
+        let decision = server.join().unwrap().expect("must receive decision");
+        assert!(decision.retention.remember_account);
+        assert!(decision.retention.keep_logged_in);
+        assert!(decision.local_allowed.contains(&LoginPermission::Notifications));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "stalled preconnect sockets must not delay modal interaction; elapsed={elapsed:?}"
+        );
+        drop(stalled);
     }
 }

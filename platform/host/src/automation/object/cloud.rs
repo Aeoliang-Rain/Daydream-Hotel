@@ -58,10 +58,13 @@ async fn review(s: &Shared, a: &Action, data: &Value, prompt: &mut Value) -> Out
         rx
     };
     waiting.await.map_err(|_| stale())?;
-    let mut lock = s.connection.lock().await;
-    let c = lock.as_mut().ok_or_else(stale)?;
-    valid(c, a)?;
-    approval::present(c, s.port, "privacyRead", data, prompt).await
+    let session_gen = {
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(stale)?;
+        valid(c, a)?;
+        c.session_gen
+    };
+    approval::present_shared(s, session_gen, "privacyRead", data, prompt).await
 }
 
 pub(super) async fn read(s: &Shared, a: &Action, grant: &Value) -> Outcome<Value> {
@@ -72,16 +75,16 @@ pub(super) async fn read(s: &Shared, a: &Action, grant: &Value) -> Outcome<Value
     // A cancellation, denied poll, or timeout must release only this
     // prompt's isolated channel. Never disturb a subsequent prompt.
     if let Some(prompt) = active {
-        let mut lock = s.connection.lock().await;
-        if let Some(c) = lock.as_mut() {
-            approval::present(
-                c,
-                s.port,
+        let session_gen = s.connection.lock().await.as_ref().map(|c| c.session_gen);
+        if let Some(session_gen) = session_gen {
+            let _ = approval::present_shared(
+                s,
+                session_gen,
                 "cancelPrivacy",
                 &json!({"prompt":prompt}),
                 &mut Value::Null,
             )
-            .await?;
+            .await;
         }
     }
     result

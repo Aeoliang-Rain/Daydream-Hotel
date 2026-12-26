@@ -7,12 +7,16 @@ fn blocked() -> (StatusCode, Json<Value>) {
 }
 
 pub(super) struct Window {
-    target: BrowserChannel,
+    target: Arc<BrowserChannel>,
     end: tokio::time::Instant,
     _live: tokio::sync::oneshot::Sender<()>,
 }
 fn request(c: &Connection) -> Outcome<reqwest::RequestBuilder> {
-    if c.disconnected || c.binding.owner.is_none() || c.privacy.is_some() || c.pending.is_some() {
+    if c.disconnected
+        || c.binding.owner.is_none()
+        || c.privacy.as_ref().is_some_and(approval::Session::has_active)
+        || c.pending.is_some()
+    {
         return Err(blocked());
     }
     let cookie = c.session.as_deref().ok_or_else(signed_out)?;
@@ -23,17 +27,16 @@ fn request(c: &Connection) -> Outcome<reqwest::RequestBuilder> {
         .header(header::COOKIE, combine(&c.routing, cookie)?))
 }
 impl Window {
-    pub(super) fn proxy(
+    pub(super) fn accepts_target(&self, req: &axum::extract::Request) -> bool {
+        self.end > tokio::time::Instant::now() && self.target.accepts(req)
+    }
+
+    pub(super) fn prepare_proxy(
         &self,
         c: &Connection,
         req: &axum::extract::Request,
-        local_port: u16,
-    ) -> Outcome<(
-        reqwest::RequestBuilder,
-        tls_channel::Lease,
-        Option<tokio::sync::OwnedSemaphorePermit>,
-    )> {
-        if self.target.accepts_peer(req, local_port).is_err()
+    ) -> Outcome<(reqwest::RequestBuilder, Arc<BrowserChannel>, Duration)> {
+        if !self.target.accepts(req)
             || req.headers().contains_key(header::PROXY_AUTHORIZATION)
             || req.headers().contains_key(header::AUTHORIZATION)
             || req.headers().contains_key(header::COOKIE)
@@ -44,8 +47,7 @@ impl Window {
             .end
             .checked_duration_since(tokio::time::Instant::now())
             .ok_or_else(blocked)?;
-        let (lease, extra) = self.target.acquire_lease(remain).ok_or_else(blocked)?;
-        Ok((request(c)?, lease, extra))
+        Ok((request(c)?, self.target.clone(), remain))
     }
 }
 pub(super) async fn launch(
@@ -57,18 +59,21 @@ pub(super) async fn launch(
     if s.product != "studio" {
         return Err(blocked());
     }
-    let mut lock = s.connection.lock().await;
-    check(&s, &h)?;
-    let c = lock.as_mut().ok_or_else(signed_out)?;
-    c.binding.verify(&h)?;
-    if data["action"] == "disconnect" {
-        c.binding.community = None;
-        return Ok(Json(json!({"opened":false})));
-    }
-    if data["action"] != "open" {
-        return Err(blocked());
-    }
-    let response = request(c)?.send().await.map_err(|_| upstream())?;
+    let (req, entry, session_gen) = {
+        let mut lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let c = lock.as_mut().ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        if data["action"] == "disconnect" {
+            c.binding.community = None;
+            return Ok(Json(json!({"opened":false})));
+        }
+        if data["action"] != "open" {
+            return Err(blocked());
+        }
+        (request(c)?, c.entry.clone(), c.session_gen)
+    };
+    let response = req.send().await.map_err(|_| upstream())?;
     if response.status() != 200 {
         return Err(blocked());
     }
@@ -78,7 +83,7 @@ pub(super) async fn launch(
     if url.scheme() != "https"
         || url.origin().ascii_serialization() != origin
         || url.domain().is_none()
-        || origin == c.entry
+        || origin == entry
     {
         return Err(blocked());
     }
@@ -91,15 +96,38 @@ pub(super) async fn launch(
     let (keep, revoked) = tokio::sync::oneshot::channel();
     let mut target = BrowserChannel::new(&url).ok_or_else(blocked)?;
     let (done, exit) = tokio::sync::oneshot::channel();
-    let browser = open_profile(&url, true, s.port, Some(done))?;
-    target.attach_browser(browser);
+    let launch_url = url.clone();
+    let port = s.port;
+    let browser = tokio::task::spawn_blocking(move || {
+        open_profile(&launch_url, ProfileMode::Community, port, Some(done))
+    })
+    .await
+    .map_err(|_| upstream())??;
+    target.attach_browser(browser.clone());
     let window = Arc::new(Window {
         _live: keep,
-        target,
+        target: Arc::new(target),
         end,
     });
-    c.binding.community = Some(window.clone());
-    drop(lock);
+    {
+        let mut lock = s.connection.lock().await;
+        if check(&s, &h).is_err() {
+            browser.close();
+            return Err(fail(StatusCode::FORBIDDEN, "UNTRUSTED_CALLER"));
+        }
+        let Some(c) = lock.as_mut() else {
+            browser.close();
+            return Err(signed_out());
+        };
+        if c.session_gen != session_gen
+            || c.binding.verify(&h).is_err()
+            || request(c).is_err()
+        {
+            browser.close();
+            return Err(blocked());
+        }
+        c.binding.community = Some(window.clone());
+    }
     let current = Arc::downgrade(&window);
     tokio::spawn(async move {
         tokio::select! {_=revoked=>return,_=exit=>{},_=tokio::time::sleep_until(end)=>{}}

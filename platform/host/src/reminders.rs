@@ -76,40 +76,77 @@ pub(super) async fn handle(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
-    let lock = s.connection.lock().await;
-    check(&s, &h)?;
-    let c = lock
-        .as_ref()
-        .filter(|c| s.product == "traveler" && c.session.is_some())
-        .ok_or_else(signed_out)?;
-    c.binding.verify(&h)?;
-    let op = v["op"].as_str().ok_or_else(bad)?;
+    let op = v["op"].as_str().ok_or_else(bad)?.to_owned();
     if op == "redeem" {
-        return activation::redeem(c, &v).await;
+        let (http, entry, routing, cookie, account, disconnected) = {
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock
+                .as_ref()
+                .filter(|c| s.product == "traveler" && c.session.is_some())
+                .ok_or_else(signed_out)?;
+            c.binding.verify(&h)?;
+            (
+                c.http.clone(),
+                c.entry.clone(),
+                c.routing.clone(),
+                c.session.clone().ok_or_else(signed_out)?,
+                owner(c)?,
+                c.disconnected,
+            )
+        };
+        return activation::redeem_parts(http, entry, routing, cookie, account, disconnected, &v)
+            .await;
     }
-    if matches!(op, "permission" | "status") {
-        let mut resp = device(json!({"op":op})).await?;
+    if matches!(op.as_str(), "permission" | "status") {
+        let automatic = {
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock
+                .as_ref()
+                .filter(|c| s.product == "traveler" && c.session.is_some())
+                .ok_or_else(signed_out)?;
+            c.binding.verify(&h)?;
+            c.choices
+                .allows_local_permission(login_policy::LoginPermission::Notifications)
+        };
+        let mut resp = device(json!({"op": op})).await?;
         if op == "status"
             && let Some(obj) = resp.0.as_object_mut()
         {
-            obj.insert(
-                "automaticDevice".into(),
-                json!(c.choices.allows_local_permission(login_policy::LoginPermission::Notifications)),
-            );
+            obj.insert("automaticDevice".into(), json!(automatic));
         }
         return Ok(resp);
     }
-    let account = owner(c)?;
     let app = v["dream"]
         .as_str()
         .and_then(|s| s.parse::<Uuid>().ok())
         .ok_or_else(bad)?;
-    let mut job = json!({"owner":compact(&account),"app":compact(&app.to_string()),"op":op});
     if op == "clear" {
-        clear(c, Some(&v["dream"])).await?;
+        let job = {
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock
+                .as_ref()
+                .filter(|c| s.product == "traveler" && c.session.is_some())
+                .ok_or_else(signed_out)?;
+            c.binding.verify(&h)?;
+            json!({"op":"clear","owner":compact(&owner(c)?),"app":compact(&app.to_string())})
+        };
+        let _ = device(job).await?;
         return Ok(Json(json!({"cleared":true})));
     }
-    if matches!(op, "listScheduled" | "cancel") {
+    if matches!(op.as_str(), "listScheduled" | "cancel") {
+        let mut job = {
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock
+                .as_ref()
+                .filter(|c| s.product == "traveler" && c.session.is_some())
+                .ok_or_else(signed_out)?;
+            c.binding.verify(&h)?;
+            json!({"owner":compact(&owner(c)?),"app":compact(&app.to_string()),"op":op})
+        };
         if op == "cancel" {
             let id = v["id"]
                 .as_str()
@@ -123,44 +160,63 @@ pub(super) async fn handle(
         }
         return device(job).await;
     }
-    let mut data = v.clone();
-    let command = match op {
-        "instant" | "scheduled" => {
-            if !c
-                .choices
-                .allows_local_permission(login_policy::LoginPermission::Notifications)
-            {
-                return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+    let (request, mut job, account, user, entry, instance, session_gen) = {
+        let lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let c = lock
+            .as_ref()
+            .filter(|c| s.product == "traveler" && c.session.is_some())
+            .ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        let account = owner(c)?;
+        let user = c.binding.owner.as_deref().ok_or_else(signed_out)?.to_owned();
+        let mut job = json!({"owner":compact(&account),"app":compact(&app.to_string()),"op":op});
+        let mut data = v.clone();
+        let command = match op.as_str() {
+            "instant" | "scheduled" => {
+                if !c
+                    .choices
+                    .allows_local_permission(login_policy::LoginPermission::Notifications)
+                {
+                    return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+                }
+                if op == "scheduled" {
+                    let at = v["at"]
+                        .as_u64()
+                        .filter(|&n| n >= stamp() + 10 && n <= stamp() + 86400 * 365)
+                        .ok_or_else(bad)?;
+                    job["at"] = json!(at)
+                }
+                data["kind"] = json!(op);
+                data["op"] = json!("send");
+                data["request"] = json!(Uuid::new_v4().to_string());
+                "notifications"
             }
-            if op == "scheduled" {
-                let at = v["at"]
-                    .as_u64()
-                    .filter(|&n| n >= stamp() + 10 && n <= stamp() + 86400 * 365)
-                    .ok_or_else(bad)?;
-                job["at"] = json!(at)
+            "wake" => {
+                data = json!({"op":"click","id":v["id"]});
+                "pushInbox"
             }
-            data["kind"] = json!(op);
-            data["op"] = json!("send");
-            data["request"] = json!(Uuid::new_v4().to_string());
-            "notifications"
-        }
-        "wake" => {
-            data = json!({"op":"click","id":v["id"]});
-            "pushInbox"
-        }
-        _ => return Err(bad()),
+            _ => return Err(bad()),
+        };
+        let cookie = c.session.as_ref().ok_or_else(signed_out)?;
+        let request = c
+            .http
+            .post(format!("{}/client/rpc", c.entry))
+            .header(header::COOKIE, combine(&c.routing, cookie)?)
+            .header("origin", &c.entry)
+            .header("x-daydream", "4")
+            .json(&json!({"command":command,"data":data}));
+        (
+            request,
+            job,
+            account,
+            user,
+            c.entry.clone(),
+            c.instance.clone(),
+            c.session_gen,
+        )
     };
-    let cookie = c.session.as_ref().ok_or_else(signed_out)?;
-    let response = c
-        .http
-        .post(format!("{}/client/rpc", c.entry))
-        .header(header::COOKIE, combine(&c.routing, cookie)?)
-        .header("origin", &c.entry)
-        .header("x-daydream", "4")
-        .json(&json!({"command":command,"data":data}))
-        .send()
-        .await
-        .map_err(|_| upstream())?;
+    let response = request.send().await.map_err(|_| upstream())?;
     if !response.status().is_success() {
         return Err(fail(StatusCode::FORBIDDEN, "NOTIFICATION_DENIED"));
     }
@@ -175,17 +231,28 @@ pub(super) async fn handle(
     if !valid {
         return Err(fail(StatusCode::FORBIDDEN, "NOTIFICATION_DENIED"));
     }
-    device(complete_job(
-        c,
-        app,
-        job,
-        if op == "wake" { &value } else { &v },
-    )?)
-    .await
+    {
+        let lock = s.connection.lock().await;
+        check(&s, &h)?;
+        let c = lock
+            .as_ref()
+            .filter(|c| c.session_gen == session_gen && c.session.is_some())
+            .ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+    }
+    let item = if op == "wake" { &value } else { &v };
+    complete_job_parts(&account, &user, &entry, &instance, app, &mut job, item);
+    device(job).await
 }
-fn complete_job(c: &Connection, app: Uuid, mut job: Value, item: &Value) -> Outcome<Value> {
-    let account = owner(c)?;
-    let user = c.binding.owner.as_deref().ok_or_else(signed_out)?;
+fn complete_job_parts(
+    account: &str,
+    user: &str,
+    entry: &str,
+    instance: &str,
+    app: Uuid,
+    job: &mut Value,
+    item: &Value,
+) {
     let mut query = json!({"op":"status"});
     for field in [
         "dream",
@@ -205,14 +272,20 @@ fn complete_job(c: &Connection, app: Uuid, mut job: Value, item: &Value) -> Outc
     }
     let notice = json!({"dream":app.to_string(),"digest":item["digest"],"epoch":item["epoch"],"category":item["category"],"id":item["id"]});
     job["_activation"] =
-        json!({"account":account,"entry":c.entry,"kind":job["op"],"query":query,"item":notice});
+        json!({"account":account,"entry":entry,"kind":job["op"],"query":query,"item":notice});
     job["id"] = json!(&compact(&Uuid::new_v4().to_string())[..12]);
     job["origin"] = json!(format!(
         "{} · {} · {}",
-        c.instance.chars().take(8).collect::<String>(),
+        instance.chars().take(8).collect::<String>(),
         user.chars().take(8).collect::<String>(),
         &app.to_string()[..8]
     ));
+}
+#[cfg(windows)]
+fn complete_job(c: &Connection, app: Uuid, mut job: Value, item: &Value) -> Outcome<Value> {
+    let account = owner(c)?;
+    let user = c.binding.owner.as_deref().ok_or_else(signed_out)?;
+    complete_job_parts(&account, user, &c.entry, &c.instance, app, &mut job, item);
     Ok(job)
 }
 

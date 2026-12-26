@@ -215,7 +215,9 @@ async fn open_initial_link<'a>(
     loop {
         check(p)?;
         ensure(now() < t.expires_at, EXPIRED)?;
-        let key = device()?;
+        let key = tokio::task::spawn_blocking(device)
+            .await
+            .map_err(|_| IO)??;
         match controlled(p, Link::open(t, key)).await {
             Ok(link) => return Ok(link),
             Err(e) => {
@@ -309,12 +311,18 @@ impl Job {
             cancel,
         })
     }
-    pub async fn run(self, p: &Panel) -> Result<Value> {
+    pub async fn run(self, p: &Arc<Panel>) -> Result<Value> {
         let (t, path, cancel) = match self {
             Self::Verify { path, authority } => {
-                let (i, _) = catalog(&path, &authority)?;
-                local_verify(p, &path, &i)?;
-                return Ok(json!({"phase":"verified","result":i.summary()}));
+                let panel = p.clone();
+                let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
+                    let (i, _) = catalog(&path, &authority)?;
+                    local_verify(&panel, &path, &i)?;
+                    Ok(i.summary())
+                })
+                .await
+                .map_err(|_| IO)??;
+                return Ok(json!({"phase":"verified","result":summary}));
             }
             Self::Transfer {
                 ticket,
@@ -434,7 +442,7 @@ enum Direction<'a> {
     },
 }
 struct Blocks<'a, K> {
-    panel: &'a Panel,
+    panel: &'a Arc<Panel>,
     index: &'a Index,
     known: &'a BTreeSet<K>,
     folder: &'a Path,
@@ -501,30 +509,65 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
                     let path = format!("/v1/blocks/{id}");
                     let block_reused = match self.direction {
                         Direction::Upload => {
-                            let data = verify_block(self.folder, id, *n)?;
+                            let folder = self.folder.to_path_buf();
+                            let block_id = id.clone();
+                            let block_len = *n;
+                            let data = tokio::task::spawn_blocking(move || {
+                                verify_block(&folder, &block_id, block_len)
+                            })
+                            .await
+                            .map_err(|_| IO)??;
                             send_with_reconnect(p, link, "PUT", &path, &data, 4096, policy)
                                 .await?;
                             0
                         }
                         Direction::Download { stage, prior } => {
-                            if let Some(d) =
-                                prior.and_then(|dir| verify_block(dir, id, *n).ok())
-                            {
-                                ensure(d.len() == *n && hash(&d) == *id, BAD)?;
-                                check(p)?;
-                                let tmp = stage.join(Uuid::new_v4().to_string());
-                                save(&tmp, &d)?;
-                                fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                            let reused_local = if let Some(prior_dir) = prior {
+                                let prior_dir = prior_dir.to_path_buf();
+                                let stage_dir = stage.to_path_buf();
+                                let dst_dir = self.folder.to_path_buf();
+                                let block_id = id.clone();
+                                let block_len = *n;
+                                let panel = p.clone();
+                                tokio::task::spawn_blocking(move || -> Result<bool> {
+                                    let Ok(d) = verify_block(&prior_dir, &block_id, block_len)
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    ensure(d.len() == block_len && hash(&d) == block_id, BAD)?;
+                                    check(&panel)?;
+                                    let tmp = stage_dir.join(Uuid::new_v4().to_string());
+                                    save(&tmp, &d)?;
+                                    fs::rename(&tmp, dst_dir.join(&block_id)).map_err(|_| IO)?;
+                                    Ok(true)
+                                })
+                                .await
+                                .map_err(|_| IO)??
+                            } else {
+                                false
+                            };
+                            if reused_local {
                                 *n as u64
                             } else {
                                 let data =
                                     send_with_reconnect(p, link, "GET", &path, &[], *n, policy)
                                         .await?;
-                                ensure(data.len() == *n && hash(&data) == *id, BAD)?;
                                 check(p)?;
-                                let tmp = stage.join(Uuid::new_v4().to_string());
-                                save(&tmp, &data)?;
-                                fs::rename(&tmp, self.folder.join(id)).map_err(|_| IO)?;
+                                let stage_dir = stage.to_path_buf();
+                                let dst_dir = self.folder.to_path_buf();
+                                let block_id = id.clone();
+                                let block_len = *n;
+                                let panel = p.clone();
+                                tokio::task::spawn_blocking(move || -> Result<()> {
+                                    ensure(data.len() == block_len && hash(&data) == block_id, BAD)?;
+                                    check(&panel)?;
+                                    let tmp = stage_dir.join(Uuid::new_v4().to_string());
+                                    save(&tmp, &data)?;
+                                    fs::rename(&tmp, dst_dir.join(&block_id)).map_err(|_| IO)?;
+                                    Ok(())
+                                })
+                                .await
+                                .map_err(|_| IO)??;
                                 0
                             }
                         }
@@ -590,7 +633,7 @@ async fn stalled_workers_observe_pause_cancel_and_account_change() {
 
 pub(super) async fn backup(
     t: &Ticket,
-    p: &Panel,
+    p: &Arc<Panel>,
     link: &mut Link<'_>,
     folder: &Path,
     current: Value,
@@ -609,19 +652,24 @@ pub(super) async fn backup(
 
 async fn backup_with<C: Channel>(
     t: &Ticket,
-    p: &Panel,
+    p: &Arc<Panel>,
     link: &mut C,
     folder: &Path,
     current: Value,
     policy: RetryPolicy,
     poll_interval: Duration,
 ) -> Result<Value> {
-    check_local(folder)?;
     let destination = folder.join(&t.package);
-    ensure(
-        !destination.try_exists().map_err(|_| IO)?,
-        "DUPLICATE_PACKAGE",
-    )?;
+    {
+        let folder_buf = folder.to_path_buf();
+        let dest_buf = destination.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            check_local(&folder_buf)?;
+            ensure(!dest_buf.try_exists().map_err(|_| IO)?, "DUPLICATE_PACKAGE")
+        })
+        .await
+        .map_err(|_| IO)??;
+    }
     p.adjust("snapshot", 0, 0);
     let summary = finish_job(p, link, current, policy, poll_interval).await?;
     ensure(summary["package"] == t.package, BAD)?;
@@ -632,33 +680,48 @@ async fn backup_with<C: Channel>(
     let bytes = i.size();
     let stage = folder.join(format!(".partial-{}", t.generation));
     let blocks = stage.join("blocks");
-    if !stage.try_exists().map_err(|_| IO)? {
-        fs::create_dir(&stage).map_err(|_| IO)?;
-        fs::create_dir(&blocks).map_err(|_| IO)?;
-        save(&stage.join("pending"), &raw)?;
-    }
-    check_local(&blocks)?;
-    ensure(read(&stage.join("pending"), INDEX_LIMIT)? == raw, BAD)?;
-    let mut verified = BTreeSet::new();
-    let mut remaining = bytes;
-    for (id, n) in &i.blocks {
-        check(p)?;
-        if blocks.join(id).try_exists().map_err(|_| IO)? {
-            verify_block(&blocks, id, *n)?;
-            remaining -= *n as u64;
-            verified.insert(id.as_str());
-        }
-    }
-    let space = free(folder)?;
+    let (verified, remaining, space, prior) = {
+        let folder_buf = folder.to_path_buf();
+        let stage_buf = stage.clone();
+        let blocks_buf = blocks.clone();
+        let raw_clone = raw.clone();
+        let block_specs: Vec<(String, usize)> =
+            i.blocks.iter().map(|(id, n)| (id.clone(), *n)).collect();
+        let instance = i.instance.clone();
+        let panel = p.clone();
+        tokio::task::spawn_blocking(move || -> Result<(BTreeSet<String>, u64, u64, Option<PathBuf>)> {
+            if !stage_buf.try_exists().map_err(|_| IO)? {
+                fs::create_dir(&stage_buf).map_err(|_| IO)?;
+                fs::create_dir(&blocks_buf).map_err(|_| IO)?;
+                save(&stage_buf.join("pending"), &raw_clone)?;
+            }
+            check_local(&blocks_buf)?;
+            ensure(read(&stage_buf.join("pending"), INDEX_LIMIT)? == raw_clone, BAD)?;
+            let mut verified = BTreeSet::new();
+            let mut remaining = bytes;
+            for (id, n) in block_specs {
+                check(&panel)?;
+                if blocks_buf.join(&id).try_exists().map_err(|_| IO)? {
+                    verify_block(&blocks_buf, &id, n)?;
+                    remaining -= n as u64;
+                    verified.insert(id);
+                }
+            }
+            let space = free(&folder_buf)?;
+            let prior = history(&folder_buf, &authority, &instance)?
+                .first()
+                .and_then(|v| v["package"].as_str())
+                .map(|id| folder_buf.join(id).join("blocks"));
+            Ok((verified, remaining, space, prior))
+        })
+        .await
+        .map_err(|_| IO)??
+    };
     let need = required_space(remaining, i.blocks.len() - verified.len())?;
     p.progress(
         json!({"phase":"space","total":bytes,"done":bytes-remaining,"need":need,"free":space}),
     );
     reserve(need, space)?;
-    let prior = history(folder, &authority, &i.instance)?
-        .first()
-        .and_then(|v| v["package"].as_str())
-        .map(|id| folder.join(id).join("blocks"));
     let reused = Blocks {
         panel: p,
         index: &i,
@@ -671,18 +734,36 @@ async fn backup_with<C: Channel>(
     }
     .transfer_with_policy(link, policy)
     .await?;
-    local_verify(p, &stage, &i)?;
-    ensure(read(&stage.join("pending"), INDEX_LIMIT)? == raw, BAD)?;
+    {
+        let panel = p.clone();
+        let stage_buf = stage.clone();
+        let i_clone = Index::parse(&raw, &t.authority()?)?;
+        let raw_clone = raw.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            local_verify(&panel, &stage_buf, &i_clone)?;
+            ensure(read(&stage_buf.join("pending"), INDEX_LIMIT)? == raw_clone, BAD)
+        })
+        .await
+        .map_err(|_| IO)??;
+    }
     send_with_reconnect(p, link, "POST", "/v1/finish", &[], 0, policy).await?;
-    fs::rename(stage.join("pending"), stage.join("index.json")).map_err(|_| IO)?;
-    fs::rename(stage, &destination).map_err(|_| IO)?;
+    {
+        let stage_buf = stage.clone();
+        let dest_buf = destination.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::rename(stage_buf.join("pending"), stage_buf.join("index.json")).map_err(|_| IO)?;
+            fs::rename(stage_buf, &dest_buf).map_err(|_| IO)
+        })
+        .await
+        .map_err(|_| IO)??;
+    }
     let mut summary = i.summary();
     summary["reused"] = json!(reused);
     Ok(json!({"phase":"saved","result":summary}))
 }
 pub(super) async fn restore(
     t: &Ticket,
-    p: &Panel,
+    p: &Arc<Panel>,
     link: &mut Link<'_>,
     root: &Path,
     current: Value,
@@ -701,16 +782,28 @@ pub(super) async fn restore(
 
 async fn restore_with<C: Channel>(
     t: &Ticket,
-    p: &Panel,
+    p: &Arc<Panel>,
     link: &mut C,
     root: &Path,
     current: Value,
     policy: RetryPolicy,
     poll_interval: Duration,
 ) -> Result<Value> {
-    let (i, raw) = catalog(root, &t.authority()?)?;
-    ensure(i.instance == t.instance && i.package == t.package, BAD)?;
-    local_verify(p, root, &i)?;
+    let authority = t.authority()?;
+    let (i, raw) = {
+        let root_buf = root.to_path_buf();
+        let expected_instance = t.instance.clone();
+        let expected_package = t.package.clone();
+        let panel = p.clone();
+        tokio::task::spawn_blocking(move || -> Result<(Index, Vec<u8>)> {
+            let (i, raw) = catalog(&root_buf, &authority)?;
+            ensure(i.instance == expected_instance && i.package == expected_package, BAD)?;
+            local_verify(&panel, &root_buf, &i)?;
+            Ok((i, raw))
+        })
+        .await
+        .map_err(|_| IO)??
+    };
     if current["phase"] == "waiting" {
         let response =
             send_with_reconnect(p, link, "PUT", "/v1/index", &raw, INDEX_LIMIT, policy).await?;

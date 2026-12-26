@@ -34,11 +34,12 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class HotelActivity extends Activity {
-    private static native String start(String root, String product, String receipt);
-    private static native void stop();
+    private static native String start(String root, String product, String receipt, long generation);
+    private static native void stop(long generation);
     private WebView browser;
     private FrameLayout browserHost;
     private LocationPermission location;
+    private long activityGeneration;
     boolean activeHotel(WebView page) {
         return owner == this && foreground && page == browser && !isFinishing() && !isDestroyed();
     }
@@ -58,6 +59,10 @@ public final class HotelActivity extends Activity {
     // the UI thread. Serialize teardown with startup across Activity recreation.
     private static final java.util.concurrent.Executor kernel =
         java.util.concurrent.Executors.newSingleThreadExecutor();
+
+    static boolean isCurrentGeneration(long expectedGen, long currentGen) {
+        return expectedGen > 0L && expectedGen == currentGen;
+    }
 
     static boolean awaitBoundedShutdown(
             Runnable stopAction,
@@ -710,7 +715,8 @@ public final class HotelActivity extends Activity {
     private void openHotel(String receipt) {
         activeNotice = null;
         System.loadLibrary("daydream_native");
-        runtimeGeneration.incrementAndGet();
+        final long gen = runtimeGeneration.incrementAndGet();
+        activityGeneration = gen;
         owner = this;
         SystemVerification.install(this, foreground);
         showSplash();
@@ -727,6 +733,7 @@ public final class HotelActivity extends Activity {
         final long resolvedLastUpdateTime = lastUpdateTime;
         kernel.execute(()->{
             try {
+                if (owner != this || !isCurrentGeneration(gen, runtimeGeneration.get())) return;
                 File root = AssetCache.prepare(
                     getNoBackupFilesDir(),
                     resolvedVersionCode,
@@ -736,14 +743,21 @@ public final class HotelActivity extends Activity {
                         extract("assets", staging);
                         extract("device", staging);
                     });
-                if (owner!=this) return;
-                String url=start(root.getAbsolutePath(),BuildConfig.PRODUCT,receipt);
+                if (owner != this || !isCurrentGeneration(gen, runtimeGeneration.get())) return;
+                String url = start(root.getAbsolutePath(), BuildConfig.PRODUCT, receipt, gen);
                 runOnUiThread(()->{
-                    if (owner!=this||isDestroyed()||isFinishing()) return;
+                    if (owner != this || !isCurrentGeneration(gen, runtimeGeneration.get())
+                            || isDestroyed() || isFinishing()) return;
                     if (url == null) { showSplashError("客户端内核无法启动，请重新打开。"); return; }
                     show(url);
                 });
-            } catch(IOException e){runOnUiThread(()->showSplashError("无法加载界面，请检查存储空间。"));}
+            } catch(IOException e){
+                runOnUiThread(()->{
+                    if (owner == this && isCurrentGeneration(gen, runtimeGeneration.get())) {
+                        showSplashError("无法加载界面，请检查存储空间。");
+                    }
+                });
+            }
         });
     }
     private boolean isDebugBuild() {
@@ -812,12 +826,14 @@ public final class HotelActivity extends Activity {
         cancelPendingPrompts();
         CaptureConsent.release(this);
         if(owner==this) {
-            final long stoppingGen = runtimeGeneration.get();
+            final long stoppingGen = activityGeneration;
             owner=null;
-            kernel.execute(() -> awaitBoundedShutdown(
-                HotelActivity::stop,
-                () -> owner == null && runtimeGeneration.get() == stoppingGen,
-                STOP_TIMEOUT_MS));
+            if (stoppingGen > 0L) {
+                kernel.execute(() -> awaitBoundedShutdown(
+                    () -> stop(stoppingGen),
+                    () -> owner == null && isCurrentGeneration(stoppingGen, runtimeGeneration.get()),
+                    STOP_TIMEOUT_MS));
+            }
         }
         if(location!=null) location.cancel();
         if(browserHost!=null){browserHost.removeAllViews();browserHost=null;}

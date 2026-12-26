@@ -38,13 +38,28 @@ fn storage() -> Fault {
     fail(StatusCode::SERVICE_UNAVAILABLE, "GRANT_STORAGE_UNAVAILABLE")
 }
 impl Hub {
-    pub(crate) fn restore(&mut self, profile: &profiles::Binding, cookie: &str) {
+    pub(crate) fn prepare_restore(
+        &self,
+        profile: &profiles::Binding,
+        cookie: &str,
+    ) -> Option<(Vault, String)> {
         if self.store.is_some() || !profile.keeps_login() {
+            return None;
+        }
+        let vault = profile.vault()?;
+        let login = hash(cookie.as_bytes());
+        Some((vault, login))
+    }
+    pub(crate) fn apply_restored(
+        &mut self,
+        vault: Vault,
+        login: String,
+        loaded: std::result::Result<Option<Value>, &'static str>,
+    ) {
+        if self.store.is_some() {
             return;
         }
-        let Some(vault) = profile.vault() else { return };
-        let login = hash(cookie.as_bytes());
-        match vault.load(FILE) {
+        match loaded {
             Ok(Some(value)) => {
                 let Ok(ledger) = serde_json::from_value::<Ledger>(value) else {
                     self.storage_error = true;
@@ -62,6 +77,14 @@ impl Hub {
             }
         }
         self.store = Some(Store { vault, login });
+    }
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn restore(&mut self, profile: &profiles::Binding, cookie: &str) {
+        if let Some((vault, login)) = self.prepare_restore(profile, cookie) {
+            let loaded = vault.load(FILE);
+            self.apply_restored(vault, login, loaded);
+        }
     }
     fn import(&mut self, ledger: Ledger, now: u64) -> bool {
         if ledger.at > now || ledger.tools.len() > 2 {
@@ -174,27 +197,69 @@ impl Hub {
             views_paused: self.views_paused,
         }
     }
-    pub(super) fn sync(&mut self) -> Outcome<()> {
+    pub(super) fn prepare_sync(&self) -> Outcome<(Vault, Arc<tokio::sync::Mutex<()>>, Value)> {
         let store = self.store.as_ref().ok_or_else(storage)?;
         let ledger = self.snapshot(store.login.clone(), seconds());
         let data = serde_json::to_value(ledger).map_err(|_| storage())?;
-        // Synchronous while under the per-account lock, so cancellation of
-        // a request cannot detach a stale writer that races a later revoke.
-        if store.vault.save_grants(FILE, data).is_err() {
-            self.storage_error = true;
-            for tool in self.tools.values_mut() {
-                if let Some(g) = &mut tool.grant
-                    && g.expires.is_some()
-                {
-                    g.live.store(false, Ordering::Release);
-                    g.paused = true;
-                }
+        Ok((store.vault.clone(), self.ledger_io.clone(), data))
+    }
+    pub(super) fn mark_storage_error(&mut self) {
+        self.storage_error = true;
+        for tool in self.tools.values_mut() {
+            if let Some(g) = &mut tool.grant
+                && g.expires.is_some()
+            {
+                g.live.store(false, Ordering::Release);
+                g.paused = true;
             }
+        }
+    }
+    pub(super) fn clear_storage_error(&mut self) {
+        self.storage_error = false;
+    }
+    pub(super) fn sync(&mut self) -> Outcome<()> {
+        let (vault, _, data) = self.prepare_sync()?;
+        if vault.save_grants(FILE, data).is_err() {
+            self.mark_storage_error();
             return Err(storage());
         }
-        self.storage_error = false;
+        self.clear_storage_error();
         Ok(())
     }
+}
+pub(super) async fn sync_ledger(
+    s: &Shared,
+    session_gen: u64,
+    io: Arc<tokio::sync::Mutex<()>>,
+) -> Outcome<()> {
+    // Serialize all ledger disk writes per account without holding `s.connection.lock()`.
+    // Re-snapshot AFTER acquiring `io` so a delayed writer can never overwrite a later revoke.
+    let _io_guard = io.lock().await;
+    let (vault, data) = {
+        let lock = s.connection.lock().await;
+        let Some(c) = lock.as_ref().filter(|c| c.session_gen == session_gen) else {
+            return Err(stale());
+        };
+        let (vault, _, data) = c.automation.prepare_sync()?;
+        (vault, data)
+    };
+    let saved = tokio::task::spawn_blocking(move || vault.save_grants(FILE, data))
+        .await
+        .unwrap_or(Err("LOCAL_STORAGE_UNAVAILABLE"));
+    let mut lock = s.connection.lock().await;
+    if let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) {
+        if saved.is_err() {
+            c.automation.mark_storage_error();
+            return Err(storage());
+        }
+        c.automation.clear_storage_error();
+    }
+    if saved.is_err() {
+        return Err(storage());
+    }
+    Ok(())
+}
+impl Hub {
     pub(super) fn remember(&mut self, key: &str, request: &str, state: &str) {
         let Some(t) = self.tools.get(key) else { return };
         if self.receipts.len() >= 64 {

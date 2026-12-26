@@ -7,6 +7,7 @@ import android.os.Bundle;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -21,6 +22,10 @@ public final class ApprovalActivity extends Activity {
     private static boolean isolated;
     private WebView approval;
     private DaydreamUi.TrustedWebModal modal;
+
+    static boolean shouldAbortOnMainFrameError(boolean isForMainFrame) {
+        return isForMainFrame;
+    }
 
     static boolean valid(Uri url) {
         return url != null && validParts(
@@ -72,6 +77,14 @@ public final class ApprovalActivity extends Activity {
                 android.widget.Toast.makeText(ApprovalActivity.this,"无法验证酒店证书，请检查酒店地址。",android.widget.Toast.LENGTH_LONG).show();
                 finish();
             }
+            @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError error) {
+                if (r != null && shouldAbortOnMainFrameError(r.isForMainFrame())) {
+                    v.stopLoading();
+                    v.loadUrl("about:blank");
+                    android.widget.Toast.makeText(ApprovalActivity.this,"无法连接酒店授权页，请稍后重试。",android.widget.Toast.LENGTH_LONG).show();
+                    finish();
+                }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){
                 return !r.isForMainFrame() || !target.equals(r.getUrl());
             }
@@ -111,6 +124,7 @@ public final class ApprovalActivity extends Activity {
         modal = null;
         if(approval!=null){
             approval.stopLoading();
+            approval.clearCache(true);
             approval.clearHistory();
             approval.destroy();
             approval=null;

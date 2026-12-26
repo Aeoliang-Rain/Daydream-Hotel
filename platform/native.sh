@@ -35,9 +35,6 @@ case "$target" in
   *) exit 2;;
 esac
 for channel in stable preview; do
-  if [[ "$target" == windows && "$channel" == preview && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
-    cargo build --manifest-path platform/host/Cargo.toml --locked --offline --release --bin daydream --features loopback-test-ca
-  fi
   for product in "${products[@]}"; do
     version=0.3.1
     if [[ "$channel" == preview ]]; then version=0.3.1-preview; fi
@@ -56,6 +53,16 @@ for channel in stable preview; do
     fi
   done
 done
+# The loopback-test-ca Windows build uses an isolated target dir and never enters the release directory.
+if [[ "$target" == windows && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
+  mkdir -p "$RUNNER_TEMP/ddh-windows-loopback-target"
+  loopback_target="$(cd "$RUNNER_TEMP/ddh-windows-loopback-target" && pwd -W)"
+  CARGO_TARGET_DIR="$loopback_target" cargo build --manifest-path platform/host/Cargo.toml --locked --offline --release --bin daydream --features loopback-test-ca
+  testdir="$RUNNER_TEMP/ddh-windows-loopback-test"
+  mkdir -p "$testdir"
+  cp "$RUNNER_TEMP/ddh-windows-loopback-target/release/daydream.exe" "$testdir/daydream-loopback-test.exe"
+  (cd "$testdir" && sha256sum daydream-loopback-test.exe > SHA256SUMS)
+fi
 # The emulator build has a separate package identity and never enters the release directory.
 if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "${GITHUB_REF:-}" == refs/heads/dev ]]; then
   rustup target add x86_64-linux-android

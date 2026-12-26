@@ -13,9 +13,13 @@ pub struct Window {
 }
 
 impl Window {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::with_limit(8)
+    }
+    pub fn with_limit(limit: usize) -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(8)),
+            slots: Arc::new(Semaphore::new(limit.max(1))),
             end: watch::channel(()).0,
         }
     }
@@ -93,5 +97,20 @@ mod tests {
         let slot = w.acquire(Duration::from_secs(30)).unwrap();
         drop(w);
         assert_eq!(slot.run(async { 7 }).await, None);
+    }
+
+    #[tokio::test]
+    async fn custom_limit_enforces_exact_concurrency_bound() {
+        let w = Window::with_limit(6);
+        let mut open: Vec<_> = (0..6)
+            .map(|_| w.acquire(Duration::from_secs(30)).unwrap())
+            .collect();
+        assert!(w.acquire(Duration::from_secs(30)).is_none());
+        drop(open.pop());
+        let replacement = w.acquire(Duration::from_secs(30)).unwrap();
+        assert_eq!(replacement.run(async { 42 }).await, Some(42));
+        let held = w.acquire(Duration::from_secs(30)).unwrap();
+        drop(w);
+        assert_eq!(held.run(async { 99 }).await, None);
     }
 }

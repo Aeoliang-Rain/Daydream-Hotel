@@ -60,7 +60,9 @@ pub(super) async fn console(
         c.binding.verify(&h)?;
         if op == "revoke" {
             c.binding.git.revoke(&d)?;
-            c.binding.sync_git()?;
+            let plan = c.binding.prepare_sync_git()?;
+            drop(lock);
+            profiles::Binding::sync_git_async(plan).await?;
             return Ok(Json(json!({"revoked":true})));
         }
         let operation = match op {
@@ -77,36 +79,49 @@ pub(super) async fn console(
         return Err(denied());
     }
     let binding = parse(result).await?;
-    let mut lock = s.connection.lock().await;
-    let c = lock
-        .as_mut()
-        .filter(|c| c.binding.generation == context && c.session.is_some())
-        .ok_or_else(signed_out)?;
-    c.binding.verify(&h)?;
-    if op == "list" {
-        let keep = c.binding.keeps_login();
-        return Ok(Json(c.binding.git.list(keep)));
-    }
-    if binding["traveler"].as_str() != c.binding.owner.as_deref() {
-        return Err(denied());
-    }
-    if op != "grant" {
-        return Ok(Json(json!({"binding":binding,"created":op=="create"})));
-    }
-    if d["binding"] != binding {
-        return Err(denied());
-    }
-    let mut random = [0; 32];
-    SystemRandom::new().fill(&mut random).map_err(|_| bad())?;
-    let key = Zeroizing::new(URL_SAFE_NO_PAD.encode(random));
-    let mut out = c.binding.git.grant(&d, verifier(key.as_bytes()), id)?;
-    if out["once"] != true
-        && let Err(error) = c.binding.sync_git()
-    {
-        c.binding.git.revoke(&out)?;
+    let (mut out, sync_plan) = {
+        let mut lock = s.connection.lock().await;
+        let c = lock
+            .as_mut()
+            .filter(|c| c.binding.generation == context && c.session.is_some())
+            .ok_or_else(signed_out)?;
+        c.binding.verify(&h)?;
+        if op == "list" {
+            let keep = c.binding.keeps_login();
+            return Ok(Json(c.binding.git.list(keep)));
+        }
+        if binding["traveler"].as_str() != c.binding.owner.as_deref() {
+            return Err(denied());
+        }
+        if op != "grant" {
+            return Ok(Json(json!({"binding":binding,"created":op=="create"})));
+        }
+        if d["binding"] != binding {
+            return Err(denied());
+        }
+        let mut random = [0; 32];
+        SystemRandom::new().fill(&mut random).map_err(|_| bad())?;
+        let key = Zeroizing::new(URL_SAFE_NO_PAD.encode(random));
+        let mut out = c.binding.git.grant(&d, verifier(key.as_bytes()), id)?;
+        let sync_plan = if out["once"] != true {
+            c.binding.prepare_sync_git()?
+        } else {
+            None
+        };
+        out["token"] = json!(key.as_str());
+        (out, sync_plan)
+    };
+    if let Err(error) = profiles::Binding::sync_git_async(sync_plan).await {
+        let mut lock = s.connection.lock().await;
+        if let Some(c) = lock
+            .as_mut()
+            .filter(|c| c.binding.generation == context)
+        {
+            let _ = c.binding.git.revoke(&out);
+        }
+        out["token"] = Value::Null;
         return Err(error);
     }
-    out["token"] = json!(key.as_str());
     Ok(Json(out))
 }
 pub(super) async fn transport(
@@ -203,14 +218,15 @@ pub(super) async fn transport(
             .await
             .map_err(|_| denied())?
     };
-    let (out, context, _slot, id) = {
+    let (out, context, _slot, id, sync_plan) = {
         let mut lock = s.connection.lock().await;
         let c = lock.as_mut().ok_or_else(signed_out)?;
         let (metadata, slot, id) = c.binding.git.start(&verifier(token), &repository, op)?;
         let out = target(c, metadata)?;
-        c.binding.sync_git()?;
-        (out, c.binding.generation.clone(), slot, id)
+        let sync_plan = c.binding.prepare_sync_git()?;
+        (out, c.binding.generation.clone(), slot, id, sync_plan)
     };
+    profiles::Binding::sync_git_async(sync_plan).await?;
     let current = || async {
         if s.connection.lock().await.as_ref().is_some_and(|c| {
             c.binding.generation == context

@@ -1,13 +1,88 @@
+#[cfg(target_os = "android")]
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
-    sys::jstring,
+    sys::{jlong, jstring},
 };
+#[cfg(target_os = "android")]
 use std::sync::OnceLock;
-static ACTIVE: std::sync::Mutex<Option<(tokio::task::AbortHandle, super::Shared)>> =
-    std::sync::Mutex::new(None);
+
+/// Monotonic generation guard shared by Android `HotelActivity.start` and `stop`.
+/// Prevents a stale `onDestroy` `stop(old_gen)` or a slow `start(old_gen)` from
+/// clobbering a newer Activity instance's runtime or notice receipt (`SEC-P2-4`).
+pub(crate) struct RuntimeSlot<T> {
+    latest_generation: u64,
+    stopped_through: u64,
+    active: Option<T>,
+    notice: Option<String>,
+}
+
+impl<T> Default for RuntimeSlot<T> {
+    fn default() -> Self {
+        Self {
+            latest_generation: 0,
+            stopped_through: 0,
+            active: None,
+            notice: None,
+        }
+    }
+}
+
+pub(crate) enum CommitStart<T> {
+    Committed { displaced: Option<T> },
+    Stale { abort: T },
+}
+
+impl<T> RuntimeSlot<T> {
+    pub(crate) fn begin_start(&mut self, generation: u64) -> bool {
+        if generation == 0 || generation <= self.latest_generation {
+            return false;
+        }
+        self.latest_generation = generation;
+        true
+    }
+
+    pub(crate) fn commit_start(
+        &mut self,
+        generation: u64,
+        runtime: T,
+        receipt: String,
+    ) -> CommitStart<T> {
+        if generation != self.latest_generation || generation <= self.stopped_through {
+            return CommitStart::Stale { abort: runtime };
+        }
+        self.notice = Some(receipt);
+        let displaced = self.active.replace(runtime);
+        CommitStart::Committed { displaced }
+    }
+
+    pub(crate) fn stop(&mut self, generation: u64) -> Option<T> {
+        if generation == 0 || generation < self.latest_generation {
+            return None;
+        }
+        self.latest_generation = self.latest_generation.max(generation);
+        self.stopped_through = self.stopped_through.max(generation);
+        self.notice = None;
+        self.active.take()
+    }
+
+    pub(crate) fn notice(&self) -> Option<String> {
+        self.notice.clone()
+    }
+}
+
+#[cfg(target_os = "android")]
+static SLOT: std::sync::Mutex<RuntimeSlot<(tokio::task::AbortHandle, super::Shared)>> =
+    std::sync::Mutex::new(RuntimeSlot {
+        latest_generation: 0,
+        stopped_through: 0,
+        active: None,
+        notice: None,
+    });
+#[cfg(target_os = "android")]
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
+#[cfg(target_os = "android")]
 fn stop_active(
     rt: &tokio::runtime::Runtime,
     (handle, state): (tokio::task::AbortHandle, super::Shared),
@@ -44,12 +119,15 @@ fn stop_active(
     });
     handle.abort();
 }
+
 // The activity already displayed the packaged notice before creating a WebView.
 // This receipt is scoped to the active launch, never an account credential.
-static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "android")]
 pub(super) fn launch_notice() -> Option<String> {
-    NOTICE.lock().ok()?.clone()
+    SLOT.lock().ok()?.notice()
 }
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     mut env: JNIEnv<'_>,
@@ -57,7 +135,14 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     path: JString<'_>,
     product: JString<'_>,
     reviewed: JString<'_>,
+    generation: jlong,
 ) -> jstring {
+    let Ok(gen_id) = u64::try_from(generation) else {
+        return std::ptr::null_mut();
+    };
+    if gen_id == 0 {
+        return std::ptr::null_mut();
+    }
     let Ok(receipt) = env.get_string(&reviewed).map(String::from) else {
         return std::ptr::null_mut();
     };
@@ -73,6 +158,14 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     if init(&env, class, &root).is_err() {
         return std::ptr::null_mut();
     }
+    {
+        let Ok(mut slot) = SLOT.lock() else {
+            return std::ptr::null_mut();
+        };
+        if !slot.begin_start(gen_id) {
+            return std::ptr::null_mut();
+        }
+    }
     let rt = RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("runtime"));
     #[cfg(all(target_os = "android", target_arch = "x86_64"))]
     if !matches!(
@@ -84,26 +177,42 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     let Ok((url, state, server)) = rt.block_on(super::listener(root.into(), name)) else {
         return std::ptr::null_mut();
     };
-    *NOTICE.lock().unwrap() = Some(receipt);
     let task = rt.spawn(server);
-    if let Some(old) = ACTIVE
-        .lock()
-        .unwrap()
-        .replace((task.abort_handle(), state))
-    {
-        stop_active(rt, old);
+    let commit = {
+        let Ok(mut slot) = SLOT.lock() else {
+            stop_active(rt, (task.abort_handle(), state));
+            return std::ptr::null_mut();
+        };
+        slot.commit_start(gen_id, (task.abort_handle(), state), receipt)
+    };
+    match commit {
+        CommitStart::Committed { displaced } => {
+            if let Some(old) = displaced {
+                stop_active(rt, old);
+            }
+            env.new_string(url)
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        }
+        CommitStart::Stale { abort } => {
+            stop_active(rt, abort);
+            std::ptr::null_mut()
+        }
     }
-    env.new_string(url)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
 }
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
     _: JNIEnv<'_>,
     _: JClass<'_>,
+    generation: jlong,
 ) {
-    *NOTICE.lock().unwrap() = None;
-    if let Some(old) = ACTIVE.lock().unwrap().take() {
+    let Ok(gen_id) = u64::try_from(generation) else {
+        return;
+    };
+    let old = SLOT.lock().ok().and_then(|mut slot| slot.stop(gen_id));
+    if let Some(old) = old {
         if let Some(rt) = RUNTIME.get() {
             stop_active(rt, old);
         } else {
@@ -112,6 +221,9 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
     }
 }
 
+#[cfg(target_os = "android")]
+mod jni_bridge {
+use super::*;
 use jni::{
     JavaVM,
     objects::{GlobalRef, JByteArray, JValue},
@@ -126,7 +238,7 @@ struct Application {
 }
 static APP: OnceLock<Application> = OnceLock::new();
 
-fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<(), ()> {
+pub(super) fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<(), ()> {
     let data = std::path::Path::new(root).parent().ok_or(())?.to_owned();
     if !data.is_absolute() {
         return Err(());
@@ -407,4 +519,73 @@ fn operate(label: &str, action: i32, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
         let _ = env.exception_clear();
     }
     result.map_err(|_| ())?.ok_or(())
+}
+}
+
+#[cfg(target_os = "android")]
+pub(super) use jni_bridge::{
+    choose_login, crypt, erase, init, login, manage_local, pending, pin, privacy, private,
+    prompt_password, reminder, storage_root,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_slot_generation_guard_blocks_stale_stop_and_stale_start() {
+        let mut slot = RuntimeSlot::<&'static str>::default();
+
+        // Reject generation 0.
+        assert!(!slot.begin_start(0));
+        assert_eq!(slot.stop(0), None);
+
+        // Normal start(1) and commit(1).
+        assert!(slot.begin_start(1));
+        assert!(!slot.begin_start(1), "duplicate generation rejected");
+        assert!(matches!(
+            slot.commit_start(1, "rt-1", "receipt-1".into()),
+            CommitStart::Committed { displaced: None }
+        ));
+        assert_eq!(slot.notice().as_deref(), Some("receipt-1"));
+
+        // Activity recreated: start(2) takes over and displaces rt-1.
+        assert!(slot.begin_start(2));
+        assert!(matches!(
+            slot.commit_start(2, "rt-2", "receipt-2".into()),
+            CommitStart::Committed { displaced: Some("rt-1") }
+        ));
+        assert_eq!(slot.notice().as_deref(), Some("receipt-2"));
+
+        // Stale onDestroy calls stop(1) AFTER start(2): MUST NOT stop rt-2 or clear receipt-2!
+        assert_eq!(slot.stop(1), None);
+        assert_eq!(slot.notice().as_deref(), Some("receipt-2"));
+
+        // stop(2) stops rt-2 and clears notice.
+        assert_eq!(slot.stop(2), Some("rt-2"));
+        assert_eq!(slot.notice(), None);
+
+        // Race: stop(3) arrives while start(3) is in flight before commit_start(3).
+        assert!(slot.begin_start(3));
+        assert_eq!(slot.stop(3), None);
+        assert!(matches!(
+            slot.commit_start(3, "rt-3", "receipt-3".into()),
+            CommitStart::Stale { abort: "rt-3" }
+        ));
+        assert_eq!(slot.notice(), None);
+
+        // Race: start(5) overtakes start(4) before start(4) commits.
+        assert!(slot.begin_start(4));
+        assert!(slot.begin_start(5));
+        assert!(matches!(
+            slot.commit_start(5, "rt-5", "receipt-5".into()),
+            CommitStart::Committed { displaced: None }
+        ));
+        assert!(matches!(
+            slot.commit_start(4, "rt-4", "receipt-4".into()),
+            CommitStart::Stale { abort: "rt-4" }
+        ));
+        assert_eq!(slot.notice().as_deref(), Some("receipt-5"));
+        assert_eq!(slot.stop(5), Some("rt-5"));
+    }
 }

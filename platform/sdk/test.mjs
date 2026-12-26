@@ -453,3 +453,82 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
   assert.equal(committedAfterFail, false);
   assert.equal(progressAfterFail, 0);
 });
+
+test("startCloudSession handles prompt approval, abort cancellation, close guard, and manage polling", async () => {
+  const promptId = "33333333-3333-4333-8333-333333333333";
+  const calls = [];
+  let pollCount = 0;
+  const call = async (cmd, data) => {
+    calls.push([cmd, data]);
+    if (cmd === "startPrivacyRun") return { run: "run-lifecycle" };
+    if (cmd === "privacyRead") {
+      if (!data.prompt) {
+        return {
+          state: "pending",
+          id: promptId,
+          mode: "internal",
+          transport: "tunnel",
+          url: `https://id.example/_ddh/privacy/${promptId}`,
+          expires: Math.floor(Date.now() / 1000) + 120,
+        };
+      }
+      pollCount += 1;
+      if (pollCount === 1) {
+        return {
+          state: "pending",
+          id: promptId,
+          mode: "internal",
+          transport: "tunnel",
+          url: `https://id.example/_ddh/privacy/${promptId}`,
+          expires: Math.floor(Date.now() / 1000) + 120,
+        };
+      }
+      return { state: "approved", value: { ok: "yes" } };
+    }
+    if (cmd === "cancelPrivacy") return { cancelled: true };
+    if (cmd === "endPrivacyRun") return { ended: true };
+    throw Error(`unexpected ${cmd}`);
+  };
+  const ctx = {
+    dream: "44444444-4444-4444-8444-444444444444",
+    digest: "b".repeat(64),
+    version: "0.1.0",
+    epoch: 1,
+    hostSdkVersion: sdkVersion,
+  };
+  const opened = [];
+  const session = await startCloudSession(call, ctx, "main", async (prompt) => {
+    opened.push(prompt.id);
+  });
+  const approved = await session.request("notes", { kind: "list" });
+  assert.deepEqual(approved, { ok: "yes" });
+  assert.deepEqual(opened, [promptId]);
+  assert.equal(pollCount, 2);
+
+  // Aborting during open triggers cancelPrivacy cleanup.
+  const ac = new AbortController();
+  const abortingSession = await startCloudSession(
+    call,
+    ctx,
+    "main",
+    async () => {
+      ac.abort(new Error("USER_ABORT"));
+    },
+    ac.signal,
+  );
+  await assert.rejects(abortingSession.request("notes", { kind: "list" }), /USER_ABORT/);
+  assert.ok(
+    calls.some(([cmd, payload]) => cmd === "cancelPrivacy" && payload.prompt === promptId),
+    "abort must send cancelPrivacy",
+  );
+
+  // Closing sends endPrivacyRun (idempotent) and blocks subsequent requests.
+  await session.close();
+  await session.close();
+  assert.equal(
+    calls.filter(([cmd]) => cmd === "endPrivacyRun").length,
+    1,
+    "endPrivacyRun sent once on close",
+  );
+  await assert.rejects(session.request("notes", { kind: "list" }), /PRIVACY_CONTEXT_CHANGED/);
+});

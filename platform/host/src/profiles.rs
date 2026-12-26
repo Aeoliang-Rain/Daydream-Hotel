@@ -352,7 +352,7 @@ impl Binding {
         if self.owner.is_none()
             || !h
                 .get("x-daydream-context")
-                .is_some_and(|v| v == self.generation.as_str())
+                .is_some_and(|v| bool::from(v.as_bytes().ct_eq(self.generation.as_bytes())))
         {
             return Err(changed());
         }
@@ -455,15 +455,31 @@ impl Binding {
         self.policy.remember && self.policy.cache && self.policy.stay && self.expected.as_ref().is_some_and(|p|p.session.is_some())
     }
     #[cfg(windows)]
-    pub(super) fn sync_git(&self) -> Outcome<()> {
-        if !self.keeps_login(){ return Ok(()) }
+    pub(super) fn prepare_sync_git(&self) -> Outcome<Option<(String, Option<String>, Value)>> {
+        if !self.keeps_login() {
+            return Ok(None);
+        }
         let profile = self.expected.as_ref().ok_or_else(changed)?;
         let data = self.git.snapshot()?;
-        Store::open("studio")?.transaction(true, |b| {
-            let row=b.profiles.iter_mut().find(|r|r.id==profile.id && r.session==profile.session).ok_or_else(changed)?;
-            row.git=Some(data);
+        Ok(Some((profile.id.clone(), profile.session.clone(), data)))
+    }
+    #[cfg(windows)]
+    pub(super) async fn sync_git_async(
+        plan: Option<(String, Option<String>, Value)>,
+    ) -> Outcome<()> {
+        let Some((id, session, data)) = plan else {
+            return Ok(());
+        };
+        store("studio", true, move |b| {
+            let row = b
+                .profiles
+                .iter_mut()
+                .find(|r| r.id == id && r.session == session)
+                .ok_or_else(changed)?;
+            row.git = Some(data);
             Ok(())
         })
+        .await
     }
     fn borrowed_session(&self, cookie: &str) -> bool {
         self.owner.is_none()
@@ -537,35 +553,61 @@ pub(super) async fn handle(
     check(&s, &h)?;
     let action = v["action"].as_str().ok_or_else(bad)?;
     let target = v["target"].as_str().unwrap_or("").to_owned();
-    let mut state = s.connection.lock().await;
-    check(&s, &h)?;
-    if let Some(c) = state.as_ref()
-        && c.binding.owner.is_some()
-    {
-        c.binding.verify(&h)?;
-    }
+    let (has_connection, expected_id, prev_gen, active_non_win) = {
+        let state = s.connection.lock().await;
+        check(&s, &h)?;
+        if let Some(c) = state.as_ref()
+            && c.binding.owner.is_some()
+        {
+            c.binding.verify(&h)?;
+        }
+        let has_connection = state.is_some();
+        let expected_id = state
+            .as_ref()
+            .and_then(|c| c.binding.expected.as_ref().map(|p| p.id.clone()));
+        let prev_gen = state.as_ref().map(|c| c.session_gen);
+        #[cfg(not(windows))]
+        let active_non_win = state.as_ref().and_then(|c| {
+            c.binding
+                .owner
+                .as_ref()
+                .map(|user| (c.instance.clone(), user.clone()))
+        });
+        #[cfg(windows)]
+        let active_non_win: Option<(String, String)> = None;
+        (has_connection, expected_id, prev_gen, active_non_win)
+    };
+    #[cfg(windows)]
+    let _ = active_non_win;
     match action {
         #[cfg(windows)]
-        "exitSetting" if desktop::running()=>{
-            exit_setting(&s.product,target).await?;
+        "exitSetting" if desktop::running() => {
+            exit_setting(&s.product, target).await?;
             Ok(Json(json!({"ok":true})))
         }
         #[cfg(windows)]
-        "window" if desktop::running()=>{
+        "window" if desktop::running() => {
             if !target.is_empty() {
-               let key=target.clone();
-               store(&s.product,false,move|b|b.record(&key).map(|_|())).await?;
+                let key = target.clone();
+                store(&s.product, false, move |b| b.record(&key).map(|_| ())).await?;
             }
-            if !desktop::open(target){return Err(unavailable())}
+            if !desktop::open(target) {
+                return Err(unavailable());
+            }
             Ok(Json(json!({"ok":true})))
         }
         "list" => {
             let mut out = store(&s.product, false, |b| Ok(b.list())).await?;
-            if let Some(c) = state.as_ref()
-                && c.binding.owner.is_some()
             {
-                out["current"] = json!(c.binding.expected.as_ref().map(|r| &r.id));
-                out["policy"] = json!(c.binding.policy);
+                let state = s.connection.lock().await;
+                check(&s, &h)?;
+                if let Some(c) = state.as_ref()
+                    && c.binding.owner.is_some()
+                {
+                    c.binding.verify(&h)?;
+                    out["current"] = json!(c.binding.expected.as_ref().map(|r| &r.id));
+                    out["policy"] = json!(c.binding.policy);
+                }
             }
             #[cfg(windows)]
             desktop::describe(&mut out);
@@ -580,15 +622,11 @@ pub(super) async fn handle(
             .await
         }
         "forget" => {
-            let db = Store::open(&s.product)?;
+            let product = s.product.clone();
             #[cfg(not(windows))]
-            let active = state.as_ref().and_then(|c| {
-                c.binding
-                    .owner
-                    .as_ref()
-                    .map(|user| (c.instance.clone(), user.clone()))
-            });
+            let active = active_non_win;
             let p = tokio::task::spawn_blocking(move || {
+                let db = Store::open(&product)?;
                 db.transaction(true, |b| {
                     let p = b.record(&target)?;
                     #[cfg(windows)]
@@ -617,7 +655,7 @@ pub(super) async fn handle(
             Ok(Json(json!({"revoked":revoked})))
         }
         "restore" | "select" => {
-            if state.is_some() {
+            if has_connection {
                 return Err(changed());
             }
             let automatic = action == "restore";
@@ -646,38 +684,65 @@ pub(super) async fn handle(
             }
             c.binding.policy = p.policy;
             c.binding.expected = Some(p);
-            let out = json!({"entry":c.entry,"modes":c.modes,"legal":c.legal,"signed":c.session.is_some()});
+            let out =
+                json!({"entry":c.entry,"modes":c.modes,"legal":c.legal,"signed":c.session.is_some()});
+            let mut state = s.connection.lock().await;
+            check(&s, &h)?;
+            if state.is_some() {
+                return Err(changed());
+            }
             *state = Some(c);
             Ok(Json(out))
         }
-        "choose" if state.is_none() => {
+        "choose" if !has_connection => {
             let next = if target.is_empty() {
                 "new".into()
             } else {
+                let target_lookup = target.clone();
                 store(&s.product, false, move |b| {
-                    b.record(&target).map(|p| p.id.clone())
+                    b.record(&target_lookup).map(|p| p.id.clone())
                 })
                 .await?
             };
+            let state = s.connection.lock().await;
+            check(&s, &h)?;
+            if state.is_some() {
+                return Err(changed());
+            }
             Ok(Json(json!({"boot":rotate(&s,&next)})))
         }
         "switch" => {
-            let c = state.as_mut().ok_or_else(signed_out)?;
-            c.binding.verify(&h)?;
-            if c.binding.expected.as_ref().is_some_and(|p| p.id == target) {
+            if !has_connection {
+                return Err(signed_out());
+            }
+            if expected_id.as_deref() == Some(target.as_str()) {
                 return Err(changed());
             }
             let next = if target.is_empty() {
                 "new".into()
             } else {
+                let target_lookup = target.clone();
                 store(&s.product, false, move |b| {
-                    b.record(&target).map(|p| p.id.clone())
+                    b.record(&target_lookup).map(|p| p.id.clone())
                 })
                 .await?
             };
-            let revoked = release(c, &s.product, false).await?;
-            c.sync_keys.discard_all();
-            *state = None;
+            let old = {
+                let mut state = s.connection.lock().await;
+                check(&s, &h)?;
+                let c = state.as_mut().ok_or_else(signed_out)?;
+                if Some(c.session_gen) != prev_gen {
+                    return Err(changed());
+                }
+                c.binding.verify(&h)?;
+                if c.binding.expected.as_ref().is_some_and(|p| p.id == target) {
+                    return Err(changed());
+                }
+                c.sync_keys.discard_all();
+                state.take().ok_or_else(signed_out)?
+            };
+            let revoked = release(&old, &s.product, false).await?;
+            check(&s, &h)?;
             Ok(Json(json!({"revoked":revoked,"boot":rotate(&s,&next)})))
         }
         _ => Err(bad()),
