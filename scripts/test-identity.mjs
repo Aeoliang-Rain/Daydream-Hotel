@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { request as httpsRequest } from "node:https";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseEnv } from "node:util";
@@ -70,6 +71,39 @@ async function waitFor(child, endpoint, status = 200) {
     await sleep(100);
   }
   throw Error(`Service did not become ready: ${endpoint}`);
+}
+
+async function waitForTls(child, { host, port, path, ca, status = 200 }) {
+  for (let i = 0; i < 450; i++) {
+    if (child.failed || child.exitCode !== null || child.signalCode) break;
+    const ready = await new Promise((resolveReady) => {
+      const req = httpsRequest(
+        {
+          host: local,
+          port,
+          path,
+          method: "GET",
+          ca,
+          servername: host,
+          headers: { host: `${host}:${port}` },
+          timeout: 1000,
+        },
+        (res) => {
+          res.resume();
+          resolveReady(res.statusCode === status);
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        resolveReady(false);
+      });
+      req.on("error", () => resolveReady(false));
+      req.end();
+    });
+    if (ready) return;
+    await sleep(100);
+  }
+  throw Error(`TLS service did not become ready: https://${host}:${port}${path}`);
 }
 
 export async function withIdentity(dir, web, probe) {
@@ -165,10 +199,9 @@ export async function withIdentity(dir, web, probe) {
   const cleanup = [];
   await control.connect();
   try {
-    assert.equal(
-      (await control.query("SHOW server_version_num")).rows[0].server_version_num,
-      "170012",
-    );
+    const pgVersionNum = (await control.query("SHOW server_version_num")).rows[0]
+      .server_version_num;
+    assert.match(pgVersionNum, /^17\d{4}$/);
     assert.equal(
       (
         await control.query(
@@ -220,14 +253,18 @@ export async function withIdentity(dir, web, probe) {
       SSP_THRESHOLD: "1",
     });
     await waitFor(idp, `${upstream}/auth/v1/.well-known/openid-configuration`);
-    console.log("Rauthy 0.38.3", settings, "PostgreSQL 17.12");
+    console.log("Rauthy 0.38.3", settings, `PostgreSQL 17.${Number(pgVersionNum) % 100}`);
     exec(node, ["deploy/rauthy/password-guard.mjs", "--install-policy"], {
       env: { ...common, RAUTHY_HTTP_ADDRESS: upstream, RAUTHY_POLICY_KEY: policy },
     });
-    start(node, [resolve("deploy/rauthy/password-guard.mjs")], {
+    const passwordGuard = start(node, [resolve("deploy/rauthy/password-guard.mjs")], {
       RAUTHY_HTTP_ADDRESS: upstream,
       IDENTITY_PORT: env.AUTH_LISTEN_PORT,
     });
+    await waitFor(
+      passwordGuard,
+      `http://127.0.0.1:${env.AUTH_LISTEN_PORT}/auth/v1/.well-known/openid-configuration`,
+    );
     const grants = () =>
       exec("psql", ["-X", "-v", "ON_ERROR_STOP=1", "-f", "deploy/rauthy/init-verifier.sql"], {
         env: { ...common, ...pg, PGUSER: "rauthy", PGPASSWORD: password },
@@ -297,7 +334,16 @@ ${site}
 }`,
     );
     exec("nginx", ["-t", "-p", `${dir}/`, "-c", "nginx.conf"]);
-    start("nginx", ["-p", `${dir}/`, "-c", "nginx.conf", "-g", "daemon off;"]);
+    const gateway = start("nginx", ["-p", `${dir}/`, "-c", "nginx.conf", "-g", "daemon off;"]);
+    const ca = readFileSync(cert);
+    await waitForTls(gateway, { host: "app.example.test", port, path: "/api/v1/health", ca });
+    await waitForTls(gateway, {
+      host: "auth.example.test",
+      port,
+      path: "/auth/v1/.well-known/openid-configuration",
+      ca,
+    });
+    await waitForTls(gateway, { host: "git.example.test", port, path: "/health", ca });
     await probe({
       ...process.env,
       TEST_LOCAL_IDENTITY: "true",

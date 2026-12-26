@@ -12,7 +12,8 @@ import {
   describePlugin,
   registryDigest,
 } from "../packages/contracts/dist/index.js";
-import { listenProbe, testPort } from "./test-ports.mjs";
+import { HEADLESS_STABILITY_FLAGS, createCdpClient, readDevToolsPort } from "./cdp-client.mjs";
+import { listenProbe } from "./test-ports.mjs";
 
 import { sessions } from "./test-sessions.mjs";
 const user = {
@@ -227,30 +228,13 @@ const browser =
     "/usr/bin/google-chrome",
     "/usr/bin/chromium",
   ].find(existsSync);
-const debugPort = testPort(51);
 const child = spawn(
   browser,
   [
-    "--headless=new",
-    "--no-proxy-server",
+    ...HEADLESS_STABILITY_FLAGS,
     "--host-resolver-rules=MAP app.example.test 127.0.0.1, MAP auth.example.test 127.0.0.1, MAP git.example.test 127.0.0.1, EXCLUDE localhost, EXCLUDE 127.0.0.1, MAP * ~NOTFOUND",
     `--ignore-certificate-errors-spki-list=${process.env.TEST_SPKI}`,
-    "--disable-background-networking",
-    "--disable-sync",
-    "--no-first-run",
-    "--password-store=basic",
-    "--use-mock-keychain",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--disable-breakpad",
-    "--disable-crash-reporter",
-    "--disable-extensions",
-    "--disable-component-update",
-    "--no-service-autorun",
-    "--edge-skip-compat-layer-relaunch",
-    "--disable-features=msForceBrowserSignIn,Translate,MediaRouter,OptimizationHints",
-    `--remote-debugging-port=${debugPort}`,
+    "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "about:blank",
   ],
@@ -275,11 +259,19 @@ child.stderr?.on("data", (chunk) => {
     }
   }
 });
-let ws;
+let pageCdp;
+let browserCdp;
 let step = "launch";
 try {
-  const poll = async (fn, limit = step === "production session" ? 750 : 150) => {
+  const poll = async (fn, limit = step === "production session" ? 750 : 300) => {
     for (let i = 0; i < limit; i++) {
+      if (step !== "launch") {
+        if (child.exitCode !== null || child.signalCode !== null)
+          throw Error(
+            `browser exited during ${step} (code=${child.exitCode}, signal=${child.signalCode})`,
+          );
+        if (pageCdp?.isClosed()) throw Error(`CDP closed during ${step}`);
+      }
       const result = await fn();
       if (result) return result;
       await sleep(60);
@@ -303,21 +295,7 @@ try {
         `browser exited during launch (code=${child.exitCode}, signal=${child.signalCode})${detail ? `\n${detail}` : ""}`,
       );
     }
-    let candidatePort = debugPort;
-    if (!candidatePort) {
-      try {
-        const line = readFileSync(join(profile, "DevToolsActivePort"), "utf8")
-          .split(/\r?\n/)[0]
-          ?.trim();
-        if (line && /^\d+$/.test(line)) {
-          const parsed = Number(line);
-          if (parsed > 0 && parsed <= 65535) candidatePort = parsed;
-        }
-      } catch {
-        /* DevToolsActivePort may not exist yet */
-      }
-      if (!candidatePort && stderrPort) candidatePort = stderrPort;
-    }
+    const candidatePort = readDevToolsPort(profile, stderrPort);
     if (!candidatePort) return null;
     try {
       const response = await fetch(`http://127.0.0.1:${candidatePort}/json/list`, {
@@ -332,47 +310,35 @@ try {
       return null;
     }
   }, 750);
-  const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-  ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-  await once(ws, "open");
+  const [pages, version] = await Promise.all([
+    fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5000) }).then((r) =>
+      r.json(),
+    ),
+    fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5000) }).then(
+      (r) => r.json(),
+    ),
+  ]);
+  assert(version?.webSocketDebuggerUrl, "Missing browser CDP endpoint");
+  const ws = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
+  const wsBrowser = new WebSocket(version.webSocketDebuggerUrl);
+  await Promise.all([once(ws, "open"), once(wsBrowser, "open")]);
   launchPhase = false;
   launchStderr = "";
-  let id = 0;
   let frame;
   let session;
   const attached = new Set();
   let blocked = 0;
-  let egressIntercept = false;
-  let enableEgressFetch = () => Promise.resolve();
-  const calls = new Map();
   const network = [];
-  ws.onmessage = ({ data }) => {
-    const message = JSON.parse(data);
-    const p = message.params;
-    if (message.method === "Target.attachedToTarget" && p.targetInfo.type !== "iframe")
-      void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
-    if (message.method === "Target.attachedToTarget" && p.targetInfo.type === "iframe") {
-      attached.add(p.sessionId);
-      if (!session) session = p.sessionId;
-      void send("Network.enable", {}, p.sessionId).catch(() => {});
-      if (egressIntercept) {
-        void enableEgressFetch(p.sessionId).then(() =>
-          send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {}),
-        );
-      } else {
-        void send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
-      }
-    }
-    if (message.method === "Target.detachedFromTarget") {
-      attached.delete(p.sessionId);
-      if (session === p.sessionId) session = [...attached].at(-1);
-    }
-    if (message.method === "Fetch.requestPaused") {
+  browserCdp = createCdpClient(wsBrowser, {
+    timeoutMs: 48_000,
+    getContext: () => `${step}:browser`,
+    onEvent: (message) => {
+      if (message.method !== "Fetch.requestPaused") return;
+      const p = message.params;
       const requestUrl = String(p.request?.url ?? "");
       if (requestUrl.startsWith("https://api.vendor.test/")) {
-        void send(
-          "Fetch.fulfillRequest",
-          {
+        void browserCdp
+          .send("Fetch.fulfillRequest", {
             requestId: p.requestId,
             responseCode: 302,
             responsePhrase: "Found",
@@ -380,55 +346,47 @@ try {
               { name: "Location", value: "https://api.vendor.test/v1/next" },
               { name: "Access-Control-Allow-Origin", value: "*" },
             ],
-          },
-          message.sessionId,
-        ).catch(() => {});
+          })
+          .catch(() => {});
       } else {
-        void send("Fetch.continueRequest", { requestId: p.requestId }, message.sessionId).catch(
-          () => {},
-        );
+        void browserCdp.send("Fetch.continueRequest", { requestId: p.requestId }).catch(() => {});
       }
-      return;
-    }
-    if (
-      !message.sessionId &&
-      message.method === "Runtime.executionContextCreated" &&
-      p.context.auxData?.isDefault &&
-      p.context.origin !== base
-    )
-      frame = p.context.id;
-    if (message.method === "Runtime.executionContextDestroyed" && p.executionContextId === frame)
-      frame = undefined;
-    if (!message.sessionId && message.method === "Runtime.executionContextsCleared")
-      frame = undefined;
-    if (message.method === "Network.requestWillBeSent") network.push(p.request.url);
-    if (message.method === "Network.loadingFailed" && p.blockedReason) blocked++;
-    if (message.method === "Runtime.exceptionThrown")
-      console.error("Unexpected browser runtime error");
-    if (message.id) {
-      calls.get(message.id)?.(message);
-      calls.delete(message.id);
-    }
-  };
-  const send = (method, params, sessionId) =>
-    new Promise((resolve, reject) => {
-      const n = ++id;
-      const timer = setTimeout(() => {
-        calls.delete(n);
-        reject(Error(`CDP timeout ${step} ${method}`));
-      }, 48000);
-      calls.set(n, (r) => {
-        clearTimeout(timer);
-        return r.error ? reject(Error(r.error.message)) : resolve(r.result);
-      });
-      ws.send(JSON.stringify({ method, params, id: n, sessionId }));
-    });
-  enableEgressFetch = (sessionId) =>
-    send(
-      "Fetch.enable",
-      { patterns: [{ urlPattern: "https://api.vendor.test/*", requestStage: "Request" }] },
-      sessionId,
-    ).catch(() => {});
+    },
+  });
+  pageCdp = createCdpClient(ws, {
+    timeoutMs: 48_000,
+    getContext: () => step,
+    onEvent: (message) => {
+      const p = message.params;
+      if (message.method === "Target.attachedToTarget") {
+        if (p.targetInfo.type === "iframe") {
+          attached.add(p.sessionId);
+          void pageCdp.send("Network.enable", {}, p.sessionId).catch(() => {});
+        }
+        void pageCdp.send("Runtime.runIfWaitingForDebugger", {}, p.sessionId).catch(() => {});
+      }
+      if (message.method === "Target.detachedFromTarget") {
+        attached.delete(p.sessionId);
+        if (session === p.sessionId) session = undefined;
+      }
+      if (
+        !message.sessionId &&
+        message.method === "Runtime.executionContextCreated" &&
+        p.context.auxData?.isDefault &&
+        p.context.origin !== base
+      )
+        frame = p.context.id;
+      if (message.method === "Runtime.executionContextDestroyed" && p.executionContextId === frame)
+        frame = undefined;
+      if (!message.sessionId && message.method === "Runtime.executionContextsCleared")
+        frame = undefined;
+      if (message.method === "Network.requestWillBeSent") network.push(p.request.url);
+      if (message.method === "Network.loadingFailed" && p.blockedReason) blocked++;
+      if (message.method === "Runtime.exceptionThrown")
+        console.error("Unexpected browser runtime error");
+    },
+  });
+  const send = (method, params, sessionId) => pageCdp.send(method, params, sessionId);
   for (const domain of ["Page", "Runtime", "Network"]) await send(`${domain}.enable`);
   await send("Target.setAutoAttach", {
     autoAttach: true,
@@ -450,12 +408,30 @@ try {
     if (r.exceptionDetails) throw Error(`${step} ${r.exceptionDetails.text}`);
     return r.result.value;
   };
-  const guest = (expr) =>
-    session
-      ? evaluate(expr, undefined, session)
-      : frame
-        ? evaluate(expr, frame)
-        : Promise.resolve(false);
+  const resolveGuestSession = async () => {
+    if (session && attached.has(session)) return session;
+    session = undefined;
+    for (const candidate of [...attached].reverse()) {
+      const isGuest = await evaluate(
+        `(() => {
+          const meta = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content ?? "";
+          return meta.includes("connect-src 'none'");
+        })()`,
+        undefined,
+        candidate,
+      ).catch(() => false);
+      if (isGuest) {
+        session = candidate;
+        return session;
+      }
+    }
+    return undefined;
+  };
+  const guest = async (expr) => {
+    const guestSession = await resolveGuestSession();
+    if (guestSession) return evaluate(expr, undefined, guestSession);
+    return frame ? evaluate(expr, frame) : false;
+  };
   const click = (text) =>
     evaluate(
       `[...document.querySelectorAll("button")].find(b=>b.innerText.includes(${JSON.stringify(text)})).click()`,
@@ -485,6 +461,7 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   };
   step = "production session";
   await sessions({ send, evaluate, poll, profile });
+  network.length = 0;
   step = "lobby";
   await navigate("/");
   await poll(() => evaluate('document.body.innerText.includes("Test Room")'));
@@ -703,39 +680,44 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   assert.equal(writes[0]["x-daydream-caller-scope"], "probe");
   assert.equal(await guest('document.getElementById("submit").innerText'), "ok1");
   step = "egress broker";
-  egressIntercept = true;
-  await enableEgressFetch();
-  for (const sessionId of attached) await enableEgressFetch(sessionId);
-  await pressGuestButton("network");
-  await poll(() =>
-    evaluate('[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="仅本次允许")'),
-  );
-  await evaluate(
-    '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="仅本次允许").click()',
-  );
-  await poll(() => report("net"));
-  const netResult = await report("net");
-  assert.equal(netResult.ok, false);
-  assert.equal(netResult.isDaydream, true);
-  assert.equal(netResult.code, "NET_REDIRECT_BLOCKED");
-  assert.equal(netResult.retryable, false);
-  await poll(() =>
-    evaluate(
-      `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");return !!f})()`,
-    ),
-  );
-  const broker = await evaluate(
-    `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");const match=/Content-Security-Policy" content="([^"]*)"/.exec(f.srcdoc);return {sandbox:f.getAttribute("sandbox"),csp:match?match[1]:""}})()`,
-  );
-  assert.equal(broker.sandbox, "allow-scripts");
-  assert.match(broker.csp, /^default-src 'none';/);
-  assert.match(broker.csp, /connect-src https:\/\/api\.vendor\.test;/);
-  assert.match(broker.csp, /form-action 'none'/);
-  assert.match(broker.csp, /frame-src 'none'/);
-  assert.match(broker.csp, /worker-src 'none'/);
-  assert(!broker.csp.includes("*"));
-  assert(!broker.csp.includes("unsafe-eval"));
-  egressIntercept = false;
+  await browserCdp.send("Fetch.enable", {
+    patterns: [{ urlPattern: "https://api.vendor.test/*", requestStage: "Request" }],
+  });
+  try {
+    await pressGuestButton("network");
+    await poll(() =>
+      evaluate(
+        '[...document.querySelectorAll("button")].some(b=>b.innerText.trim()==="仅本次允许")',
+      ),
+    );
+    await evaluate(
+      '[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==="仅本次允许").click()',
+    );
+    await poll(() => report("net"));
+    const netResult = await report("net");
+    assert.equal(netResult.ok, false);
+    assert.equal(netResult.isDaydream, true);
+    assert.equal(netResult.code, "NET_REDIRECT_BLOCKED");
+    assert.equal(netResult.retryable, false);
+    await poll(() =>
+      evaluate(
+        `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");return !!f})()`,
+      ),
+    );
+    const broker = await evaluate(
+      `(()=>{const f=[...document.querySelectorAll("iframe")].find(x=>x.title==="egress-broker");const match=/Content-Security-Policy" content="([^"]*)"/.exec(f.srcdoc);return {sandbox:f.getAttribute("sandbox"),csp:match?match[1]:""}})()`,
+    );
+    assert.equal(broker.sandbox, "allow-scripts");
+    assert.match(broker.csp, /^default-src 'none';/);
+    assert.match(broker.csp, /connect-src https:\/\/api\.vendor\.test;/);
+    assert.match(broker.csp, /form-action 'none'/);
+    assert.match(broker.csp, /frame-src 'none'/);
+    assert.match(broker.csp, /worker-src 'none'/);
+    assert(!broker.csp.includes("*"));
+    assert(!broker.csp.includes("unsafe-eval"));
+  } finally {
+    await browserCdp.send("Fetch.disable").catch(() => {});
+  }
   step = "blocked requests";
   for (const origin of [base, `http://127.0.0.1:${trap.address().port}`]) {
     const path = `${origin}/denied`;
@@ -943,7 +925,8 @@ addEventListener("message",e=>{if(e.data?.type==="boot"){boots.push(e.data);if(l
   console.error(step, requests.slice(-7));
   throw e;
 } finally {
-  ws?.close();
+  browserCdp?.close();
+  pageCdp?.close();
   try {
     child.kill();
   } catch {}

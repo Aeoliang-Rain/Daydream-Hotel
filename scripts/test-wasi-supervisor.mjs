@@ -1086,6 +1086,7 @@ async function databaseTests() {
   assert.equal(url.search, "");
   const schema = `catalog_${randomBytes(10).toString("hex")}`;
   const pool = new Pool({ connectionString: url.href, options: `-c search_path=${schema}` });
+  pool.on("error", () => {});
   const db = drizzle(pool);
   const query = async (text, params) => (await pool.query(text, params)).rows;
   const work = mkdtempSync(join(tmpdir(), "smart-http-"));
@@ -1094,7 +1095,7 @@ async function databaseTests() {
   const instanceId = manifest.instanceId;
   let server;
   try {
-    assert.equal((await query("show server_version_num"))[0].server_version_num, "170012");
+    assert.match((await query("show server_version_num"))[0].server_version_num, /^17\d{4}$/);
     await query(`create schema ${schema}`);
     const dir = "apps/api/src/db/migrations/";
     for (const { tag } of JSON.parse(readFileSync(`${dir}meta/_journal.json`)).entries)

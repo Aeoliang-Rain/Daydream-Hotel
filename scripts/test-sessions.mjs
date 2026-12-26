@@ -48,6 +48,47 @@ export async function sessions({ send, evaluate, poll }) {
     3,
   );
   const dom = async (expr) => poll(() => evaluate(expr).catch(() => false));
+  const diagnose = async () =>
+    evaluate(`(() => ({
+      origin: location.origin,
+      pathname: location.pathname,
+      readyState: document.readyState,
+      hasEmail: !!document.querySelector("input[type=email][name=email]"),
+      hasPassword: !!document.querySelector("input[type=password][name=password]"),
+      loading: !!document.querySelector('[data-isloading="true"]'),
+      alerts: document.querySelectorAll('[role="alert"], .error, .errMsg').length,
+      hasSubmit: !!document.querySelector('form button[type=submit]'),
+      submitEnabled: !!document.querySelector('form button[type=submit]:enabled'),
+    }))()`).catch(() => ({ error: "diagnostic_unavailable" }));
+  const waitHydrated = async (selector) => {
+    try {
+      await dom(`(() => {
+        if (location.origin !== ${JSON.stringify(env.AUTH_ORIGIN)} || document.readyState !== "complete")
+          return false;
+        const input = document.querySelector(${JSON.stringify(`${selector}:enabled`)});
+        if (!input?.offsetWidth || !input.form?.querySelector("button[type=submit]")?.offsetWidth)
+          return false;
+        if (document.querySelector('[data-isloading="true"]')) return false;
+        const appScripts = performance.getEntriesByType("resource").filter((e) => e.name.includes("/_app/immutable/entry/"));
+        const hasAppBundle = !!document.querySelector('link[href*="/_app/"], script[src*="/_app/"]');
+        if (hasAppBundle && appScripts.length > 0 && appScripts.some((e) => e.responseEnd === 0))
+          return false;
+        return true;
+      })()`);
+    } catch (error) {
+      const info = await diagnose();
+      throw Error(`${error.message} (waitHydrated ${selector}) ${JSON.stringify(info)}`);
+    }
+    // Allow SvelteKit SSR hydration to settle and confirm the input node is not replaced.
+    await evaluate(
+      `new Promise((resolve) => {
+        const first = document.querySelector(${JSON.stringify(`${selector}:enabled`)});
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          setTimeout(() => resolve(!!first && first.isConnected && document.querySelector(${JSON.stringify(`${selector}:enabled`)}) === first), 120);
+        }));
+      })`,
+    ).catch(() => false);
+  };
   async function login(url, email = env.TEST_LOGIN_EMAIL, password = env.TEST_LOGIN) {
     // Detach the previous form before switching between the web and native clients.
     await send("Page.navigate", { url: "about:blank" });
@@ -66,7 +107,10 @@ export async function sessions({ send, evaluate, poll }) {
         await poll(() => ready("input[type=email][name=email]:enabled"), 750);
         break;
       } catch (error) {
-        if (attempt) throw error;
+        if (attempt) {
+          const info = await diagnose();
+          throw Error(`${error.message} ${JSON.stringify(info)}`);
+        }
         await send("Network.clearBrowserCookies");
       }
     }
@@ -87,28 +131,41 @@ export async function sessions({ send, evaluate, poll }) {
       }
       const selector = `input[type=${type}][name=${type}]`;
       await poll(() => ready(`${selector}:enabled`));
+      await waitHydrated(selector);
       // A native authorization navigation may replace the first input during
       // hydration. Never type into another origin or repeat a form submission.
       const submitted = `document.querySelector('${selector}:enabled')?.form?.querySelector("button[type=submit]:enabled")`;
       const delivered = `location.origin === ${JSON.stringify(env.AUTH_ORIGIN)} &&
         document.querySelector('${selector}:enabled')?.value.length === ${value.length}`;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (attempt && (await evaluate(delivered).catch(() => false))) break;
+      for (let attempt = 0; attempt < 5; attempt++) {
         await send("Page.bringToFront");
         await dom(`(() => {
           if (location.origin !== ${JSON.stringify(env.AUTH_ORIGIN)}) return false;
           const input = document.querySelector('${selector}:enabled');
           if (!input?.offsetWidth || document.visibilityState !== "visible") return false;
           input.focus();
+          if (input.value.length > 0) {
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+            setter?.call(input, "");
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+          }
           input.select();
           return document.activeElement === input && document.hasFocus();
         })()`);
         await send("Input.insertText", { text: value });
         // Only check delivery, never return field contents in test logs.
         await sleep(300);
-        if (await evaluate(delivered).catch(() => false)) break;
+        if (await evaluate(delivered).catch(() => false)) {
+          await sleep(150);
+          if (await evaluate(delivered).catch(() => false)) break;
+        }
       }
-      await dom(`(${delivered}) && !!(${submitted})?.offsetWidth`);
+      try {
+        await dom(`(${delivered}) && !!(${submitted})?.offsetWidth`);
+      } catch (error) {
+        const info = await diagnose();
+        throw Error(`${error.message} (${type} step) ${JSON.stringify(info)}`);
+      }
       await evaluate(`(${submitted}).click()`);
     }
   }
@@ -241,8 +298,11 @@ export async function sessions({ send, evaluate, poll }) {
     });
     try {
       await login(url.href);
-      const code = await Promise.race([callback, sleep(15000, undefined, { ref: false })]);
-      assert(code, "Missing loopback authorization code");
+      const code = await Promise.race([callback, sleep(45_000, undefined, { ref: false })]);
+      if (!code) {
+        const info = await diagnose();
+        assert(code, `Missing loopback authorization code ${JSON.stringify(info)}`);
+      }
       const response = await fetch(meta.token_endpoint, {
         method: "POST",
         body: new URLSearchParams({

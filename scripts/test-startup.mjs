@@ -126,14 +126,22 @@ try {
     const expected = await publish({ root: seed, full: true, entries: [first] });
     mkdirSync(join(root, "releases"), { recursive: true });
     const api = launch("index", { ...fresh, BUILTIN_PLUGIN_DIR: seed, PLUGIN_DIR: root });
+    let startupOutput = "";
+    for (const stream of [api.stdout, api.stderr])
+      stream?.on("data", (chunk) => {
+        startupOutput = (startupOutput + chunk).slice(-4096);
+      });
     try {
       const endpoint = `http://127.0.0.1:${port}/api/v1/health`;
       let res;
       for (let i = 0; i < 300 && !res; i++) {
+        if (api.exitCode !== null || api.signalCode !== null) {
+          throw Error(`API exited during startup (code=${api.exitCode}, signal=${api.signalCode})`);
+        }
         await sleep(100);
-        res = await fetch(endpoint).catch(() => undefined);
+        res = await fetch(endpoint, { signal: AbortSignal.timeout(1000) }).catch(() => undefined);
       }
-      assert.equal(res?.status, 200);
+      assert.equal(res?.status, 200, startupOutput ? "API failed health check" : undefined);
       assert.equal((await fetch(endpoint, { headers: { via: "proxy" } })).status, 403);
       assert.equal(
         (await fetch(endpoint, { headers: { "x-internal-proxy-secret": "bad" } })).status,
@@ -209,8 +217,15 @@ try {
         "PostgreSQL empty DB denied, admin migration OK, invalid uploads denied, loopback 200/403/403",
       );
     } finally {
-      api.kill();
-      if (api.exitCode === null) await once(api, "exit");
+      if (api.exitCode === null && api.signalCode === null) {
+        const exited = once(api, "exit");
+        api.kill();
+        const timer = setTimeout(() => {
+          if (api.exitCode === null && api.signalCode === null) api.kill("SIGKILL");
+        }, 5000);
+        await exited;
+        clearTimeout(timer);
+      }
     }
   } else console.log("SKIP fresh isolated PostgreSQL startup: STARTUP_TEST_URL unset");
 } finally {

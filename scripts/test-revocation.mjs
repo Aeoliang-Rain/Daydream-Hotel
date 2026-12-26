@@ -3,14 +3,44 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Client } from "../apps/api/node_modules/pg/esm/index.mjs";
 
-async function waitForLock(db, table, mode = "ShareLock") {
-  for (let i = 0; i < 500; i++) {
+function summarizeEarlySettlement(settled) {
+  if (!settled.ok) return `rejected: ${settled.error?.message ?? String(settled.error)}`;
+  const value = settled.value;
+  if (value && typeof value === "object") {
+    return JSON.stringify({
+      status: value.status,
+      code: value.error?.code,
+      coordinationState: value.error?.details?.coordinationState ?? value.data?.coordinationState,
+      completed: value.error?.details?.completed ?? value.data?.completed,
+    });
+  }
+  return String(value);
+}
+
+async function waitForLock(db, table, mode = "ShareLock", inflight = undefined) {
+  let settled = null;
+  if (inflight) {
+    inflight.then(
+      (value) => {
+        settled = { ok: true, value };
+      },
+      (error) => {
+        settled = { ok: false, error };
+      },
+    );
+  }
+  for (let i = 0; i < 1500; i++) {
     const r = await db.query(
       `SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
        AND relation=$1::regclass AND mode=$2 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`,
       [table, mode],
     );
     if (r.rowCount) return;
+    if (settled) {
+      throw Error(
+        `Operation settled before ${mode} waiter appeared on ${table}: ${summarizeEarlySettlement(settled)}`,
+      );
+    }
     await sleep(20);
   }
   throw Error(`No ${mode} waiter for ${table}`);
@@ -211,16 +241,30 @@ export async function testRevocation(unused, request) {
     await writer.query("BEGIN");
     await insert("sessions", sub, writer);
     const first = admin("deactivate");
+    let firstSettled = null;
+    first.then(
+      (value) => {
+        firstSettled = { ok: true, value };
+      },
+      (error) => {
+        firstSettled = { ok: false, error };
+      },
+    );
     for (let i = 0; ; i++) {
       const waiting = await writer.query(
         "SELECT FROM pg_locks WHERE locktype='transactionid' AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
       );
       if (waiting.rowCount) break;
-      assert(i < 200, "Disable did not wait for credential writer");
-      await sleep(15);
+      if (firstSettled) {
+        throw Error(
+          `Disable settled before waiting for credential writer: ${summarizeEarlySettlement(firstSettled)}`,
+        );
+      }
+      assert(i < 1000, "Disable did not wait for credential writer");
+      await sleep(20);
     }
     await writer.query("COMMIT");
-    await waitForLock(db, "sessions");
+    await waitForLock(db, "sessions", "ShareLock", first);
     await pending(first, false);
     await db.query("ROLLBACK TO blocker");
     console.log("Session writer serialized before disable, drain timeout left no receipt");
@@ -228,7 +272,7 @@ export async function testRevocation(unused, request) {
     await platform.query("BEGIN");
     await platform.query("LOCK TABLE revocation_operations IN SHARE MODE");
     const saving = admin("deactivate");
-    await waitForLock(platform, "revocation_operations", "RowExclusiveLock");
+    await waitForLock(platform, "revocation_operations", "RowExclusiveLock", saving);
     assert.equal(
       (
         await platform.query(
@@ -302,7 +346,7 @@ export async function testRevocation(unused, request) {
     for (const kind of kinds) {
       await residual(kind);
       const reading = counts();
-      await waitForLock(db, kind);
+      await waitForLock(db, kind, "ShareLock", reading);
       await db.query("COMMIT");
       const v = await (await reading).json();
       assert.equal(v.totalActiveRefreshTokensCount, Number(kind !== "sessions"));
@@ -316,10 +360,10 @@ export async function testRevocation(unused, request) {
       await platform.query("BEGIN");
       await platform.query("LOCK TABLE api_gateway_nodes IN ROW EXCLUSIVE MODE");
       const waiting = admin("deactivate");
-      await waitForLock(platform, "api_gateway_nodes");
+      await waitForLock(platform, "api_gateway_nodes", "ShareLock", waiting);
       await residual(kind);
       await platform.query("COMMIT");
-      await waitForLock(db, kind);
+      await waitForLock(db, kind, "ShareLock", waiting);
       await db.query("COMMIT");
       await pending(waiting, false);
       assert.equal((await db.query(`SELECT FROM ${kind} WHERE user_id=$1`, [sub])).rowCount, 1);

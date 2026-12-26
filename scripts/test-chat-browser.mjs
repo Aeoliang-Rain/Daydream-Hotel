@@ -18,6 +18,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { HEADLESS_STABILITY_FLAGS, createCdpClient, readDevToolsPort } from "./cdp-client.mjs";
 import { render } from "./render-nginx-conf.mjs";
 
 const api = createRequire(new URL("../apps/api/package.json", import.meta.url));
@@ -89,16 +90,7 @@ async function browser(executable, name, entry = "/") {
   const proc = spawn(
     executable,
     [
-      "--headless=new",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-dev-shm-usage",
-      "--disable-extensions",
-      "--disable-component-update",
-      "--edge-skip-compat-layer-relaunch",
-      "--disable-background-networking",
-      "--disable-sync",
-      "--no-proxy-server",
+      ...HEADLESS_STABILITY_FLAGS,
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
       "about:blank",
@@ -106,16 +98,15 @@ async function browser(executable, name, entry = "/") {
     { stdio: "ignore", windowsHide: true },
   );
   children.push(proc);
-  const file = join(profile, "DevToolsActivePort");
   // Concurrent browser startup can outlast the delivery timeout on hosted runners.
   const target = await wait(
     async () => {
       if (proc.exitCode !== null || proc.signalCode !== null)
         throw new Error(`Browser exited during startup: ${name}`);
       try {
-        const port = Number(readFileSync(file, "utf8").split("\n")[0]);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-        const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        const devToolsPort = readDevToolsPort(profile);
+        if (!devToolsPort) return null;
+        const response = await fetch(`http://127.0.0.1:${devToolsPort}/json/list`, {
           signal: AbortSignal.timeout(1000),
         });
         if (!response.ok) return null;
@@ -131,35 +122,25 @@ async function browser(executable, name, entry = "/") {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await once(ws, "open");
   let httpActivity = 0;
-  const calls = new Map();
-  let next = 0;
-  ws.onmessage = ({ data }) => {
-    const { id, method, params, result, error } = JSON.parse(data);
-    if (method === "Network.webSocketFrameSent" || method === "Network.webSocketFrameReceived")
-      frames.push(params.response.payloadData);
-    if (method === "Network.requestWillBeSent") requests.push(params.request);
-    if (
-      [
-        "Network.loadingFailed",
-        "Network.loadingFinished",
-        "Network.responseReceived",
-        "Network.dataReceived",
-      ].includes(method)
-    )
-      httpActivity++;
-    const pending = calls.get(id);
-    if (pending) {
-      calls.delete(id);
-      if (error) pending.reject(new Error(error.message));
-      else pending.resolve(result);
-    }
-  };
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = ++next;
-      calls.set(id, { resolve, reject });
-      ws.send(JSON.stringify({ id, method, params }));
-    });
+  const cdp = createCdpClient(ws, {
+    timeoutMs: 45_000,
+    getContext: () => name,
+    onEvent: ({ method, params }) => {
+      if (method === "Network.webSocketFrameSent" || method === "Network.webSocketFrameReceived")
+        frames.push(params.response.payloadData);
+      if (method === "Network.requestWillBeSent") requests.push(params.request);
+      if (
+        [
+          "Network.loadingFailed",
+          "Network.loadingFinished",
+          "Network.responseReceived",
+          "Network.dataReceived",
+        ].includes(method)
+      )
+        httpActivity++;
+    },
+  });
+  const send = (method, params = {}) => cdp.send(method, params);
   const evaluate = async (expression) => {
     const value = await send("Runtime.evaluate", {
       expression,
@@ -175,7 +156,35 @@ async function browser(executable, name, entry = "/") {
     await send("Page.navigate", { url: origin + entry });
     await wait(() => evaluate("window.ready===true").catch(() => false), "chat client loaded");
   };
-  browsers.push({ ws, send });
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await evaluate("window.c?.close?.()").catch(() => {});
+    await send("Browser.close").catch(() => {});
+    cdp.close();
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await Promise.race([once(proc, "exit"), sleep(1500)]);
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      await Promise.race([once(proc, "exit"), sleep(2000)]);
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+      await Promise.race([once(proc, "exit"), sleep(1000)]);
+    }
+    const childIndex = children.indexOf(proc);
+    if (childIndex >= 0) children.splice(childIndex, 1);
+    const browserIndex = browsers.indexOf(handle);
+    if (browserIndex >= 0) browsers.splice(browserIndex, 1);
+  };
+  const handle = { close, send };
+  browsers.push(handle);
   await send("Network.enable", { maxPostDataSize: 12582912 });
   await reload();
   // Navigation may finish after the composer appears. Wait for HTTP completions
@@ -196,7 +205,7 @@ async function browser(executable, name, entry = "/") {
     }
     throw Error("Chat gateway did not settle before file selection");
   };
-  return { evaluate, reload, send, idle };
+  return { evaluate, reload, send, idle, close };
 }
 
 // Test double for the external quota service. Files, database, cryptography and sockets are real.
@@ -1052,7 +1061,7 @@ try {
   await setCount(999);
   const retiring = await post(D, "retiring");
   await expire();
-  await D.evaluate("c.close()");
+  await D.close();
   cpSync(resolve("apps/web/dist"), site, { recursive: true });
   const clickButton = async (browser, label) =>
     waitFor(
@@ -1100,7 +1109,8 @@ try {
   await clickButton(B, "确认已核对");
   await waitFor(B, `!(${notice}) && document.body.innerText.includes("已核验")`);
   apiInfo("Roster changes, delayed time rotation, new device isolation and safety prompt passed");
-  await C.evaluate("c.close()");
+  await B.close();
+  await C.close();
   const envelopes = await query(
     "select envelope from chat_epoch_sender_keys where sender_device_id=$1 and recipient_device_id=$2",
     [a.deviceId, b.deviceId],
@@ -1391,6 +1401,7 @@ try {
   );
   assert.equal(await E.evaluate(indexCount), 3);
   await E.send("Page.navigate", { url: "about:blank" });
+  await E.close();
   await A.evaluate(`c.revoke("${recoveryDevice.deviceId}")`);
   assert.equal(
     await A.evaluate(
@@ -1450,6 +1461,7 @@ try {
   const previous = await login(oldInstall, "member_restore");
   const incoming = await login(replacement, "member_restore");
   assert.equal(await oldInstall.evaluate('c.request("trust/recovery").catch(e=>e.status)'), 403);
+  await oldInstall.close();
   await replacement.evaluate("c.requestRecovery()");
   const restore = await A.evaluate(
     `c.request("trust/recovery").then(rs=>rs.find(r=>r.deviceId==="${incoming.deviceId}"))`,
@@ -1471,6 +1483,7 @@ try {
     await replacement.evaluate(`c.revoke("${incoming.deviceId}").catch(e=>e.status)`),
     409,
   );
+  await replacement.close();
   {
     const freshInstall = await browser(chrome, "local-rescue", "/protocol.html");
     const fresh = await login(freshInstall, "member_restore");
@@ -1520,6 +1533,7 @@ try {
     ]);
     assert.deepEqual(results.sort(), [200, 409]);
     assert.equal((await activeIds()).length, 1);
+    await Promise.all([freshInstall.close(), peer.close()]);
     apiInfo("Concurrent self-revocations leave exactly one trusted device");
     const own = await browser(chrome, "self-recovery", "/protocol.html");
     await login(own, "admin");
@@ -1530,6 +1544,7 @@ try {
       403,
     );
     await own.evaluate("c.requestRecovery(true)");
+    await own.close();
     apiInfo("Administrator cannot approve own recovery");
   }
   await audit();
@@ -1579,11 +1594,7 @@ try {
   console.log = apiInfo;
   console.warn = apiWarn;
   console.error = apiError;
-  for (const browser of browsers) {
-    void browser.send("Browser.close").catch(() => {});
-    browser.ws.close();
-  }
-  await sleep(400);
+  await Promise.allSettled([...browsers].map((b) => b.close()));
   for (const child of children)
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
   for (const child of children)
