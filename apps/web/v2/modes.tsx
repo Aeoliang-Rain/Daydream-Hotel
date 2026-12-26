@@ -1,5 +1,5 @@
 import { Button, Spinner } from "@fluentui/react-components";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { type Policy, PolicyView, type Receipt } from "./LegalView";
 import { LoginTool } from "./LoginTool";
@@ -74,9 +74,31 @@ export function LoginMethods({
   const [busy, wait] = useState(false);
   const [pairing, select] = useState<string>();
   const [error, fail] = useState("");
+  const manualCheckRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  const abortManualCheck = useCallback(() => {
+    manualCheckRef.current?.abort();
+    manualCheckRef.current = null;
+    if (mountedRef.current) setChecking(false);
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      manualCheckRef.current?.abort();
+      manualCheckRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!progress) abortManualCheck();
+  }, [progress, abortManualCheck]);
 
   const cancelLogin = useCallback(
     async (nextError = ""): Promise<boolean> => {
+      abortManualCheck();
       set(undefined);
       setRemainingSec(undefined);
       setTicketExpired(false);
@@ -100,10 +122,11 @@ export function LoginMethods({
         wait(false);
       }
     },
-    [onCancelLogin],
+    [onCancelLogin, abortManualCheck],
   );
 
   async function disconnect() {
+    abortManualCheck();
     set(undefined);
     setRemainingSec(undefined);
     setTicketExpired(false);
@@ -307,10 +330,14 @@ export function LoginMethods({
           <Button
             disabled={checking}
             onClick={async () => {
+              abortManualCheck();
+              const controller = new AbortController();
+              manualCheckRef.current = controller;
               setChecking(true);
               setWaitNote("");
               try {
-                const me = (await rpc("me")) as Account;
+                const me = await rpc<Account>("me", {}, controller.signal);
+                if (controller.signal.aborted || !mountedRef.current) return;
                 if (me?.id) {
                   set(undefined);
                   onChange(me);
@@ -318,9 +345,13 @@ export function LoginMethods({
                   setWaitNote("尚未收到登录结果，请先在认证窗口完成确认。");
                 }
               } catch {
+                if (controller.signal.aborted || !mountedRef.current) return;
                 setWaitNote("尚未完成认证或暂无法核验，请稍后重试。");
               } finally {
-                setChecking(false);
+                if (manualCheckRef.current === controller) {
+                  manualCheckRef.current = null;
+                  if (mountedRef.current) setChecking(false);
+                }
               }
             }}
           >

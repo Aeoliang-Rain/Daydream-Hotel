@@ -59,6 +59,7 @@ import {
   scopeOf,
 } from "./launch";
 import { sealedHost } from "./secure-host";
+import { type VisiblePollHandle, startVisiblePoll } from "./useVisiblePoll";
 import "./runtime.css";
 interface Library {
   format: "daydream.library/1";
@@ -208,7 +209,9 @@ export function Permission({
       )}
       {entry.manifest.localModule === true &&
         grants?.includes("open") &&
-        hotelReachable() !== false && <BackgroundPreference key={entry.id} dream={entry.id} />}
+        hotelReachable() !== false && (
+          <BackgroundPreference key={`bg-${entry.id}`} dream={entry.id} />
+        )}
       {entry.manifest.localModule === true && (
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
@@ -259,7 +262,7 @@ export function Permission({
       </div>
       {native && entry.manifest.sdk === 5 && offline && offline !== "online" && grants && (
         <OfflineDownload
-          key={id}
+          key={`offline-${id}`}
           identity={identity(entry)}
           authorized={consent && authorized(entry, grants)}
           busy={busy}
@@ -360,7 +363,12 @@ function LibraryView({
           tell("数据已回档，请复制草稿后重新打开。");
         } else if (e.message !== "UPDATE_REQUIRED") tell("暂时无法检查版本，请检查网络。");
       });
-    const id = setInterval(check, 30000);
+    const poller = startVisiblePoll(
+      async () => {
+        await check();
+      },
+      { intervalMs: 30000, immediate: false },
+    );
     if (value.notes)
       void sdk.records
         .read<string>("reading-notes")
@@ -380,7 +388,7 @@ function LibraryView({
       stopVersions();
       stop();
       trace?.();
-      clearInterval(id);
+      poller.stop();
     };
   }, [value.entry, value.epoch, value.notes, ui]);
 
@@ -756,26 +764,18 @@ export function Workspace({
   useEffect(() => {
     let cancelled = false;
     if (latest.current.me.product !== "traveler") return;
-    const abort = new AbortController();
-    let timer: number | undefined;
-    async function poll() {
+    let poller: VisiblePollHandle | undefined;
+    async function poll(signal: AbortSignal) {
       try {
-        const result: { focus: string[]; shortcut?: string } = await post(
-          "focus",
-          {},
-          abort.signal,
-        );
+        const result: { focus: string[]; shortcut?: string } = await post("focus", {}, signal);
         if (result.shortcut && !cancelled && desktopShortcut(result.shortcut)) await consume();
         for (const id of result.focus) {
           const target = latest.current.tabs.find((t) => t.entry.id === id);
-          if (target && !abort.signal.aborted)
-            await latest.current.open(target.entry, target.notes);
+          if (target && !signal.aborted) await latest.current.open(target.entry, target.notes);
         }
       } catch {
         // The SDK heartbeat handles authorization loss. Never start a new
         // instance just because another process asked for focus.
-      } finally {
-        if (!abort.signal.aborted) timer = window.setTimeout(poll, 900);
       }
     }
     async function visit() {
@@ -832,12 +832,13 @@ export function Workspace({
     // Finish validating the current activation, including the cold-start
     // target, before asking the native listener for another shortcut.
     void consume().then(() => {
-      if (windowsClient && !cancelled) void poll();
+      if (windowsClient && !cancelled) {
+        poller = startVisiblePoll(poll, { intervalMs: 900, immediate: true });
+      }
     });
     return () => {
       cancelled = true;
-      abort.abort();
-      window.clearTimeout(timer);
+      poller?.stop();
     };
   }, [launch]);
   async function assistOpen(task: Task, check: () => Promise<void>) {

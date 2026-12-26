@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useDecision } from "./Decision";
 import { bytes } from "./byteSize";
 import { rpc } from "./connection";
+import { startVisiblePoll } from "./useVisiblePoll";
 
 type Run = (fn: () => Promise<unknown>) => void;
 type Health = {
@@ -345,13 +346,13 @@ export function History({
   useEffect(() => {
     if (!verifyJob?.pending || !verifyJob.jobId) return;
     const jobId = verifyJob.jobId;
-    const stop = new AbortController();
     let failures = 0;
-    const timer = window.setInterval(() => {
-      rpc<VerifyReply>("verifyPointStatus", { jobId }, stop.signal)
-        .then((next) => {
+    const poller = startVisiblePoll(
+      async (signal) => {
+        try {
+          const next = await rpc<VerifyReply>("verifyPointStatus", { jobId }, signal);
           failures = 0;
-          if (stop.signal.aborted) return;
+          if (signal.aborted) return false;
           if (next.pending) {
             setVerifyJob(next);
             tell(`正在校验恢复点（已核对 ${next.checked ?? 0} 项，已修复 ${next.repairs} 项）…`);
@@ -365,23 +366,22 @@ export function History({
                   : "校验未通过。请核对存储连接并使用独立备份修复。",
             );
             refresh((n) => n + 1);
+            return false;
           }
-        })
-        .catch(() => {
-          if (stop.signal.aborted) return;
+        } catch {
+          if (signal.aborted) return false;
           failures += 1;
           if (failures >= 5) {
             setVerifyJob(undefined);
             tell("暂无法查询校验任务状态，请稍后刷新恢复点核对。");
-          } else {
-            tell(`查询校验进度波动（重试 ${failures}/5），任务仍在后台运行…`);
+            return false;
           }
-        });
-    }, 2000);
-    return () => {
-      stop.abort();
-      window.clearInterval(timer);
-    };
+          tell(`查询校验进度波动（重试 ${failures}/5），任务仍在后台运行…`);
+        }
+      },
+      { intervalMs: 2000, immediate: false },
+    );
+    return () => poller.stop();
   }, [verifyJob?.pending, verifyJob?.jobId]);
   useEffect(() => {
     const stop = new AbortController();

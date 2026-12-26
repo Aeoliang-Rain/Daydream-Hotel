@@ -141,8 +141,15 @@ function ProtectedPanel({
       answer(null);
       return;
     }
-    dialog.showModal();
-    return () => dialog.close();
+    try {
+      if (!dialog.open) dialog.showModal();
+    } catch {
+      answer(null);
+      return;
+    }
+    return () => {
+      if (dialog.open && typeof dialog.close === "function") dialog.close();
+    };
   }, [answer]);
   return (
     <Portal>

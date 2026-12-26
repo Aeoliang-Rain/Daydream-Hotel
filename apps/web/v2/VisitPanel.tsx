@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
 import { native, rpc } from "./connection";
+import { startVisiblePoll } from "./useVisiblePoll";
 
 const useStyles = makeStyles({
   sectionCard: {
@@ -565,34 +566,33 @@ export function VisitPanel({ account }: { account: Account }) {
     if (busy) return;
     const seq = revision;
     version.current = seq;
-    const guard = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     setLoading(true);
-    async function load() {
-      try {
-        const me = await rpc<Account & { loginTool?: string }>("me", {}, guard.signal);
-        if (guard.signal.aborted || seq !== version.current) return;
-        if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
-          throw Error("UNVERIFIED_SESSION");
-        setLoading(false);
-        setProblem(false);
-        setChoices(me.loginChoices);
-        setTool(native && typeof me.loginTool === "string" ? me.loginTool : undefined);
-        if (me.loginChoices.pending) timer = setTimeout(load, 1200);
-        else if (native && me.loginTool) timer = setTimeout(load, 7500);
-      } catch {
-        if (guard.signal.aborted || seq !== version.current) return;
-        setLoading(false);
-        setChoices(undefined);
-        setProblem(true);
-        setTool(undefined);
-      }
-    }
-    void load();
-    return () => {
-      clearTimeout(timer);
-      guard.abort();
-    };
+    const poller = startVisiblePoll(
+      async (signal) => {
+        try {
+          const me = await rpc<Account & { loginTool?: string }>("me", {}, signal);
+          if (signal.aborted || seq !== version.current) return false;
+          if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
+            throw Error("UNVERIFIED_SESSION");
+          setLoading(false);
+          setProblem(false);
+          setChoices(me.loginChoices);
+          setTool(native && typeof me.loginTool === "string" ? me.loginTool : undefined);
+          if (me.loginChoices.pending) return 1200;
+          if (native && me.loginTool) return 7500;
+          return false;
+        } catch {
+          if (signal.aborted || seq !== version.current) return false;
+          setLoading(false);
+          setChoices(undefined);
+          setProblem(true);
+          setTool(undefined);
+          return false;
+        }
+      },
+      { intervalMs: 7500, immediate: true },
+    );
+    return () => poller.stop();
   }, [busy, revision, account.id, account.instance]);
 
   async function openLocalManager() {

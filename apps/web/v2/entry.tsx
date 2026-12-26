@@ -11,6 +11,12 @@ syncThemeColor(
 );
 
 // Only mount the client once. Keep this entry outside the React refresh boundary.
-void start().then((prepared) => {
-  createRoot(document.getElementById("root")!).render(<Hotel prepared={prepared} />);
-});
+void start()
+  .then((prepared) => {
+    const root = document.getElementById("root");
+    if (root) createRoot(root).render(<Hotel prepared={prepared} />);
+  })
+  .catch(() => {
+    const root = document.getElementById("root");
+    if (root) root.textContent = "客户端启动失败，请刷新页面或重新打开应用后重试。";
+  });

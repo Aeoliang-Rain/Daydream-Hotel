@@ -2,11 +2,26 @@
 // has a separate QuickJS heap with no native callbacks or module resolver.
 import variant from "@jitl/quickjs-wasmfile-release-sync";
 import wasm from "@jitl/quickjs-wasmfile-release-sync/wasm?url";
-import { newQuickJSWASMModuleFromVariant, newVariant } from "quickjs-emscripten-core";
-async function create(source: string) {
-  const engine = await newQuickJSWASMModuleFromVariant(
-    newVariant(variant, { wasmLocation: new URL(wasm, location.href).href }),
-  );
+import {
+  type QuickJSWASMModule,
+  newQuickJSWASMModuleFromVariant,
+  newVariant,
+} from "quickjs-emscripten-core";
+
+const ALLOWED_METHODS = ["view", "interact", "invoke", "snapshot", "connect", "receive", "visit"];
+
+let enginePromise: Promise<QuickJSWASMModule> | undefined;
+
+function getEngine(): Promise<QuickJSWASMModule> {
+  if (!enginePromise) {
+    enginePromise = newQuickJSWASMModuleFromVariant(
+      newVariant(variant, { wasmLocation: new URL(wasm, location.href).href }),
+    );
+  }
+  return enginePromise;
+}
+
+function buildRunner(engine: QuickJSWASMModule, source: string) {
   const runtime = engine.newRuntime();
   runtime.setMemoryLimit(8 * 1024 * 1024);
   runtime.setMaxStackSize(256 * 1024);
@@ -29,16 +44,45 @@ async function create(source: string) {
       v.value.dispose();
     }
   }
-  run(`${source}\n;"true"`);
-  return (method: string, args: unknown[]) => {
-    if (!["view", "interact", "invoke", "snapshot", "connect", "receive", "visit"].includes(method))
-      throw Error("UNKNOWN_METHOD");
-    const data = JSON.stringify(args);
-    if (data.length > 65536) throw Error("INPUT_LIMIT");
-    return run(`JSON.stringify(Dream.${method}(...JSON.parse(${JSON.stringify(data)})))`);
+  const dispose = () => {
+    context.dispose();
+    runtime.dispose();
+  };
+  try {
+    run(`${source}\n;"true"`);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return {
+    invoke(method: string, args: unknown[]) {
+      if (!ALLOWED_METHODS.includes(method)) throw Error("UNKNOWN_METHOD");
+      const data = JSON.stringify(args);
+      if (data.length > 65536) throw Error("INPUT_LIMIT");
+      return run(`JSON.stringify(Dream.${method}(...JSON.parse(${JSON.stringify(data)})))`);
+    },
+    dispose,
   };
 }
+
+async function create(source: string) {
+  const engine = await getEngine();
+  return buildRunner(engine, source).invoke;
+}
+
+async function runIsolated(source: string, method: string, args: unknown[]) {
+  if (method !== "visit") throw Error("UNKNOWN_METHOD");
+  const engine = await getEngine();
+  const runner = buildRunner(engine, source);
+  try {
+    return runner.invoke(method, args);
+  } finally {
+    runner.dispose();
+  }
+}
+
 let active: ReturnType<typeof create> | undefined;
+let isolatedOnly = false;
 const port = globalThis as unknown as {
   postMessage: (value: unknown) => void;
   onmessage: (e: MessageEvent) => void;
@@ -47,10 +91,16 @@ port.onmessage = async ({ data }) => {
   const { id, method, args } = data;
   try {
     if (method === "init") {
-      if (active) throw Error("ALREADY_ACTIVE");
+      if (active || isolatedOnly) throw Error("ALREADY_ACTIVE");
       active = create(args[0]);
       await active;
       port.postMessage({ id, result: true });
+    } else if (method === "runIsolated") {
+      if (active) throw Error("ALREADY_ACTIVE");
+      isolatedOnly = true;
+      const [source, targetMethod, targetArgs] = args as [string, string, unknown[]];
+      const result = await runIsolated(source, targetMethod, targetArgs);
+      port.postMessage({ id, result });
     } else {
       const invoke = await active;
       if (!invoke) throw Error("NO_MODULE");

@@ -348,7 +348,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const sim = import.meta.env.DEV ? new URLSearchParams(query) : null;
   const touch = sim?.get("input")
     ? sim.get("input") !== "pointer"
-    : matchMedia("(pointer:coarse)").matches;
+    : typeof matchMedia === "function" && matchMedia("(pointer:coarse)").matches;
   const layout = sim?.get("layout") || (width <= 640 ? "phone" : deviceShape());
   const channel = me?.channel ?? (native ? nativeChannel : webInfo.channel);
   const isPreview = channel === "preview" || Boolean(version?.endsWith("preview"));

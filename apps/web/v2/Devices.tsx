@@ -263,7 +263,7 @@ export function Devices({ account }: { account: Account }) {
                 <Input
                   autoComplete="off"
                   maxLength={8}
-                  value={confirmed.startsWith(`${fp}:`) ? confirmed.slice(65) : ""}
+                  value={confirmed.startsWith(`${fp}:`) ? confirmed.slice(fp.length + 1) : ""}
                   onChange={(_, v) => compare(`${fp}:${v.value.trim().toLowerCase()}`)}
                 />
               </Field>

@@ -116,25 +116,30 @@ export function SettingsView({
     const timer = window.setTimeout(() => setCopiedId(false), 2400);
     return () => window.clearTimeout(timer);
   }, [copiedId]);
-  const current = cats[selected] ?? "";
+  const catCount = cats.length;
+  const activeIndex = selected >= 0 && selected < catCount ? selected : 0;
+  useEffect(() => {
+    if (selected < 0 || selected >= catCount) select(0);
+  }, [selected, catCount]);
+  const current = cats[activeIndex] ?? cats[0] ?? "";
   return (
     <div className="preferences">
       <nav aria-label="设置">
         <h2>设置</h2>
         {cats.map((v, i) => (
-          <button key={v} type="button" aria-current={selected === i} onClick={() => select(i)}>
+          <button key={v} type="button" aria-current={activeIndex === i} onClick={() => select(i)}>
             {v}
           </button>
         ))}
       </nav>
       <Suspense fallback={<Spinner label="正在加载设置" />}>
-        {selected === 0 ? (
+        {activeIndex === 0 ? (
           <section className="stack">
             <h2>{account.name}</h2>
             <Accounts me={account} />
-            <VisitPanel key={account.id} account={account} />
+            <VisitPanel key={`visit-${account.id}`} account={account} />
             {account.product === "traveler" && ConnectorSettings && (
-              <ConnectorSettings key={account.id} payer="traveler" />
+              <ConnectorSettings key={`connector-${account.id}`} payer="traveler" />
             )}
             {account.product === "traveler" && PolicyPanel && (
               <PolicyPanel product="traveler" run={run} />
@@ -179,12 +184,12 @@ export function SettingsView({
               <Button onClick={logout}>退出登录</Button>
             </div>
           </section>
-        ) : selected === 1 ? (
+        ) : activeIndex === 1 ? (
           <section className="stack">
             <h2>外观与动态效果</h2>
             {appearance}
           </section>
-        ) : selected === 2 ? (
+        ) : activeIndex === 2 ? (
           <Prompt
             automation={automation}
             studioBuild={windowsClient && account.product === "studio" && !!account.context}
@@ -209,9 +214,13 @@ export function SettingsView({
           )
         ) : (
           <div className="stack">
-            {account.product === "traveler" && PrivacyPanel && <PrivacyPanel key={account.id} />}
-            {!account.disconnected && <LegalRights key={`rights${account.id}`} />}
-            {!account.disconnected && <AgreementPanel key={account.id} onWithdraw={logout} />}
+            {account.product === "traveler" && PrivacyPanel && (
+              <PrivacyPanel key={`privacy-${account.id}`} />
+            )}
+            {!account.disconnected && <LegalRights key={`rights-${account.id}`} />}
+            {!account.disconnected && (
+              <AgreementPanel key={`agreement-${account.id}`} onWithdraw={logout} />
+            )}
             <NoticeDetails prepared={prepared} />
           </div>
         )}

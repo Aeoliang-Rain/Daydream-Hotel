@@ -6,29 +6,78 @@ export interface Detached {
   mount: HTMLElement;
   dispose: () => void;
 }
-function copyStyles(into: Document) {
-  const group = into.createDocumentFragment();
-  for (const item of document.head.querySelectorAll<HTMLStyleElement | HTMLLinkElement>(
-    "style,link[rel=stylesheet]",
-  )) {
-    if (item instanceof HTMLLinkElement) {
-      const link = into.createElement("link");
-      link.rel = "stylesheet";
-      link.href = item.href;
-      link.media = item.media;
-      group.append(link);
-    } else {
-      const style = into.createElement("style");
-      style.media = item.media;
-      // Fluent's atomic style sheets can be populated with insertRule.
-      style.textContent = item.sheet
-        ? Array.from(item.sheet.cssRules, (x) => x.cssText).join("\n")
-        : item.textContent;
-      group.append(style);
+function readStyleCss(item: HTMLStyleElement): string {
+  try {
+    if (item.sheet && item.sheet.cssRules.length > 0) {
+      return Array.from(item.sheet.cssRules, (x) => x.cssText).join("\n");
     }
+  } catch {
+    // Fallback to raw textContent if stylesheet rules cannot be read.
   }
-  for (const s of into.head.querySelectorAll("style,link[rel=stylesheet]")) s.remove();
-  into.head.append(group);
+  return item.textContent ?? "";
+}
+
+export function createStyleSync(sourceHead: ParentNode, into: Document): () => void {
+  const styleMap = new WeakMap<HTMLStyleElement, HTMLStyleElement>();
+  const linksByHref = new Map<string, HTMLLinkElement>();
+
+  return () => {
+    const activeNodes = new Set<HTMLElement>();
+    const activeHrefs = new Set<string>();
+    const desiredOrder: HTMLElement[] = [];
+
+    for (const item of sourceHead.querySelectorAll<HTMLStyleElement | HTMLLinkElement>(
+      "style,link[rel=stylesheet]",
+    )) {
+      if (item instanceof HTMLLinkElement) {
+        const href = item.href;
+        if (!href) continue;
+        activeHrefs.add(href);
+        let link = linksByHref.get(href);
+        if (!link) {
+          link = into.createElement("link");
+          link.rel = "stylesheet";
+          link.href = href;
+          link.media = item.media;
+          linksByHref.set(href, link);
+        } else if (link.media !== item.media) {
+          link.media = item.media;
+        }
+        activeNodes.add(link);
+        desiredOrder.push(link);
+      } else {
+        const cssText = readStyleCss(item);
+        let style = styleMap.get(item);
+        if (!style) {
+          style = into.createElement("style");
+          style.media = item.media;
+          style.textContent = cssText;
+          styleMap.set(item, style);
+        } else {
+          if (style.media !== item.media) style.media = item.media;
+          if (style.textContent !== cssText) style.textContent = cssText;
+        }
+        activeNodes.add(style);
+        desiredOrder.push(style);
+      }
+    }
+
+    for (const [href, link] of linksByHref) {
+      if (!activeHrefs.has(href)) {
+        linksByHref.delete(href);
+        link.remove();
+      }
+    }
+    for (const existing of into.head.querySelectorAll<HTMLElement>("style,link[rel=stylesheet]")) {
+      if (!activeNodes.has(existing)) existing.remove();
+    }
+
+    for (const node of desiredOrder) {
+      if (node.parentNode !== into.head) {
+        into.head.append(node);
+      }
+    }
+  };
 }
 
 // Only the host can create a blank, same-origin surface. No credentials,
@@ -47,10 +96,9 @@ export function detach(
   );
   if (!win) return null;
   let closed = false;
-  const mirror = new MutationObserver(() => sync());
-  const styles = new MutationObserver(() => sync());
-  const mount = provider.cloneNode(false) as HTMLElement;
-  const sync = () => {
+  let styleRaf = 0;
+  const syncStyles = createStyleSync(document.head, win.document);
+  const syncAttributes = () => {
     if (closed || win.closed) return;
     try {
       mount.className = provider.className;
@@ -58,13 +106,34 @@ export function detach(
       mount.dataset.type = provider.dataset.type;
       mount.dataset.tone = provider.dataset.tone;
       mount.dataset.layout = provider.dataset.layout;
-      copyStyles(win.document);
     } catch {
       merge();
     }
   };
+  const flushStyles = () => {
+    if (closed || win.closed) return;
+    try {
+      syncStyles();
+    } catch {
+      merge();
+    }
+  };
+  const scheduleStyles = () => {
+    if (closed || win.closed || styleRaf) return;
+    styleRaf = requestAnimationFrame(() => {
+      styleRaf = 0;
+      flushStyles();
+    });
+  };
+  const mirror = new MutationObserver(syncAttributes);
+  const styles = new MutationObserver(scheduleStyles);
+  const mount = provider.cloneNode(false) as HTMLElement;
   const dispose = () => {
     closed = true;
+    if (styleRaf) {
+      cancelAnimationFrame(styleRaf);
+      styleRaf = 0;
+    }
     mirror.disconnect();
     styles.disconnect();
     window.removeEventListener("pagehide", dispose);
@@ -76,9 +145,16 @@ export function detach(
     win.document.title = `${title} · 白日梦酒店`;
     win.document.body.append(mount);
 
-    sync();
+    syncAttributes();
+    flushStyles();
     mirror.observe(provider, { attributes: true });
-    styles.observe(document.head, { childList: true, subtree: true, characterData: true });
+    styles.observe(document.head, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["href", "media", "rel"],
+    });
     win.addEventListener(
       "pagehide",
       () => {

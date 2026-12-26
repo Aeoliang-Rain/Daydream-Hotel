@@ -1,6 +1,7 @@
 import { Button, Checkbox } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { post, sendPlayback, windowsClient } from "./connection";
+import { useVisiblePoll } from "./useVisiblePoll";
 
 // Decode in the trusted shell. The program never receives a File, URL, PCM
 // buffer, transport grant or device handle.
@@ -43,14 +44,11 @@ export function useNativePlayback(app: string, enabled: boolean) {
       throw Error("AUDIO_DECODE");
     }
   });
-  useEffect(() => {
-    if (!enabled || !windowsClient) return;
-    let live = true;
-    let handle: number | undefined;
-    const poll = async () => {
+  useVisiblePoll(
+    async (signal) => {
       try {
-        const v: State = await post("playback", { op: "status", dream: app });
-        if (!live) return;
+        const v: State = await post("playback", { op: "status", dream: app }, signal);
+        if (signal.aborted) return false;
         update(v);
         selection.current.playing = v.playing;
         if (!v.available) {
@@ -58,20 +56,15 @@ export function useNativePlayback(app: string, enabled: boolean) {
           setOnce(false);
         }
       } catch {
-        if (live) {
+        if (!signal.aborted) {
           update(undefined);
           selection.current.once = false;
           setOnce(false);
         }
       }
-      if (live) handle = window.setTimeout(poll, 1800);
-    };
-    void poll();
-    return () => {
-      live = false;
-      window.clearTimeout(handle);
-    };
-  }, [app, enabled]);
+    },
+    { enabled: enabled && windowsClient, intervalMs: 1800, immediate: true, resetKey: app },
+  );
   const transfer = useRef(async (dream: string, grant: string, pcm: ArrayBuffer) => {
     try {
       await sendPlayback(dream, grant, pcm);

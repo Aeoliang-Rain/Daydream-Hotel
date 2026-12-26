@@ -12,6 +12,7 @@ import type { Account } from "../../../platform/sdk/src/client";
 import type { Ask } from "./BackgroundBridge";
 import { post, rpc, windowsClient } from "./connection";
 import { useDialogFocusRestore } from "./dialogFocus";
+import { startVisiblePoll } from "./useVisiblePoll";
 
 export function useBackgroundApproval(title: string, account: Account) {
   const [pending, show] = useState<Ask>();
@@ -138,46 +139,33 @@ export function BackgroundIndicators({ account }: { account: Account }) {
   const traveler = account.product !== "admin" && account.product !== "studio";
   useEffect(() => {
     if (!traveler || (!mine.length && !windowsClient)) return;
-    let live = true;
-    let busy = false;
-    let poll: number | undefined;
-    const stopTimer = () => {
-      if (poll !== undefined) {
-        window.clearInterval(poll);
-        poll = undefined;
-      }
-    };
-    const update = async () => {
-      if (!live || busy) return;
-      busy = true;
-      try {
-        const ids: string[] = windowsClient ? (await post("background", { op: "list" })).ids : [];
-        if (!ids.length && !mine.length) {
-          stopTimer();
-          if (live) set([]);
-          return;
+    const poller = startVisiblePoll(
+      async (signal) => {
+        try {
+          const ids: string[] = windowsClient
+            ? (await post("background", { op: "list" }, signal)).ids
+            : [];
+          if (signal.aborted) return false;
+          if (!ids.length && !mine.length) {
+            set([]);
+            return false;
+          }
+          const rows = (await list()).filter(
+            (x) => x.id !== null && (ids.includes(x.id) || mine.some((local) => local.id === x.id)),
+          );
+          if (signal.aborted) return false;
+          set(rows);
+          for (const item of mine) if (!rows.some((row) => row.id === item.id)) item.stop();
+        } catch {
+          if (!signal.aborted) {
+            for (const item of mine) item.stop();
+            set([]);
+          }
         }
-        const rows = (await list()).filter(
-          (x) => x.id !== null && (ids.includes(x.id) || mine.some((local) => local.id === x.id)),
-        );
-        if (!live) return;
-        set(rows);
-        for (const item of mine) if (!rows.some((row) => row.id === item.id)) item.stop();
-      } catch {
-        if (live) {
-          for (const item of mine) item.stop();
-          set([]);
-        }
-      } finally {
-        busy = false;
-      }
-    };
-    poll = window.setInterval(update, 2500);
-    void update();
-    return () => {
-      live = false;
-      stopTimer();
-    };
+      },
+      { intervalMs: 2500, immediate: true },
+    );
+    return () => poller.stop();
   }, [mine, traveler]);
   if (!traveler) return null;
   const shown = [...mine];

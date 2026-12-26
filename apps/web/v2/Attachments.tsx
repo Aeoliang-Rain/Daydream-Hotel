@@ -31,19 +31,14 @@ function Photo({ id, files }: { id: string; files: Files }) {
   const [error, fail] = useState(false);
   useEffect(() => {
     let active = true;
+    let objectUrl = "";
     fail(false);
     files
       .image(id, large ? "preview" : "thumbnail")
       .then((blob) => {
         if (!active) return;
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (active) set(String(reader.result));
-        };
-        reader.onerror = () => {
-          if (active) fail(true);
-        };
-        reader.readAsDataURL(blob);
+        objectUrl = URL.createObjectURL(blob);
+        set(objectUrl);
       })
       .catch(() => {
         if (active) {
@@ -53,6 +48,7 @@ function Photo({ id, files }: { id: string; files: Files }) {
       });
     return () => {
       active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [files, id, large]);
   return (

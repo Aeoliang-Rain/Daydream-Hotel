@@ -58,10 +58,12 @@ import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
 import { environment } from "./environment";
 import { storageBridge } from "./private-storage";
 import { programSessions } from "./secure-host";
+import { startVisiblePoll } from "./useVisiblePoll";
 
 export class ModuleChannel {
   private worker = new Worker(new URL("./program.worker.ts", import.meta.url), { type: "module" });
   private closed = false;
+  private warmed = false;
   private sequence = 0;
   private pending?: {
     id: number;
@@ -87,10 +89,22 @@ export class ModuleChannel {
     };
     this.worker.onmessageerror = () => this.close("INVALID_OUTPUT");
   }
+  get isClosed() {
+    return this.closed;
+  }
   async load(layer: Layer) {
     if (layer.kind !== "js" || layer.role === "cloud") throw Error("UNSUPPORTED_MODULE");
     const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes(layer));
     await this.run("init", [source], 12000);
+    this.warmed = true;
+  }
+  async runIsolated(layer: Layer, method: "visit", args: unknown[], timeout = 1000) {
+    if (layer.kind !== "js" || layer.role === "cloud") throw Error("UNSUPPORTED_MODULE");
+    const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes(layer));
+    const budget = this.warmed ? timeout : timeout + 12000;
+    const result = await this.run("runIsolated", [source, method, args], budget);
+    this.warmed = true;
+    return result;
   }
   run(method: string, args: unknown[], timeout = 1000) {
     if (this.closed) return Promise.reject(Error("CLOSED"));
@@ -468,6 +482,13 @@ export function ProgramView({
     window.addEventListener("pagehide", stopLocations);
     const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
     let stopVisits: (() => void) | undefined;
+    let visitWorker: ModuleChannel | undefined;
+    const runIsolatedVisit = (args: unknown[], timeoutMs: number) => {
+      if (!visitWorker || visitWorker.isClosed) {
+        visitWorker = new ModuleChannel();
+      }
+      return visitWorker.runIsolated(layer, "visit", args, timeoutMs);
+    };
     const delegate = peerBridge(
       actions.current.account,
       { ...context, layer: selected },
@@ -481,6 +502,8 @@ export function ProgramView({
       if (disposed) return;
       disposed = true;
       stopVisits?.();
+      visitWorker?.close();
+      visitWorker = undefined;
       cancelFile();
       cancelNetwork();
       cancelMember();
@@ -683,8 +706,10 @@ export function ProgramView({
       );
       wait(false);
     }
+    let checkingUpdate = false;
     async function check() {
-      if (!live) return;
+      if (!live || checkingUpdate) return;
+      checkingUpdate = true;
       try {
         const result = await rpc<{ state: string }>("check", actions.current.identity);
         if (!live) return;
@@ -716,6 +741,8 @@ export function ProgramView({
           ].includes(code)
         )
           end();
+      } finally {
+        checkingUpdate = false;
       }
     }
     async function onHostEvent(
@@ -1321,29 +1348,22 @@ export function ProgramView({
               const recent = (pageCalls.get(spec.name) ?? []).filter((t) => now - t < 60000);
               ensure(recent.length < Math.min(60, spec.maxCalls));
               pageCalls.set(spec.name, [...recent, now]);
-              // A fresh worker only receives the approved parameters. The host
-              // never dispatches transitions or returns the resulting state.
-              const isolated = new ModuleChannel();
-              try {
-                await isolated.load(layer);
-                await revalidate();
-                next = pageState(
-                  await isolated.run(
-                    "visit",
-                    [
-                      {
-                        source: "ai",
-                        name: spec.name,
-                        version: spec.version,
-                        input: id.input.params,
-                      },
-                    ],
-                    spec.timeoutMs,
-                  ),
-                );
-              } finally {
-                isolated.close();
-              }
+              // Reuse the isolated visit worker's compiled QuickJS WASM module
+              // while evaluating every visit in a brand-new runtime/context.
+              await revalidate();
+              next = pageState(
+                await runIsolatedVisit(
+                  [
+                    {
+                      source: "ai",
+                      name: spec.name,
+                      version: spec.version,
+                      input: id.input.params,
+                    },
+                  ],
+                  spec.timeoutMs,
+                ),
+              );
             }
             const draft = next === undefined ? state : next;
             const output = view(await frontend.run("view", [draft, env]));
@@ -1414,15 +1434,12 @@ export function ProgramView({
               !checkFields(action.input, request.input)
             )
               throw Error("OPERATION_DENIED");
-            // Evaluate a clean module with no running state, control channel or
-            // ambient credentials. Only the validated typed result leaves it.
-            const isolated = new ModuleChannel();
+            // Evaluate a clean QuickJS runtime/context with no running state,
+            // control channel or ambient credentials. Only the validated typed result leaves it.
             running = true;
             wait(true);
             try {
-              await isolated.load(layer);
-              const out = (await isolated.run(
-                "visit",
+              const out = (await runIsolatedVisit(
                 [request],
                 Math.min(timeout, action.timeoutMs),
               )) as { state?: unknown; value?: unknown };
@@ -1439,7 +1456,6 @@ export function ProgramView({
               if (!live || blocked) throw Error("CLOSED");
               state = out.state;
             } finally {
-              isolated.close();
               running = false;
               if (live) wait(false);
             }
@@ -1478,7 +1494,7 @@ export function ProgramView({
       },
     );
     void start().catch(fail);
-    const timer = window.setInterval(check, 30000);
+    const poller = startVisiblePoll(() => check(), { intervalMs: 30000, immediate: false });
     const redraw = () => void draw();
     window.addEventListener("hotel-notification", redraw);
     window.addEventListener("hotel-connection", check);
@@ -1489,7 +1505,7 @@ export function ProgramView({
       stop?.();
       dispose(true);
       unwatch();
-      window.clearInterval(timer);
+      poller.stop();
       window.removeEventListener("hotel-notification", redraw);
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);

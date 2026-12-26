@@ -578,7 +578,7 @@ function Limits({
         </div>
         {(admin || key) && (
           <form
-            key={scope + key + data.revision}
+            key={`quota-form-${scope}-${key}-${data.revision}`}
             className="stack"
             onSubmit={(e) => {
               e.preventDefault();
@@ -655,7 +655,7 @@ function Limits({
         )}
         {(admin || key) && (
           <Budget
-            key={scope + key + data.revision}
+            key={`quota-budget-${scope}-${key}-${data.revision}`}
             api={api}
             data={data}
             execute={execute}

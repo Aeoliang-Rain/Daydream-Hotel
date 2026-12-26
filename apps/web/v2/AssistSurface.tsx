@@ -14,6 +14,7 @@ import { foreground, viewSession } from "./AssistVisual";
 import { post, windowsClient } from "./connection";
 import "./AssistSurface.css";
 import { microphoneHandoff } from "./AssistMicrophone";
+import { startVisiblePoll } from "./useVisiblePoll";
 
 type Props = {
   account: Account;
@@ -90,7 +91,6 @@ export function AssistSurface(props: Props) {
     let active = true;
     const session = viewSession();
     let current: AbortController | undefined;
-    let timer: number | undefined;
     let dismiss: number | undefined;
     let close: ((result: boolean) => void) | undefined;
     function interrupt() {
@@ -98,12 +98,6 @@ export function AssistSurface(props: Props) {
       close?.(false);
       current?.abort();
     }
-    function stopNow() {
-      active = false;
-      interrupt();
-      pause(true);
-    }
-    stop.current = stopNow;
     const input = (e: Event) => {
       if (e.target instanceof Element && e.target.closest("[data-assist-question]")) return;
       interrupt();
@@ -116,7 +110,7 @@ export function AssistSurface(props: Props) {
       input(e);
     };
     async function poll() {
-      if (!active) return;
+      if (!active) return false;
       const abort = new AbortController();
       current = abort;
       const take = new AbortController();
@@ -154,12 +148,12 @@ export function AssistSurface(props: Props) {
           ask({ value, answer });
         });
       try {
-        if (!foreground()) return;
+        if (!foreground()) return 900;
         // A user event invalidates the result. Still collect a leased task
         // and explicitly reject it so the tool need not wait for expiry.
         const received = await post("automation", { op: "takeView" }, take.signal, account.context);
         task = received?.task;
-        if (!task) return;
+        if (!task) return 900;
         validate(task, account.id);
         ensure(active && foreground() && !abort.signal.aborted);
         window.clearTimeout(deadline);
@@ -209,8 +203,8 @@ export function AssistSurface(props: Props) {
           if (active) dismiss = window.setTimeout(() => show(undefined), 6000);
         }
         current = undefined;
-        if (active) timer = window.setTimeout(poll, task ? 250 : 900);
       }
+      return active ? (task ? 250 : 900) : false;
     }
     window.addEventListener("blur", interrupt);
     window.addEventListener("resize", interrupt);
@@ -219,11 +213,17 @@ export function AssistSurface(props: Props) {
     document.addEventListener("keydown", key, true);
     document.addEventListener("input", input, true);
     document.addEventListener("scroll", input, true);
-    void poll();
+    const poller = startVisiblePoll(poll, { intervalMs: 900, immediate: true });
+    stop.current = () => {
+      active = false;
+      poller.stop();
+      interrupt();
+      pause(true);
+    };
     return () => {
       active = false;
+      poller.stop();
       interrupt();
-      window.clearTimeout(timer);
       window.clearTimeout(dismiss);
       window.removeEventListener("blur", interrupt);
       window.removeEventListener("resize", interrupt);

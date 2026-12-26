@@ -17,6 +17,7 @@ import {
 } from "./AutomationPolicy";
 import { ObjectDescription, ObjectSelector } from "./ObjectSelector";
 import { post, rpc, windowsClient } from "./connection";
+import { startVisiblePoll } from "./useVisiblePoll";
 import "./AutomationPanel.css";
 type Operation = "changeObject" | "revoke" | "pause" | "cancel" | "resume";
 const operations = {
@@ -400,37 +401,34 @@ export function AutomationPanel({ account }: { account: Account }) {
   }, [selected]);
   useEffect(() => {
     if (!eligible) return;
-    let live = true;
     const control = new AbortController();
-    let timer: number | undefined;
-    async function update() {
-      try {
-        const status: ListingState = await post("automation", { op: "list" }, control.signal);
-        if (!live) return;
-        set(status);
-        mark(Date.now());
-        fail("");
-        choose((v) => (status.tools.some((t) => t.id === v && !t.approval) ? v : ""));
-      } catch (e) {
-        if (live) fail(reason(e));
-      } finally {
-        if (live) timer = window.setTimeout(update, 4000);
-      }
-    }
-    void update();
+    const poller = startVisiblePoll(
+      async (signal) => {
+        try {
+          const status: ListingState = await post("automation", { op: "list" }, signal);
+          if (signal.aborted) return false;
+          set(status);
+          mark(Date.now());
+          fail("");
+          choose((v) => (status.tools.some((t) => t.id === v && !t.approval) ? v : ""));
+        } catch (e) {
+          if (!signal.aborted) fail(reason(e));
+        }
+      },
+      { intervalMs: 4000, immediate: true },
+    );
     void order;
     if (!account.disconnected)
       void rpc<Listing[]>("catalog", {}, control.signal)
         .then((data) => {
-          if (live) catalog(data.filter((x) => x.manifest.sdk === 5));
+          if (!control.signal.aborted) catalog(data.filter((x) => x.manifest.sdk === 5));
         })
         .catch((e) => {
-          if (live) report(reason(e));
+          if (!control.signal.aborted) report(reason(e));
         });
     return () => {
-      live = false;
+      poller.stop();
       control.abort();
-      window.clearTimeout(timer);
     };
   }, [eligible, order, account.disconnected]);
   if (!eligible) return null;
