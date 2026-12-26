@@ -327,17 +327,33 @@ const server = createServer((req, res) => {
   res.writeHead(404).end();
 });
 const run = promisify(execFile);
+async function listenEphemeral(httpServer, retries = 5) {
+  let lastError;
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (error) => {
+          httpServer.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = () => {
+          httpServer.off("error", onError);
+          resolve();
+        };
+        httpServer.once("error", onError);
+        httpServer.once("listening", onListening);
+        httpServer.listen(0, "127.0.0.1");
+      });
+      return;
+    } catch (error) {
+      lastError = error;
+      if (error?.code !== "EADDRINUSE" && error?.code !== "EACCES") throw error;
+    }
+  }
+  throw lastError;
+}
 try {
-  await new Promise((resolve, reject) =>
-    server
-      .once("error", reject)
-      .listen(
-        Number(process.env.DAYDREAM_TEST_PORT_BASE || 0) +
-          (process.env.DAYDREAM_TEST_PORT_BASE ? 934 : 0),
-        "127.0.0.1",
-        resolve,
-      ),
-  );
+  await listenEphemeral(server);
   const scenarios = [
     {
       path: "/native.html",
@@ -357,6 +373,16 @@ try {
       size: "540,900",
     },
   ];
+  const linuxFlags =
+    process.platform === "linux"
+      ? [
+          "--disable-gpu",
+          "--disable-dev-shm-usage",
+          "--disable-breakpad",
+          "--disable-crash-reporter",
+          "--no-sandbox",
+        ]
+      : [];
   for (const bin of browsers) {
     // Chrome and Edge on Windows launch an interactive window for --version.
     const version =
@@ -367,10 +393,19 @@ try {
         const { stdout } = await run(
           bin,
           [
-            "--headless",
+            "--headless=new",
             `--window-size=${scenario.size ?? "1280,800"}`,
             "--no-first-run",
+            "--no-default-browser-check",
             "--disable-background-networking",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-component-update",
+            "--no-service-autorun",
+            "--edge-skip-compat-layer-relaunch",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            ...linuxFlags,
             `--user-data-dir=${dir}`,
             "--virtual-time-budget=15000",
             "--dump-dom",

@@ -1134,6 +1134,13 @@ impl Host {
         let unlock_key = protected_key(&instance_id, &user_id, &req.app_key);
         let (part, new_meta) = match self.open_partition(&instance_id, &user_id, &req.app_key)? {
             Some((part, meta)) => {
+                if meta
+                    .entries
+                    .values()
+                    .any(|entry| entry.tier.as_str() == "protected")
+                {
+                    require_protected_unlock(&mut s, &unlock_key)?;
+                }
                 let new_epoch = meta.vault_epoch.checked_add(1).ok_or(STORE)?;
                 let dek_standard = random_bytes_32()?;
                 let dek_protected = random_bytes_32()?;
@@ -1953,6 +1960,101 @@ mod tests {
             .unwrap();
         assert_eq!(got["value"], "again");
         assert_eq!(got["version"], 1);
+    }
+
+    #[test]
+    fn clear_requires_protected_unlock_when_protected_entries_exist() {
+        let (host, _) = fixture();
+        let app = "slug:clear-protected";
+        host.vault_set(
+            7,
+            request(json!({
+                "expectedGeneration": 7,
+                "appKey": app,
+                "key": "standard-only",
+                "value": "plain"
+            })),
+        )
+        .unwrap();
+        // Clearing a standard-only partition does not require protected unlock.
+        let standard_clear = host
+            .vault_clear(
+                7,
+                request(json!({"expectedGeneration": 7, "appKey": app})),
+            )
+            .unwrap();
+        assert_eq!(standard_clear, json!({"cleared": true, "vaultEpoch": 2}));
+
+        host.vault_set(
+            7,
+            request(json!({
+                "expectedGeneration": 7,
+                "appKey": app,
+                "key": "standard",
+                "value": "keep-me"
+            })),
+        )
+        .unwrap();
+        grant_unlock(&host, app);
+        host.vault_set(
+            7,
+            request(json!({
+                "expectedGeneration": 7,
+                "appKey": app,
+                "key": "secret",
+                "value": "top-secret",
+                "tier": "protected"
+            })),
+        )
+        .unwrap();
+        host.vault_lock_protected(
+            7,
+            request(json!({"expectedGeneration": 7, "appKey": app})),
+        )
+        .unwrap();
+
+        // Locked clear must fail closed and preserve both standard and protected entries.
+        assert_eq!(
+            host.vault_clear(
+                7,
+                request(json!({"expectedGeneration": 7, "appKey": app})),
+            ),
+            Err(VAULT_LOCKED)
+        );
+        let stats = host
+            .vault_stats(
+                7,
+                request(json!({"expectedGeneration": 7, "appKey": app})),
+            )
+            .unwrap();
+        assert_eq!(stats["vaultEpoch"], 2);
+        assert_eq!(stats["keyCount"], 2);
+
+        // Expired unlock lease must also fail closed.
+        let unlock_key = ("one".to_owned(), "member".to_owned(), app.to_owned());
+        host.lock().protected_unlocks.insert(
+            unlock_key.clone(),
+            std::time::Instant::now() - std::time::Duration::from_secs(PROTECTED_LEASE_SECS + 1),
+        );
+        assert_eq!(
+            host.vault_clear(
+                7,
+                request(json!({"expectedGeneration": 7, "appKey": app})),
+            ),
+            Err(VAULT_LOCKED)
+        );
+        assert!(!host.lock().protected_unlocks.contains_key(&unlock_key));
+
+        // After unlocking, clear shreds everything and advances epoch.
+        grant_unlock(&host, app);
+        let cleared = host
+            .vault_clear(
+                7,
+                request(json!({"expectedGeneration": 7, "appKey": app})),
+            )
+            .unwrap();
+        assert_eq!(cleared, json!({"cleared": true, "vaultEpoch": 3}));
+        assert!(host.lock().protected_unlocks.is_empty());
     }
 
     #[tokio::test]

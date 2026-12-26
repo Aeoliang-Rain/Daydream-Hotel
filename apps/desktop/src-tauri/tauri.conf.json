@@ -6,7 +6,11 @@
   "app": {
     "withGlobalTauri": false,
     "windows": [],
-    "security": { "capabilities": [], "freezePrototype": true }
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'none'; frame-src 'self' blob:",
+      "capabilities": [],
+      "freezePrototype": true
+    }
   },
   "bundle": { "active": true, "targets": ["msi", "nsis"], "icon": ["icons/icon.ico"] }
 }

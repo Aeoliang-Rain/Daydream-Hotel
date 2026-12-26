@@ -786,6 +786,37 @@ impl Host {
         serde_json::to_value(entries.iter().map(AuditEntry::to_json).collect::<Vec<_>>())
             .map_err(|_| STORE)
     }
+
+    pub(crate) fn authorized_egress_snapshot(
+        &self,
+        instance_id: &str,
+        user_id: &str,
+        app_key: &str,
+    ) -> Res<Option<Value>> {
+        validate_app_key(app_key)?;
+        let _store = self
+            .device_store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (ledger, _) = self.load_signed::<LedgerData>(LEDGER_FILE, "ledger")?;
+        let bucket_id = partition_id(instance_id, user_id, app_key);
+        let Some(bucket) = ledger.get(&bucket_id) else {
+            return Ok(None);
+        };
+        if bucket.instance_id != instance_id
+            || bucket.user_id != user_id
+            || bucket.app_key != app_key
+        {
+            return Ok(None);
+        }
+        let Some(entry) = bucket.permissions.get("net.egress") else {
+            return Ok(None);
+        };
+        if entry.state.as_str() != "granted" {
+            return Ok(None);
+        }
+        Ok(entry.policy_snapshot.clone())
+    }
 }
 
 #[cfg(test)]

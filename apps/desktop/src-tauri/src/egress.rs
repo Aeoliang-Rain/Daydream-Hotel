@@ -15,6 +15,8 @@ const MAX_RESPONSE_BYTES: usize = 8_388_608;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 15_000;
 const MAX_CONCURRENCY: usize = 4;
+const MAX_GLOBAL_CONCURRENCY: usize = 16;
+const MAX_TRACKED_SLOTS: usize = 64;
 const MAX_REDIRECTS: usize = 3;
 
 const REQUEST_HEADER_ALLOWLIST: [&str; 6] = [
@@ -141,6 +143,8 @@ pub(crate) struct DeclaredEndpoint {
 pub(crate) struct EgressRequestInput {
     pub(crate) expected_generation: u64,
     pub(crate) app_slug: String,
+    #[serde(default)]
+    pub(crate) app_key: Option<String>,
     pub(crate) url: String,
     pub(crate) method: String,
     #[serde(default)]
@@ -150,33 +154,55 @@ pub(crate) struct EgressRequestInput {
     pub(crate) endpoints: Vec<DeclaredEndpoint>,
 }
 
+pub(crate) struct EgressPermit {
+    _app: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
 pub(crate) struct EgressLimiter {
+    global: Arc<Semaphore>,
     slots: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl EgressLimiter {
     pub(crate) fn new() -> Self {
         Self {
+            global: Arc::new(Semaphore::new(MAX_GLOBAL_CONCURRENCY)),
             slots: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn try_acquire(&self, app_slug: &str) -> Result<OwnedSemaphorePermit, EgressError> {
+    pub(crate) fn try_acquire(&self, app_key: &str) -> Result<EgressPermit, EgressError> {
+        let global_permit = self.global.clone().try_acquire_owned().map_err(|_| {
+            EgressError::new(
+                EgressErrorCode::RateLimited,
+                "too many concurrent egress requests across host",
+            )
+        })?;
         let semaphore = {
             let mut slots = self
                 .slots
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slots.len() >= MAX_TRACKED_SLOTS && !slots.contains_key(app_key) {
+                slots.retain(|_, sem| {
+                    Arc::strong_count(sem) > 1 || sem.available_permits() < MAX_CONCURRENCY
+                });
+            }
             slots
-                .entry(app_slug.to_owned())
+                .entry(app_key.to_owned())
                 .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENCY)))
                 .clone()
         };
-        semaphore.try_acquire_owned().map_err(|_| {
+        let app_permit = semaphore.try_acquire_owned().map_err(|_| {
             EgressError::new(
                 EgressErrorCode::RateLimited,
                 "too many concurrent egress requests for this app",
             )
+        })?;
+        Ok(EgressPermit {
+            _app: app_permit,
+            _global: global_permit,
         })
     }
 }
@@ -807,6 +833,118 @@ impl Host {
     }
 }
 
+fn remaining_timeout(deadline: tokio::time::Instant) -> Result<Duration, EgressError> {
+    match deadline.checked_duration_since(tokio::time::Instant::now()) {
+        Some(remaining) if !remaining.is_zero() => Ok(remaining),
+        _ => Err(EgressError::new(
+            EgressErrorCode::Timeout,
+            "upstream request timed out",
+        )),
+    }
+}
+
+fn resolve_egress_app_key(app_slug: &str, app_key: Option<&str>) -> Result<String, EgressError> {
+    let key = match app_key {
+        Some(explicit) => explicit.to_owned(),
+        None if app_slug.starts_with("sbx-") => format!("sandbox:{app_slug}"),
+        None => format!("slug:{app_slug}"),
+    };
+    crate::permissions::validate_app_key(&key)
+        .map_err(|_| EgressError::new(EgressErrorCode::Blocked, "invalid egress app key"))?;
+    Ok(key)
+}
+
+fn parse_ledger_endpoints(snapshot: &Value) -> Result<Vec<DeclaredEndpoint>, EgressError> {
+    let raw = snapshot
+        .get("endpoints")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            EgressError::new(
+                EgressErrorCode::Blocked,
+                "authorized egress endpoints missing from native ledger",
+            )
+        })?;
+    let mut endpoints = Vec::with_capacity(raw.len());
+    for item in raw {
+        let endpoint: DeclaredEndpoint = serde_json::from_value(item.clone()).map_err(|_| {
+            EgressError::new(
+                EgressErrorCode::Blocked,
+                "authorized egress endpoints in native ledger are invalid",
+            )
+        })?;
+        endpoints.push(endpoint);
+    }
+    if endpoints.is_empty() {
+        return Err(EgressError::new(
+            EgressErrorCode::Blocked,
+            "authorized egress endpoints missing from native ledger",
+        ));
+    }
+    Ok(endpoints)
+}
+
+pub(crate) fn validate_endpoints_against_ledger(
+    requested: &[DeclaredEndpoint],
+    authorized: &[DeclaredEndpoint],
+    forbidden: &HashSet<String>,
+) -> Result<(), EgressError> {
+    if requested.is_empty() {
+        return Err(EgressError::new(
+            EgressErrorCode::NotDeclared,
+            "no egress endpoints declared",
+        ));
+    }
+    for endpoint in requested {
+        let canonical_origin = validate_egress_origin(&endpoint.origin, forbidden)?;
+        if endpoint.paths.is_empty() || endpoint.methods.is_empty() {
+            return Err(EgressError::new(
+                EgressErrorCode::NotDeclared,
+                "endpoint declaration is incomplete",
+            ));
+        }
+        for method in &endpoint.methods {
+            let upper = method.to_ascii_uppercase();
+            if !is_allowed_method(&upper) {
+                return Err(EgressError::new(
+                    EgressErrorCode::Blocked,
+                    "unsupported egress method",
+                ));
+            }
+            for path in &endpoint.paths {
+                if path.is_empty()
+                    || path.len() > 256
+                    || !path.starts_with('/')
+                    || has_traversal_sequence(path)
+                    || path.contains(['?', '#'])
+                {
+                    return Err(EgressError::new(
+                        EgressErrorCode::Blocked,
+                        "invalid declared egress path",
+                    ));
+                }
+                let covered = authorized.iter().any(|allowed| {
+                    allowed.origin == canonical_origin
+                        && allowed
+                            .methods
+                            .iter()
+                            .any(|m| m.eq_ignore_ascii_case(&upper))
+                        && allowed
+                            .paths
+                            .iter()
+                            .any(|allowed_path| matches_declared_path(path, allowed_path))
+                });
+                if !covered {
+                    return Err(EgressError::new(
+                        EgressErrorCode::NotDeclared,
+                        "endpoint is not authorized in native permission ledger",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run_egress(
     host: &Host,
     g: u64,
@@ -824,7 +962,9 @@ async fn run_egress(
             "invalid app slug",
         )));
     }
-    let (profile, mut stop) = {
+    let app_key = resolve_egress_app_key(&input.app_slug, input.app_key.as_deref())
+        .map_err(Failure::Denied)?;
+    let (profile, instance_id, user_id, mut stop) = {
         let state = host.at(g).map_err(|_| Failure::Changed)?;
         let profile = state.active().cloned().map_err(|_| {
             Failure::Denied(EgressError::new(
@@ -832,17 +972,51 @@ async fn run_egress(
                 "instance profile unavailable",
             ))
         })?;
+        let (instance_id, user_id) = state.authenticated_identity(g).map_err(|code| {
+            if code == CHANGED {
+                Failure::Changed
+            } else {
+                Failure::Denied(EgressError::new(
+                    EgressErrorCode::Blocked,
+                    "authentication required for egress",
+                ))
+            }
+        })?;
         let stop = state.stop.subscribe();
-        (profile, stop)
+        (profile, instance_id, user_id, stop)
     };
     let forbidden = forbidden_origins(&profile);
-    let _permit = host.egress.try_acquire(&input.app_slug).map_err(Failure::Denied)?;
+    let ledger_snapshot = host
+        .authorized_egress_snapshot(&instance_id, &user_id, &app_key)
+        .map_err(|_| {
+            Failure::Denied(EgressError::new(
+                EgressErrorCode::Blocked,
+                "native permission ledger unavailable",
+            ))
+        })?
+        .ok_or_else(|| {
+            Failure::Denied(EgressError::new(
+                EgressErrorCode::Blocked,
+                "net.egress permission is not granted in native ledger",
+            ))
+        })?;
+    let authorized_endpoints = parse_ledger_endpoints(&ledger_snapshot).map_err(Failure::Denied)?;
+    validate_endpoints_against_ledger(&input.endpoints, &authorized_endpoints, &forbidden)
+        .map_err(Failure::Denied)?;
+    let _permit = host.egress.try_acquire(&app_key).map_err(Failure::Denied)?;
     if *stop.borrow() {
         return Err(Failure::Changed);
     }
     let method = input.method.to_ascii_uppercase();
     let target = validate_egress_url(&input.url, &method, &input.endpoints, &forbidden)
         .map_err(Failure::Denied)?;
+    let _ = validate_egress_url(
+        target.url.as_str(),
+        &method,
+        &authorized_endpoints,
+        &forbidden,
+    )
+    .map_err(Failure::Denied)?;
     let headers = normalize_request_headers(&input.headers).map_err(Failure::Denied)?;
     let body = decode_body(input.body_base64.as_deref()).map_err(Failure::Denied)?;
     let timeout_ms = input
@@ -850,6 +1024,7 @@ async fn run_egress(
         .unwrap_or(MAX_TIMEOUT_MS)
         .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
     let timeout = Duration::from_millis(timeout_ms);
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut state = EgressRequestState {
         target,
         method,
@@ -861,7 +1036,7 @@ async fn run_egress(
         if *stop.borrow() {
             return Err(Failure::Changed);
         }
-        let deadline = tokio::time::Instant::now() + timeout;
+        let _ = remaining_timeout(deadline).map_err(Failure::Denied)?;
         let pinned = tokio::select! {
             biased;
             _ = stop.changed() => return Err(Failure::Changed),
@@ -871,7 +1046,9 @@ async fn run_egress(
                 Ok(Ok(ip)) => ip,
             }
         };
-        let client = build_client(&state.target.host, pinned, timeout).map_err(Failure::Denied)?;
+        let remaining = remaining_timeout(deadline).map_err(Failure::Denied)?;
+        let client =
+            build_client(&state.target.host, pinned, remaining).map_err(Failure::Denied)?;
         let request = build_request(&client, &state).map_err(Failure::Denied)?;
         let mut response = tokio::select! {
             biased;
@@ -904,8 +1081,22 @@ async fn run_egress(
                 }
             };
             drop(response);
-            state = plan_redirect(&state, status, &location, &input.endpoints, &forbidden)
-                .map_err(Failure::Denied)?;
+            let next_state =
+                plan_redirect(&state, status, &location, &input.endpoints, &forbidden)
+                    .map_err(Failure::Denied)?;
+            let _ = validate_egress_url(
+                next_state.target.url.as_str(),
+                &next_state.method,
+                &authorized_endpoints,
+                &forbidden,
+            )
+            .map_err(|_| {
+                Failure::Denied(EgressError::new(
+                    EgressErrorCode::RedirectBlocked,
+                    "redirect target is not authorized in native permission ledger",
+                ))
+            })?;
+            state = next_state;
             redirects += 1;
             continue;
         }
@@ -1436,13 +1627,218 @@ mod tests {
         let limiter = EgressLimiter::new();
         let mut permits = Vec::new();
         for _ in 0..4 {
-            permits.push(limiter.try_acquire("app").unwrap());
+            permits.push(limiter.try_acquire("slug:app").unwrap());
         }
-        let error = limiter.try_acquire("app").err().unwrap();
+        let error = limiter.try_acquire("slug:app").err().unwrap();
         assert_eq!(error.code, EgressErrorCode::RateLimited);
-        let other = limiter.try_acquire("other").unwrap();
+        let other = limiter.try_acquire("slug:other").unwrap();
         permits.pop();
-        assert!(limiter.try_acquire("app").is_ok());
+        assert!(limiter.try_acquire("slug:app").is_ok());
         drop(other);
+    }
+
+    #[test]
+    fn global_concurrency_limit_caps_total_inflight_across_apps() {
+        let limiter = EgressLimiter::new();
+        let mut permits = Vec::new();
+        for idx in 0..MAX_GLOBAL_CONCURRENCY {
+            let key = format!("slug:app-{idx}");
+            permits.push(limiter.try_acquire(&key).unwrap());
+        }
+        let error = limiter.try_acquire("slug:overflow").err().unwrap();
+        assert_eq!(error.code, EgressErrorCode::RateLimited);
+        permits.pop();
+        assert!(limiter.try_acquire("slug:overflow").is_ok());
+    }
+
+    #[test]
+    fn remaining_timeout_fails_once_outer_deadline_expires() {
+        let expired = tokio::time::Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let err = remaining_timeout(expired).unwrap_err();
+        assert_eq!(err.code, EgressErrorCode::Timeout);
+
+        let future = tokio::time::Instant::now() + Duration::from_millis(500);
+        let rem = remaining_timeout(future).unwrap();
+        assert!(rem > Duration::ZERO && rem <= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn ledger_endpoint_validation_blocks_forged_or_broadened_endpoints() {
+        let authorized = vec![endpoint(
+            "api",
+            "https://api.vendor.test",
+            &["/v1"],
+            &["GET", "POST"],
+        )];
+        let blocked_hosts = forbidden();
+
+        // Exact match and narrower subpath/method subsets are allowed.
+        assert!(validate_endpoints_against_ledger(&authorized, &authorized, &blocked_hosts).is_ok());
+        let narrowed = vec![endpoint(
+            "api",
+            "https://api.vendor.test",
+            &["/v1/items"],
+            &["GET"],
+        )];
+        assert!(validate_endpoints_against_ledger(&narrowed, &authorized, &blocked_hosts).is_ok());
+
+        // Broadened origin, method, or path must be rejected.
+        let forged_origin = vec![endpoint("evil", "https://evil.vendor.test", &["/v1"], &["GET"])];
+        assert_eq!(
+            validate_endpoints_against_ledger(&forged_origin, &authorized, &blocked_hosts)
+                .unwrap_err()
+                .code,
+            EgressErrorCode::NotDeclared
+        );
+        let broadened_method = vec![endpoint(
+            "api",
+            "https://api.vendor.test",
+            &["/v1"],
+            &["GET", "DELETE"],
+        )];
+        assert_eq!(
+            validate_endpoints_against_ledger(&broadened_method, &authorized, &blocked_hosts)
+                .unwrap_err()
+                .code,
+            EgressErrorCode::NotDeclared
+        );
+        let broadened_path = vec![endpoint("api", "https://api.vendor.test", &["/"], &["GET"])];
+        assert_eq!(
+            validate_endpoints_against_ledger(&broadened_path, &authorized, &blocked_hosts)
+                .unwrap_err()
+                .code,
+            EgressErrorCode::NotDeclared
+        );
+        assert_eq!(
+            validate_endpoints_against_ledger(&[], &authorized, &blocked_hosts)
+                .unwrap_err()
+                .code,
+            EgressErrorCode::NotDeclared
+        );
+    }
+
+    struct EgressTestOs {
+        dir: PathBuf,
+        written: Mutex<HashMap<String, String>>,
+    }
+
+    impl Drop for EgressTestOs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Platform for EgressTestOs {
+        fn path(&self) -> PathBuf {
+            self.dir.clone()
+        }
+        fn read(&self, key: &str) -> Res<Option<String>> {
+            Ok(self.written.lock().unwrap().get(key).cloned())
+        }
+        fn write(&self, key: &str, value: Option<&str>) -> Res<()> {
+            if let Some(value) = value {
+                self.written
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_owned(), value.to_owned());
+            } else {
+                self.written.lock().unwrap().remove(key);
+            }
+            Ok(())
+        }
+        fn confirm(&self, _message: &str) -> bool {
+            false
+        }
+        fn launch(&self, _url: &str, _on_exit: Arc<tokio::sync::Notify>) -> Res<()> {
+            Err(DENY)
+        }
+        fn repo(
+            &self,
+            _g: u64,
+            _profile: &Profile,
+            _url: &str,
+            _headers: Vec<CustomHeader>,
+            _ticket: Option<&str>,
+        ) -> Res<()> {
+            Ok(())
+        }
+        fn post(&self, _packet: Value, _generation: u64) {}
+    }
+
+    #[tokio::test]
+    async fn miniapp_egress_rejects_ungranted_and_mismatched_native_ledger_entries() {
+        let os = Arc::new(EgressTestOs {
+            dir: std::env::temp_dir().join(random().unwrap()),
+            written: Mutex::new(HashMap::new()),
+        });
+        let host = Host::new(os).unwrap();
+        let profile: Profile = parse(json!({
+            "instanceId": "one",
+            "displayName": "One",
+            "services": {
+                "platformOrigin": "https://app.example.test",
+                "gitOrigin": "https://git.example.test",
+                "authOrigin": "https://auth.example.test"
+            },
+            "oidcIssuerUrl": "https://sso.example.test/",
+            "catalogRootPublicKeys": []
+        }))
+        .unwrap();
+        host.update(1, profile, "profile_updated").unwrap();
+        {
+            let mut state = host.lock();
+            state.generation = 7;
+            state.issued = true;
+            state.session = Some(Session {
+                user: "member".into(),
+                epoch: "0".into(),
+                token: "test-canary".into(),
+            });
+        }
+
+        let input: EgressRequestInput = serde_json::from_value(json!({
+            "expectedGeneration": 7,
+            "appSlug": "demo-app",
+            "url": "https://api.vendor.test/v1/items",
+            "method": "GET",
+            "endpoints": [{
+                "id": "api",
+                "origin": "https://api.vendor.test",
+                "paths": ["/v1"],
+                "methods": ["GET"]
+            }]
+        }))
+        .unwrap();
+
+        // Without a native ledger grant, egress is blocked.
+        let denied = host.miniapp_egress(7, input.clone()).await.unwrap();
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["code"], "NET_BLOCKED");
+
+        // Grant a narrower policy in the native ledger, then attempt a forged endpoint.
+        host.set_device_permission(
+            7,
+            serde_json::from_value(json!({
+                "expectedGeneration": 7,
+                "appKey": "slug:demo-app",
+                "permission": "net.egress",
+                "state": "granted",
+                "policySnapshot": {
+                    "endpoints": [{
+                        "id": "other",
+                        "origin": "https://other.vendor.test",
+                        "paths": ["/v1"],
+                        "methods": ["GET"]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mismatched = host.miniapp_egress(7, input).await.unwrap();
+        assert_eq!(mismatched["ok"], false);
+        assert_eq!(mismatched["code"], "NET_NOT_DECLARED");
     }
 }
