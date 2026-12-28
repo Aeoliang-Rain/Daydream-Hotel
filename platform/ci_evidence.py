@@ -173,7 +173,8 @@ def expected_files(stem):
         return {f"{p}-win-x64-{v}.{ext}" for p in products for v in VERSIONS
                 for ext in ("exe", "msi")}
     require(stem == "platform-candidates", "Unrecognized package group")
-    names = {"daydream-sdk-0.5.1.tgz", "daydream-guest-0.5.1.zip", "runtime-dependencies.txt",
+    names = {"daydream-sdk-0.5.1.tgz", "daydream-guest-0.5.1.zip", "daydream-guest-0.5.1.json",
+             "runtime-dependencies.txt",
              "daydream-deploy-linux-0.3.1-candidate.tar.gz",
              "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz",
              "daydream-studio-rust-windows-x64-0.5.1.zip"}
