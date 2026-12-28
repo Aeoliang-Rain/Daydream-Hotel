@@ -2,7 +2,7 @@
 
 白日梦酒店是一个可自托管的跨平台小程序平台。这里把小程序称为「梦境」。旅者可以在同一家酒店里读书、写笔记、听音频，造梦者可以开发和发布梦境，管理员负责运营自己的酒店实例。
 
-[下载 0.3.1-preview](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases/tag/0.3.1-preview) · [开发梦境](platform/sdk/README.md) · [自建酒店](platform/README.md) · [参与贡献](CONTRIBUTING.md) · [文档导航](docs/README.md)
+[下载 0.3.1-preview](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases/tag/0.3.1-preview) · [开发梦境](platform/sdk/README.md) · [自建酒店](platform/compose/README.md) · [参与贡献](CONTRIBUTING.md) · [文档导航](docs/README.md)
 
 > 当前公开预览为 **0.3.1-preview**。**0.3.1** 是稳定通道的候选版本。两个通道均供隔离测试，尚未批准用于生产安装。下载前请查看[版本与发布说明](docs/releases.md)。
 
@@ -30,7 +30,16 @@
 
 ## 自建测试酒店
 
-先读[现行平台说明](platform/README.md)，准备独立的 PostgreSQL 17 测试库、酒店服务、身份网关和所需产品的客户端后端。按[身份与登录](platform/identity.md)配置各自的访问入口，再核对[附件存储](platform/storage.md)和[验收范围](platform/acceptance.md)。如需启用云端私有资源自动同步，请查阅身份网关文档中的同步密钥配置。协议 5 的 MLS 会话机制详见[平台说明](platform/README.md#031-标准-mlsrfc-9420控制面)。
+默认使用 [Docker Compose](platform/compose/README.md) 部署。准备 Python 3.11 以上和支持 Linux 容器的 Docker，在仓库根目录运行以下命令。仅在新建隔离测试酒店时执行第二行初始化。
+
+```sh
+python -I -B platform/compose/prepare.py --download-preview --candidate
+docker compose run --rm --no-deps init
+docker compose up -d --wait --wait-timeout 180
+python -I -B platform/compose/verify.py
+```
+
+按[第一次登录](platform/compose/README.md#第一次登录)核对本机证书，开通首名管理员并在 24 小时内保管初始口令。已有实例也可继续使用 [Linux 原生部署与回退](platform/transfer/deploy/README.md)。两条路径的候选包均仅供隔离测试。请核对[身份与登录](platform/identity.md)、[附件存储](platform/storage.md)和[验收范围](platform/acceptance.md)。如需启用云端私有资源自动同步，请查阅身份网关文档中的同步密钥配置。协议 5 的 MLS 会话机制详见[平台说明](platform/README.md#031-标准-mlsrfc-9420控制面)。
 
 ## 修改平台界面
 
@@ -45,7 +54,7 @@ pnpm dev
 
 ## 现行工程与旧版兼容
 
-现行实现位于 [platform](platform/README.md) 和 [apps/web/v2](apps/web/v2)。旧版的 [Web 宿主](apps/web/src)、[API](apps/api)、[小程序工具链](docs/03-miniapp-developer-guide.md)与[部署说明](docs/deployment.md)保留用于兼容回归和历史查阅。根目录的 `pnpm build` 走旧版兼容路径，`pnpm build:release` 默认关闭。旧版 Compose 基础服务使用显式的 `legacy-compatibility` 配置，Forge 组件另有开关。
+现行实现位于 [platform](platform/README.md) 和 [apps/web/v2](apps/web/v2)。旧版的 [Web 宿主](apps/web/src)、[API](apps/api)、[小程序工具链](docs/03-miniapp-developer-guide.md)与[部署说明](docs/deployment.md)保留用于兼容回归和历史查阅。根目录的 `pnpm build` 走旧版兼容路径，`pnpm build:release` 默认关闭。旧版 `docker-compose.legacy.yml` 和 `docker-compose.dev.yml` 的基础服务使用显式的 `legacy-compatibility` 配置，Forge 组件另有开关。
 
 ## 源码与许可
 

@@ -186,7 +186,7 @@ export function verifyBases(dir, platform) {
     }
     bases[name] = { config, configDigest: digest(bytes) };
   }
-  const compose = readFileSync("docker-compose.yml", "utf8");
+  const compose = readFileSync("docker-compose.legacy.yml", "utf8");
   const verifier = compose.split("  rauthy-revocation-verifier:\n").at(1)?.split("\nnetworks:")[0];
   assert(
     verifier?.includes("image: daydream-hotel-api:") &&

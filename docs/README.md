@@ -31,7 +31,7 @@
 
 ## 运维与恢复
 
-- **搭建隔离实例**时，先按[平台说明](../platform/README.md)准备服务，再核对 [Linux 部署与回退](../platform/transfer/deploy/README.md)、[身份接入](../platform/identity.md)与[附件存储](../platform/storage.md)。
+- **搭建隔离实例**时，默认使用 [Docker Compose](../platform/compose/README.md)，或选择 [Linux 原生部署与回退](../platform/transfer/deploy/README.md)。另请核对[身份接入](../platform/identity.md)与[附件存储](../platform/storage.md)。
 - **调整权限与用量**时，在[策略与额度](../platform/src/control/README.md)中区分酒店级和梦境级设置。通知的[梦境接入](../platform/sdk/push.md)与[服务端部署](../platform/src/push/README.md)各有验收步骤。
 
 | 需要保留或恢复的内容 | 对应流程 |

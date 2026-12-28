@@ -1,0 +1,243 @@
+# Current platform. First install: platform/compose/README.md
+name: daydream
+x-safe: &safe
+  platform: linux/amd64
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  read_only: true
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
+  pids_limit: 128
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+x-app: &app
+  <<: *safe
+  image: ${DDH_IMAGE:-daydream-local/backend:0.3.1-preview-4562c99f25bd7121}
+  pull_policy: never
+  restart: unless-stopped
+
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  start_period: 15s
+  retries: 6
+
+x-postgres: &postgres postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+x-client: &client
+  <<: *app
+  network_mode: service:edge
+  depends_on:
+    identity: { condition: service_healthy }
+    hotel: { condition: service_healthy }
+
+services:
+  init:
+    <<: *app
+    profiles: [setup]
+    command: [init]
+    restart: "no"
+    user: "0:0"
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    network_mode: none
+    environment:
+      DDH_DOMAIN: ${DDH_DOMAIN:-localhost}
+      PORT_TRAVELER: ${DDH_TRAVELER_PORT:-18443}
+      PORT_STUDIO: ${DDH_STUDIO_PORT:-18444}
+      PORT_ADMIN: ${DDH_ADMIN_PORT:-18445}
+      PORT_AUTH: ${DDH_AUTH_PORT:-18446}
+    volumes:
+      - edge:/install/edge
+      - hotel:/install/hotel
+      - builder:/install/builder
+      - identity:/install/identity
+      - traveler:/install/traveler
+      - studio:/install/studio
+      - admin:/install/admin
+      - files:/install/files
+      - compile:/install/compile
+      - auth:/install/auth
+      - authdata:/install/authdata
+      - pgdata:/install/pgdata
+      - pgkeys:/install/pgkeys
+      - grants:/install/grants
+
+  # Explicit terminal-only maintenance command. No access to hotel credentials.
+  auth-password:
+    <<: *app
+    profiles: [maintenance]
+    command: [auth-password]
+    restart: "no"
+    network_mode: none
+    user: "10001:10001"
+    volumes: [auth:/config:ro]
+    logging: { driver: none }
+
+  # The only published ports are TLS. Rust and its private dependencies
+  # keep their original loopback checks inside this network namespace.
+  edge:
+    <<: *safe
+    image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+    entrypoint: [nginx, -c, /run/edge/nginx.conf, -g, "daemon off;"]
+    user: "101:101"
+    restart: unless-stopped
+    volumes: [edge:/run/edge:ro]
+    ports:
+      - "127.0.0.1:${DDH_TRAVELER_PORT:-18443}:8443"
+      - "127.0.0.1:${DDH_STUDIO_PORT:-18444}:8444"
+      - "127.0.0.1:${DDH_ADMIN_PORT:-18445}:8445"
+      - "127.0.0.1:${DDH_AUTH_PORT:-18446}:8446"
+    healthcheck:
+      <<: *health
+      test: [CMD, nginx, -t, -c, /run/edge/nginx.conf]
+
+  postgres:
+    <<: *safe
+    image: *postgres
+    network_mode: service:edge
+    user: "70:70"
+    restart: unless-stopped
+    shm_size: 128m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=70,gid=70
+    environment:
+      PGDATA: /var/lib/postgresql/data/cluster
+      POSTGRES_PASSWORD_FILE: /docker-entrypoint-initdb.d/root
+      POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=scram-sha-256"
+    volumes:
+      - pgkeys:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+      - ./platform/compose/first-operator.sh:/first-operator.sh:ro
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -s /docker-entrypoint-initdb.d/root
+        if [ ! -s "$$PGDATA/PG_VERSION" ]; then
+          test -s /var/lib/postgresql/data/new-install
+          mv /var/lib/postgresql/data/new-install /var/lib/postgresql/data/instance
+        fi
+        exec docker-entrypoint.sh postgres -c listen_addresses=127.0.0.1 -c log_statement=none
+    healthcheck:
+      <<: *health
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+
+  rauthy:
+    <<: *safe
+    image: ghcr.io/sebadob/rauthy:0.38.3@sha256:f49977b946078400e6e112cfea020d4d242b8fa6f99661dd7e9eef63cf36f69d
+    network_mode: service:edge
+    user: "10001:10001"
+    working_dir: /config
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes: [auth:/config:ro, authdata:/config/data]
+
+  hotel:
+    <<: *app
+    network_mode: service:edge
+    depends_on:
+      postgres: { condition: service_healthy }
+    command: [hotel]
+    user: "11001:11001"
+    volumes: [hotel:/run/role:ro, files:/files]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, hotel]
+
+  grants:
+    <<: *safe
+    image: *postgres
+    network_mode: service:edge
+    depends_on:
+      hotel: { condition: service_healthy }
+    user: "11008:11008"
+    environment:
+      PGPASSFILE: /run/role/pgpass
+    entrypoint: [psql, -X, -w, -h, 127.0.0.1, -U, daydream, -d, daydream, -v, ON_ERROR_STOP=1, "-1", -f, /builder-role.sql]
+    volumes:
+      - grants:/run/role:ro
+      - ./platform/builder-role.sql:/builder-role.sql:ro
+
+  compiler:
+    <<: *app
+    command: [compiler]
+    network_mode: none
+    user: "11007:11003"
+    mem_limit: 384m
+    cpus: 1.0
+    volumes: [compile:/compile]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, compiler]
+
+  builder:
+    <<: *app
+    command: [builder]
+    network_mode: service:edge
+    depends_on:
+      grants: { condition: service_completed_successfully }
+      compiler: { condition: service_healthy }
+    user: "11003:11003"
+    volumes: [builder:/run/role:ro, compile:/compile:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, builder]
+
+  identity:
+    <<: *app
+    network_mode: service:edge
+    depends_on:
+      hotel: { condition: service_healthy }
+      rauthy: { condition: service_started }
+    user: "11002:11002"
+    command: [identity]
+    volumes: [identity:/run/role:ro]
+    healthcheck:
+      <<: *health
+      start_period: 60s
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, identity]
+
+  traveler:
+    <<: *client
+    user: "11004:11004"
+    command: [traveler]
+    volumes: [traveler:/run/role:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, traveler]
+
+  studio:
+    <<: *client
+    user: "11005:11005"
+    command: [studio]
+    volumes: [studio:/run/role:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, studio]
+
+  admin:
+    <<: *client
+    user: "11006:11006"
+    command: [admin]
+    volumes: [admin:/run/role:ro]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -I, -B, /opt/runtime.py, check, admin]
+
+volumes:
+  edge: {}
+  hotel: {}
+  builder: {}
+  identity: {}
+  traveler: {}
+  studio: {}
+  admin: {}
+  files: {}
+  compile: {}
+  auth: {}
+  authdata: {}
+  pgdata: {}
+  pgkeys: {}
+  grants: {}

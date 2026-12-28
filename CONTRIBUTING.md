@@ -10,7 +10,8 @@
 | --- | --- |
 | 开发自己的梦境 | [现行 SDK](platform/sdk/README.md) 和[教学示例](platform/examples/README.md) |
 | 修改旅者、造梦空间或后台 | [三款产品的 Web 界面](apps/web/v2)、[多端调试](apps/web/v2/EnvironmentPreview.md)和[交互规范](docs/01-ui-design-system.md) |
-| 修改酒店、客户端后端或身份服务 | [测试环境](platform/README.md)、[身份网关](platform/identity.md)和[验收范围](platform/acceptance.md) |
+| 修改酒店、客户端后端或身份服务 | [Compose 测试酒店](platform/compose/README.md)、[源码联调](platform/README.md)、[身份网关](platform/identity.md)和[验收范围](platform/acceptance.md) |
+| 修改容器部署 | 运行 `python -I -B platform/compose/test_prepare.py` 和 `node scripts/test-entrypoints.mjs`，再用空卷搭建、验证并保留卷重启，参见 [Compose 指南](platform/compose/README.md) |
 | 维护文档或发布工具 | [文档导航](docs/README.md)、[版本规则](platform/versions.md)和[发布流程](docs/releases.md) |
 | 复现旧版问题 | [旧版架构](docs/00-architecture-and-tech-stack.md)和下文的兼容回归 |
 

@@ -233,13 +233,13 @@ try {
     "THIRD-PARTY-NOTICES.txt",
     "deploy/images.lock.json",
     ".env.example",
-    "docker-compose.yml",
     "deploy/nginx/daydream-gateway.conf.template",
     "scripts/render-nginx-conf.mjs",
     "scripts/preflight.mjs",
     "docs/deployment.md",
   ])
     cpSync(f, join(stage, f));
+  cpSync("docker-compose.legacy.yml", join(stage, "docker-compose.yml"));
   cpSync("deploy/rauthy", join(stage, "deploy/rauthy"), { recursive: true });
   writeFileSync(join(stage, "identity-files.json"), JSON.stringify(identityFiles(stage), null, 2));
   cpSync("dist-plugins", join(stage, "plugins-init"), { recursive: true });

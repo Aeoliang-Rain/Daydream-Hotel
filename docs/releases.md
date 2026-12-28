@@ -2,7 +2,7 @@
 
 当前公开预览版为 [0.3.1-preview](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases/tag/0.3.1-preview)，对应提交 `760d57cd20118f0cdfd21dab069ea305133937380122ce16947cb1cc680ba34e`。原有 21 件附件仍从该页面下载，其中包含 20 件文件和 `SHA256SUMS`。该清单 SHA-256 为 `4562c99f25bd7121c45f3ad9ea89472a5a299e936e10968ea69467f454a4d5c8`。先比对清单的摘要，再核对下载文件。
 
-本版适用于隔离测试酒店、测试账号和可丢弃的数据。Linux 后端与 Web 配套部署。Windows 每个产品在 EXE 和 MSI 中选择一种，并核对文件摘要。Android 安装前核对旅者或后台的包名、版本码和预览通道证书。具体说明见已有附件 `README-0.3.1-preview.md`。
+本版适用于隔离测试酒店、测试账号和可丢弃的数据。Linux 后端与 Web 配套部署，默认使用 [Docker Compose](../platform/compose/README.md)，也支持 [Linux 原生部署](../platform/transfer/deploy/README.md)。Windows 每个产品在 EXE 和 MSI 中选择一种，并核对文件摘要。Android 安装前核对旅者或后台的包名、版本码和预览通道证书。具体说明见已有附件 `README-0.3.1-preview.md`。
 
 ## 渠道与版本
 

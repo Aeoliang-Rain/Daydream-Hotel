@@ -107,7 +107,7 @@ def main(tmp):
     for asset in ("init.sh", "config.toml", "bootstrap.mjs", "verifier.mjs",
                   "init-verifier.sql", "password-guard.mjs"):
         assert (Path("deploy/rauthy") / asset).is_file()
-    for compose in ("docker-compose.yml", "docker-compose.dev.yml"):
+    for compose in ("docker-compose.legacy.yml", "docker-compose.dev.yml"):
         services = json.loads(subprocess.check_output([
             "node", "--input-type=module", "-e",
             'import {parse} from "yaml";import {readFileSync} from "node:fs";'

@@ -9,7 +9,7 @@
 | 旅者、造梦者、管理员 | [选择和升级原生客户端](#native-candidates) | [切换账号](#web-sessions-and-account-switching) · [窗口与快捷方式](#宿主窗口和快捷方式) |
 | 梦境开发者 | [创建、检查和打包项目](#可执行项目与-sdk-051) | [音频示例](#独立构建云海随身听) · [离线示例](#离线运行窗边便笺) · [构建与签名](#independent-dream-builder-and-signed-packages) |
 | 客户端与宿主开发者 | [组件分工](#scope) · [权限和容量](#sdk-051-access-and-live-record-budgets) | [真实界面调试](#live-ui-with-a-test-hotel) · [协议 5 隐私确认](#协议-5-的隐私确认) |
-| 实例维护者 | [部署和升级](#部署升级与回退) · [配置测试实例](#test-configuration) | [恢复与验收边界](#verification-and-limits) |
+| 实例维护者 | [Docker Compose](compose/README.md) · [原生部署](#部署升级与回退) · [配置测试实例](#test-configuration) | [恢复与验收边界](#verification-and-limits) |
 | 贡献者与测试人员 | [从源码构建](#从源码构建) · [本地预览](#preview-with-test-identities) | [分层复验](#verification-and-limits) · [旧书库兼容](#协议-4-书库的加密会话与附件验收范围) |
 
 ## 在哪里找文件
@@ -44,6 +44,8 @@ The identity gateway serves its own isolated login, registration and recovery UI
 Windows and Android native clients can use an account-specific proxy, routing headers and cookies even when the identity origin is unreachable from an ordinary browser. Set `NATIVE_IDENTITY_TRANSPORT=tunnel` on the product service and configure the identity service certificate as described in `identity.md`. Web and external authentication require a reachable trusted origin. Android internal authentication uses a separate non-exported process with its own WebView profile. The tunnel requires WebView proxy override support. The gateway accepts TLS inside the verified login session. No generic proxy or additional local login page is required. See `native-tunnel.conf` for a native test entry.
 
 ## 部署、升级与回退
+
+默认使用仓库根目录的 [Docker Compose 部署](compose/README.md)，在本机回环开放三款网站及独立登录入口。以下步骤适用于保留的 **Linux 原生部署**。
 
 1. **先选渠道。** 在 Linux x86_64 上使用 Python 3.11 及以上和 PostgreSQL 17。后端包 `daydream-linux-x64-{development,stable}-0.3.1-candidate.tar.gz` 二选一。独立网站默认关闭，需要时另取对应产品的 Web 包，`development` 配 `0.3.1-preview`，`stable` 配 `0.3.1`。
 2. **核验后暂存。** 独立核对 `SHA256SUMS` 的可信摘要和部署工具包 `daydream-deploy-linux-0.3.1-candidate.tar.gz`。按工具包 `README.md` 使用 `release.py` 的 `stage`、`verify`、`activate` 与 `run`。候选包暂存和切换都需要 `--candidate`。`stage` 只展开和核验。

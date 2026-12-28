@@ -1,0 +1,39 @@
+# Optional, only for projects provisioned with this overlay. No public Git port.
+services:
+  init:
+    environment:
+      DDH_FORGEJO: "1"
+    volumes:
+      - forge:/install/forge
+
+  forgejo:
+    image: code.forgejo.org/forgejo/forgejo:15.0.13@sha256:a05953aea0bb35ddd226309964ce06adf8d2eaba0efe31f3583a0c1eed483a48
+    platform: linux/amd64
+    network_mode: service:edge
+    depends_on:
+      postgres: { condition: service_healthy }
+    entrypoint: [/usr/local/bin/forgejo, web, --work-path, /data, --config, /data/app.ini]
+    command: []
+    user: "1000:1000"
+    environment:
+      HOME: /data
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=64m,mode=1777"]
+    volumes: [forge:/data]
+    pids_limit: 160
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:3000/api/healthz]
+      interval: 10s
+      start_period: 30s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  forge: {}
