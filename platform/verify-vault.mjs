@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { createHash, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 // Exercise the real authenticated hotel route with a short-lived test signer.
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);

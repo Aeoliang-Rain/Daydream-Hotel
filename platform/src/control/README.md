@@ -36,4 +36,4 @@
 
 ## 复验
 
-`verify-policy.mjs` 覆盖跨层冲突、角色继承、批量保存、委派、审批、并发、订阅撤权和代次。`verify-storage.mjs` 覆盖上传时收紧与预留回收。`verify-functions.mjs` 用受控 TLS 端点验证付费外发前撤权退款和外发后结果不明的对账流程。三项由非预览验证入口加载。
+`platform/checks/verify-policy.mjs` 覆盖跨层冲突、角色继承、批量保存、委派、审批、并发、订阅撤权和代次。`verify-storage.mjs` 覆盖上传时收紧与预留回收。`verify-functions.mjs` 用受控 TLS 端点验证付费外发前撤权退款和外发后结果不明的对账流程。三项由非预览验证入口加载。

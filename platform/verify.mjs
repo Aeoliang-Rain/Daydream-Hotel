@@ -15,10 +15,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
-import { exerciseFiles } from "./check-files.mjs";
+import { exerciseFiles } from "./checks/check-files.mjs";
 import { testPort } from "./transfer/test-port.mjs";
 import { agreement, readyAccounts, verifyLegal, verifyRights } from "./verify-legal.mjs";
-import { fixtureSource, sourceFixture } from "./verify-source.mjs";
+import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl));
 const root = mkdtempSync(join(tmpdir(), "ddh-it-"));
@@ -257,7 +257,7 @@ async function runSuite() {
   if (!preview) {
     const { prepareConnectors } = await import("./verify-functions.mjs");
     if (process.argv[3] === "--test-push-adapters") {
-      const { testGateway } = await import("./verify-push.mjs");
+      const { testGateway } = await import("./checks/verify-push.mjs");
       pushGateway = testGateway();
     }
     connectors = await prepareConnectors(root, pushGateway?.handle);
@@ -353,7 +353,7 @@ async function runSuite() {
   await rpc("review", { dream, score: 4, text: "好" });
   assert.equal((await rpc("reviews", { dream }))[0].score, 4);
   if (!preview) {
-    const { verifyListing } = await import("./verify-listing.mjs");
+    const { verifyListing } = await import("./checks/verify-listing.mjs");
     await verifyListing({ rpc, db, dream });
   }
   const data = {
@@ -375,7 +375,7 @@ async function runSuite() {
   assert.equal(health.protocolVersion, 5);
   assert.equal((await rpc("me")).version, "0.3.1");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [5, 4]);
-  const { verifyProtocol } = await import("./verify-protocol.mjs");
+  const { verifyProtocol } = await import("./checks/verify-protocol.mjs");
   await verifyProtocol({ rpc, db, hotel, data });
   await rpc("open", { ...data, hostSdkVersion: 4 }, "traveler", 400);
   await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 4, manifestVersion: 1 });
@@ -384,7 +384,7 @@ async function runSuite() {
   assert.deepEqual((await rpc("open", data)).result, manifest);
   assert.equal((await rpc("catalog"))[0].online, 1);
   if (load) {
-    const { verifyLoad } = await import("./verify-load.mjs");
+    const { verifyLoad } = await import("./checks/verify-load.mjs");
     await verifyLoad({ tier: process.argv[4], db, rpc, root, data, pid: children[0].pid });
     return;
   }
@@ -512,7 +512,7 @@ async function runSuite() {
   }
 
   if (!preview) {
-    const { verifyRooms } = await import("./check-sealed.mjs");
+    const { verifyRooms } = await import("./checks/check-sealed.mjs");
     await verifyRooms({ rpc, db, instance, data });
   }
   const r = await rpc("write", data);
@@ -665,19 +665,19 @@ async function runSuite() {
   if (!preview) {
     const { verifyRecords } = await import("./verify-records.mjs");
     await verifyRecords({ rpc, db, builder, instance });
-    const { verifyPolicy } = await import("./verify-policy.mjs");
+    const { verifyPolicy } = await import("./checks/verify-policy.mjs");
     await verifyPolicy({ rpc, db, builder, instance });
     const { verifyNetwork } = await import("./verify-network.mjs");
     await verifyNetwork({ rpc, db, builder, instance });
-    const { verifyPush } = await import("./verify-push.mjs");
+    const { verifyPush } = await import("./checks/verify-push.mjs");
     await verifyPush({ rpc, db, builder, instance, pushGateway });
-    const { verifyClipboard } = await import("./verify-clipboard.mjs");
+    const { verifyClipboard } = await import("./checks/verify-clipboard.mjs");
     await verifyClipboard({ rpc, db, builder, instance });
-    const { verifyLocation } = await import("./verify-location.mjs");
+    const { verifyLocation } = await import("./checks/verify-location.mjs");
     await verifyLocation({ rpc, db, builder, instance });
     const { verifyBackground } = await import("./verify-background.mjs");
     await verifyBackground({ rpc, db, builder, instance });
-    const { verifyCapture } = await import("./verify-capture.mjs");
+    const { verifyCapture } = await import("./checks/verify-capture.mjs");
     await verifyCapture({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
     await verifyFunctions({ rpc, db, builder, instance, connectors });
@@ -687,7 +687,7 @@ async function runSuite() {
     await verifySessions({ rpc, db, builder, instance });
     const { verifyMatrix } = await import("./verify-sdk-matrix.mjs");
     await verifyMatrix({ rpc, db, hotel, keys, builder, instance });
-    const { verifyDelegation } = await import("./verify-delegation.mjs");
+    const { verifyDelegation } = await import("./checks/verify-delegation.mjs");
     await verifyDelegation({ rpc, db, builder, instance });
     const { verifyVault } = await import("./verify-vault.mjs");
     await verifyVault({ rpc, db, builder, instance });
@@ -819,7 +819,7 @@ async function runSuite() {
     await rpc("grant", { dream, cap: "open" });
     assert.deepEqual((await rpc("open", ctx)).result, pkg);
     assert.equal((await rpc("check", ctx)).state, "CURRENT");
-    const { verifyProgramHold } = await import("./verify-protocol.mjs");
+    const { verifyProgramHold } = await import("./checks/verify-protocol.mjs");
     await verifyProgramHold({ rpc, ctx, db });
     await rpc("read", ctx, "traveler", 403);
     await rpc("write", ctx, "traveler", 403);
@@ -988,7 +988,7 @@ async function runSuite() {
         body: JSON.stringify(data),
       });
     }
-    const { verifyEditions } = await import("./verify-editions.mjs");
+    const { verifyEditions } = await import("./checks/verify-editions.mjs");
     // Independent temporary browser for the slow version listener. Do not add
     // this login to Alice's browser or reuse it in the account-switch tests.
     const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
@@ -1015,7 +1015,7 @@ async function runSuite() {
     } finally {
       assert.equal((await send("logout", slowSession, slowActor.context, {})).status, 200);
     }
-    const { verifyPushStream } = await import("./verify-push.mjs");
+    const { verifyPushStream } = await import("./checks/verify-push.mjs");
     await verifyPushStream({ db, alice, session, send });
     const list = async (sid) => (await send("accounts", sid, "", { action: "list" })).json();
     const paused = await send("accounts", session, alice.context, { action: "add" });

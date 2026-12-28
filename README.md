@@ -1,32 +1,54 @@
-# Daydream Hotel
+# 白日梦酒店 · Daydream Hotel
 
-白日梦酒店是可自托管的跨平台创意小程序平台。现行开发与集成测试从 [`platform/README.md`](platform/README.md) 开始。软件 **0.3.1** 和预览 **0.3.1-preview** 均为隔离测试候选，尚未批准用于生产安装。
+白日梦酒店是一个可自托管的跨平台小程序平台。这里把小程序称为「梦境」。旅者可以在同一家酒店里读书、写笔记、听音频，造梦者可以开发和发布梦境，管理员负责运营自己的酒店实例。
 
-## 本地开发
+[下载 0.3.1-preview](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases/tag/0.3.1-preview) · [开发梦境](platform/sdk/README.md) · [自建酒店](platform/README.md) · [参与贡献](CONTRIBUTING.md) · [文档导航](docs/README.md)
 
-- 仅开发界面时，在仓库根目录安装依赖（`pnpm install --frozen-lockfile`）后运行 `pnpm dev`。该命令使用 [v2 的 Vite 配置](apps/web/v2/vite.config.mjs)，默认启动旅者界面的开发服务。可用 `VITE_PRODUCT` 选择 `traveler`、`studio` 或 `admin`。
-- 界面开发服务不会启动酒店、客户端后端、身份服务或数据库。需要登录或联调时，请按[平台说明](platform/README.md)准备对应的隔离环境。验证范围见[验收说明](platform/acceptance.md)，提交要求见[贡献指南](CONTRIBUTING.md)。
-- 开发梦境请参考 [SDK 0.5.1](platform/sdk/package.json) 和[教学示例](platform/examples/README.md)。SDK 包与软件独立编号。默认启用通信协议 **5** 和书库协议 **4**，清单格式为 **1**。兼容范围见[版本对照](platform/versions.md)。
-- 跨编号安装请先备份本地数据，再手动卸载旧版。历史发布保留原始安装包与校验文件。
+> 当前公开预览为 **0.3.1-preview**。**0.3.1** 是稳定通道的候选版本。两个通道均供隔离测试，尚未批准用于生产安装。下载前请查看[版本与发布说明](docs/releases.md)。
 
-## 0.3.1 核心更新
+| 产品 | 适合谁 | 可以做什么 | 客户端 |
+| --- | --- | --- | --- |
+| 白日梦酒店 · `traveler` | 旅者 | 在「梦境大厅」发现梦境，查看权限，在「我的美梦」整理收藏 | Web、Windows、Android |
+| 造梦空间 · `studio` | 造梦者 | 调试本地项目、提交构建、管理版本和上架 | Web、Windows |
+| 白日梦酒店后台 · `admin` | 酒店管理员 | 管理成员、审核梦境、配置协议和恢复点 | Web、Windows、Android |
 
-- 零权限代理边界：凡需权限的梦境请求须经梦境本地后端（`local` 层）发起，禁止 `frontend → cloud` 直连。
-- 5 项合一登录预设：账号保留方式与权限清单合为“个人 / 临时 / 无痕 / 脚本（含 AI）/ 自定义”，高风险与隐私默认关闭，本地取消原子回滚云端会话。
-- 标准端到端加密与自动同步加密：接入 RFC 9420 MLS（`mls-rs 0.58.2`）控制面与单对象同步密钥轮换，并支持可选 Argon2id 密码再加密。
+## 体验预览版
 
-## 旧版架构与兼容测试
+1. 向管理员获取测试酒店地址。浏览器用户直接打开对应的 Web 入口。安装客户端时，请从预览版下载页获取 Windows x64 的 EXE 或 MSI，或 Android ARM64 的 APK，按发布说明核对文件摘要。
+2. 以旅者身份登录，进入「梦境大厅」。如果酒店已上架「旅者手册」，打开详情查看权限，确认后即可阅读。能否离线使用取决于梦境要求和酒店策略。
+3. 升级时保持产品、通道和安装格式一致。从历史编号跨代安装前，请先备份并确认本地数据可恢复，再手动卸载旧版。见[旧编号对照](platform/versions.md#旧编号对照)。
 
-旧版工程由独立 Web 宿主、API 和 PostgreSQL 数据库组成，使用 OIDC 登录，支持关闭、受邀和公开注册。旧版小程序工具链与测试资料保留用于兼容回归。
+[登录预设](platform/identity.md)把账号保留方式和权限放在一起确认。可选个人、临时、无痕、脚本（含 AI）或自定义，高风险操作和隐私读取默认关闭。
 
-根目录 `pnpm build` 保留用于兼容回归。旧发布入口 `pnpm build:release` 默认关闭，运行时会提示查阅平台说明。旧版 Compose 基础服务仅在显式选择 `legacy-compatibility` 配置时启用，Forge 组件保留各自的显式开关。
+## 开发梦境
 
-历史资料包括[旧版架构](docs/00-architecture-and-tech-stack.md)、[旧接口与数据库](docs/02-api-and-database-spec.md)、[小程序 SDK 3.1 指南](docs/03-miniapp-developer-guide.md)、[旧版部署说明](docs/deployment.md)和[旧版运行与恢复指南](docs/operations.md)。其中的开发种子、部署参数与发布步骤仅供追溯，不能用于 0.3.1 上线。
+从[旅者手册](platform/examples/manual)看章节导航，从[随行笔记](platform/examples/notes)看本地状态与记录修订。打开造梦空间的「梦境调试」，选择示例中的 `dream.json` 和 `dream.lock.json`，查看运行结果与调试事件。
 
-## 文档和许可
+- 需要权限的请求由梦境的本地层发起，宿主按实际环境和授权逐次检查。参见[请求路径与权限](platform/acceptance.md)和[云函数示例](platform/functions.md)。
+- [SDK 快速入门](platform/sdk/README.md) · [教学示例](platform/examples/README.md) · [构建与发布](platform/builder.md)
+- 当前 SDK 为 **0.5.1**。默认支持通信协议 **5** 和书库协议 **4**，两种清单的格式版本均为 **1**。软件和 SDK 独立编号，兼容范围见[版本对照](platform/versions.md)。
 
-- [设计系统](docs/01-ui-design-system.md)、[贡献与验证](CONTRIBUTING.md)、[小程序模板许可](templates/miniapp-starter/LICENSE)
-- 平台、API、Web 使用 [AGPL-3.0-only](LICENSE)。contracts、sdk、ui、miniapp-starter 分别以各目录的 MIT 许可分发。第三方依赖保留各自声明。
-- 在运行实例打开“关于与源码”可获取当前版本对应的源码归档和摘要。
+## 自建测试酒店
 
-[公开源码仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)
+先读[现行平台说明](platform/README.md)，准备独立的 PostgreSQL 17 测试库、酒店服务、身份网关和所需产品的客户端后端。按[身份与登录](platform/identity.md)配置各自的访问入口，再核对[附件存储](platform/storage.md)和[验收范围](platform/acceptance.md)。如需启用云端私有资源自动同步，请查阅身份网关文档中的同步密钥配置。协议 5 的 MLS 会话机制详见[平台说明](platform/README.md#031-标准-mlsrfc-9420控制面)。
+
+## 修改平台界面
+
+使用 Node.js 24 和 pnpm 12.26.0，在仓库根目录运行以下命令。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+打开终端显示的本地地址。默认界面是旅者，启动前可将环境变量 `VITE_PRODUCT` 设为 `studio` 或 `admin`。该命令仅启动 [Web 界面开发服务](apps/web/v2/vite.config.mjs)。登录和联调还需上面的酒店环境。提交修改前请阅读[贡献与验证指南](CONTRIBUTING.md)。
+
+## 现行工程与旧版兼容
+
+现行实现位于 [platform](platform/README.md) 和 [apps/web/v2](apps/web/v2)。旧版的 [Web 宿主](apps/web/src)、[API](apps/api)、[小程序工具链](docs/03-miniapp-developer-guide.md)与[部署说明](docs/deployment.md)保留用于兼容回归和历史查阅。根目录的 `pnpm build` 走旧版兼容路径，`pnpm build:release` 默认关闭。旧版 Compose 基础服务使用显式的 `legacy-compatibility` 配置，Forge 组件另有开关。
+
+## 源码与许可
+
+平台、API 和 Web 按 [AGPL-3.0-only](LICENSE) 分发。现行 [TypeScript SDK](platform/sdk/LICENSE) 与 [Rust SDK](platform/sdk-rust/LICENSE)、旧版 [contracts](packages/contracts/LICENSE)、[SDK](packages/sdk/LICENSE)、[UI](packages/ui/LICENSE) 和[小程序模板](templates/miniapp-starter/LICENSE)各自采用 MIT 许可。第三方组件见[第三方声明](THIRD-PARTY-NOTICES.txt)。
+
+可从[公开仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)浏览源码，或在运行实例的「关于与源码」中获取对应版本的源码归档和摘要。

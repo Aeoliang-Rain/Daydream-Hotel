@@ -1,6 +1,6 @@
 # 自托管部署与恢复
 
-> **历史部署记录**　下文保留旧版 Web 宿主、API、镜像与恢复流程，不能作为 0.3.1 的安装或上线步骤。根目录 `pnpm build` 仅供兼容回归，旧版 Compose 的基础服务需要显式选择 `legacy-compatibility` 配置，Forge 组件保留各自开关。现行候选的隔离验证请读[平台说明](../platform/README.md)。
+> **历史部署记录**　下文保留旧版 Web 宿主、API、镜像与恢复流程，不能作为 0.3.1 的安装或上线步骤。根目录 `pnpm build` 仅供兼容回归，旧版 Compose 的基础服务需要显式选择 `legacy-compatibility` 配置，Forge 组件保留各自开关。验证 0.3.1 候选时，请查阅源码仓库中的[平台说明](../platform/README.md)和 [Linux 部署与回退](../platform/transfer/deploy/README.md)。
 
 ## 构建与来源
 

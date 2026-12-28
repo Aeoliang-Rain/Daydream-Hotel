@@ -1,23 +1,52 @@
-# 贡献与合并
+# 参与白日梦酒店开发
 
-平台维护 `dev` 和 `main` 两个常驻分支。请通过议题或补丁提交建议。唯一管理员整合到同仓 dev，经非空 PR 进入 main。插件在工作树外独立维护，根仓发布不随附插件。
+欢迎通过 [GitHub Issues](https://github.com/Aeoliang-Rain/Daydream-Hotel/issues) 反馈问题、讨论方案或提供补丁。请写明产品、版本与通道、操作系统、复现步骤、期望和实际结果。界面问题可以附脱敏截图。不要提交真实账号、实例配置、私钥或含凭据的日志。
 
-使用 SHA-256 仓和 Git 2.42 以上版本。提交构建输入前先暂存准确源码，不得包含实例配置或密钥。保持根锁不变。
+仓库长期维护 `dev` 和 `main`。管理员把补丁整合到同仓 `dev`，再通过有实际变更的 `dev → main` PR 合入。独立插件在仓库外维护，根仓发布不随附插件。
 
-## 现行平台开发与验证
+## 选择开发入口
 
-软件 0.3.1 及 0.3.1-preview 的隔离测试配置、构建和验证入口见[平台说明](platform/README.md)和[验收范围](platform/acceptance.md)。SDK 0.5.1 独立编号。协议 5 和书库协议 4 默认启用，兼容范围以[版本对照](platform/versions.md)为准。
+| 工作内容 | 从这里开始 |
+| --- | --- |
+| 开发自己的梦境 | [现行 SDK](platform/sdk/README.md) 和[教学示例](platform/examples/README.md) |
+| 修改旅者、造梦空间或后台 | [三款产品的 Web 界面](apps/web/v2)、[多端调试](apps/web/v2/EnvironmentPreview.md)和[交互规范](docs/01-ui-design-system.md) |
+| 修改酒店、客户端后端或身份服务 | [测试环境](platform/README.md)、[身份网关](platform/identity.md)和[验收范围](platform/acceptance.md) |
+| 维护文档或发布工具 | [文档导航](docs/README.md)、[版本规则](platform/versions.md)和[发布流程](docs/releases.md) |
+| 复现旧版问题 | [旧版架构](docs/00-architecture-and-tech-stack.md)和下文的兼容回归 |
 
-根目录 `pnpm dev` 仅运行 v2 界面开发服务。需要完整酒店或身份服务时，请按平台说明准备隔离环境。
+## 本地验证
 
-## 根工作区与兼容回归
+使用 Git 2.42 或更高版本和 SHA-256 格式的仓库。根工作区使用 Node.js 24 和 pnpm 12.26.0。在仓库根目录执行 `pnpm install --frozen-lockfile`，保持 `pnpm-lock.yaml` 不变。选择与修改内容对应的检查，并记录执行环境、结果和未覆盖项。
 
-以下检查保留原有贡献要求。根目录 `pnpm build` 从索引树生成对应源码，字节不同即失败。该构建用于兼容回归，不能替代现行平台的构建与验收。旧版 `pnpm build:release` 默认关闭。
+| 修改范围 | 在仓库根目录执行 |
+| --- | --- |
+| Markdown | `pnpm check:docs` 检查仓库内的相对链接和锚点。外部链接需另行核对 |
+| 预览版打包工具 | `python -I -B platform/release/test_prepare_preview.py`，详见[发布流程](docs/releases.md) |
+| Web 界面 | `pnpm dev` 启动界面，`pnpm exec tsc -p apps/web/v2` 检查类型，`pnpm --filter @daydream/web exec vitest run v2` 运行组件测试 |
+| 梦境 SDK | 先运行 `pnpm exec tsc -p platform/sdk`，再执行 `node --test platform/sdk/test.mjs platform/sdk/program.test.mjs platform/sdk/agent.test.mjs` |
+| 工作流与合并校验 | `node scripts/test-isolation-gate.mjs` |
 
-使用 Node.js 24 和 pnpm 12.26.0。配置只连回环的新建 PostgreSQL 17 测试库 `TEST_DATABASE_URL` 与空库 `STARTUP_TEST_URL`（数据库名 startup，可创建临时数据库），准备 Nginx、OpenSSL、Bash、Chrome、Edge。在 Windows 使用 Git for Windows，在其他平台可设置 CHROME_BIN 和 EDGE_BIN。测试结束回收临时数据库。
+`pnpm dev` 默认启动旅者界面的开发服务。启动前可将 `VITE_PRODUCT` 设为 `studio` 或 `admin`。登录、设备模块和完整业务流程需要[平台说明](platform/README.md)中的配套环境。涉及界面的改动请说明测试过的产品、平台、窄屏、深浅主题和键盘操作。涉及数据或权限的改动请说明兼容性、失败后的状态与恢复办法。
+
+## CI 如何运行
+
+| 事件 | 工作流和作业 | 验证对象 |
+| --- | --- | --- |
+| 推送到 `dev` | [Development](.github/workflows/dev.yml) 的 `dev` | 实际推送的提交，检查分支、工作流、依赖声明、格式和根锁文件 |
+| 手动里程碑 | [Compatibility](.github/workflows/ci.yml) 的 `milestone` 和 [Desktop](.github/workflows/desktop-ci.yml) 的 `windows`、`android` | 通过 `expected_sha` 指定的同一份 `dev` 提交，用于完整构建和验收 |
+| PR 转为可评审或重新打开 | Compatibility 的 `full` 和 Desktop 的 `windows`、`android` | GitHub 生成的测试合并提交 |
+| 合入 `main` | Compatibility 的 `release-backend` 和 Desktop | 最终合入提交，核对来源并构建候选。正式发布另按[发布流程](docs/releases.md)审批 |
+
+普通推送更新已有 PR 时，GitHub 的 `synchronize` 事件不会触发上述完整检查。提交变化后，把已有 PR 转回草稿，再标记为可评审。手动里程碑保留为验收记录，合并校验使用本次 PR 的运行。具体触发条件和取证方法见 [CI 说明](platform/ci.md)。
+
+## 兼容回归
+
+根目录 `pnpm build` 使用旧版构建链，从 Git 索引生成对应源码。先核对暂存内容与工作树，确保源码字节一致。旧版 `pnpm build:release` 默认关闭。现行平台的构建与验证由 [platform/ci.sh](platform/ci.sh) 在独立 CI 环境中执行。
+
+在完成根依赖安装后，为下列兼容套件准备 PostgreSQL 17 的两个全新回环测试库。将 `TEST_DATABASE_URL` 指向 `daydream_test`，将 `STARTUP_TEST_URL` 指向空库 `startup`，启动测试用的角色需能创建临时数据库。准备 Nginx、OpenSSL、Bash、Chrome 和 Edge。Windows 使用 Git for Windows，其他平台可设置 `CHROME_BIN` 和 `EDGE_BIN`。测试结束后回收临时数据库。
 
 ```sh
-pnpm install --frozen-lockfile
+node scripts/miniapp-cli.mjs install --all --frozen
 pnpm lint
 pnpm typecheck
 pnpm build
@@ -29,10 +58,25 @@ pnpm test:gateway
 pnpm test:browser-sandbox
 ```
 
-## 合并前核对
+## 管理员合入检查
 
-使用 deploy/github/main-branch-ruleset.json。启用前配置 EXPECTED_REPO_ID 和 BOOTSTRAP_ROOT_SHA。新建 main 时仅接受锁定仓库的同一无父根；新建 dev 时仅接受与 main 对齐或基于 main 的非空提交。之后 main 只允许 Squash，要求线程已解决、分支最新、GitHub Actions 的 full 成功。主干推送后的 PR 来源审计失败时冻结合并并查证。
+1. 按 [main 分支规则](deploy/github/main-branch-ruleset.json) 配置 `EXPECTED_REPO_ID` 和 `BOOTSTRAP_ROOT_SHA`。创建 `main` 时只接受已锁定仓库的指定无父根提交。创建 `dev` 时与 `main` 对齐，或使用基于它的非空提交。合入前确保讨论已解决、分支已更新且必需检查 `full` 成功。
+2. 在 [PR 模板](.github/pull_request_template.md) 中记录 `main`、`dev` 和 `refs/pull/<编号>/merge` 的完整 SHA。按 [CI 合入检查](platform/ci.md#合入前) 核对三次运行、四个作业和各自的尝试编号。任一引用变化都要重新核对。
+3. 从独立受审版本调用 [verifyMerge 或 mergeOnce](scripts/verify-merge.mjs)。核对唯一管理员的写权限、仓库身份、工作流文件及测试合并提交的两个父提交。无法确认写权限、自动化主体或回执来源时停止合并。
+4. 校验通过后，使用已核验的 `dev` 头提交执行一次 squash 合并。结果不明时核对 PR、`main` 和合入 SHA，避免重复发起。主干推送后的来源审计失败时暂停合并并查明原因。
+5. 合入后，将 `GITHUB_REPOSITORY` 设为受控的 `owner/repo`。在干净工作树中运行 [`pnpm branch:sync dev`](scripts/branch-sync.mjs)。该操作会核对 `origin` 读写地址、已合入的分支头和主干，并使用精确旧值租约更新远端及本地 `dev`。引用变化或租约失败时停止。
 
-管理员从独立受审版本导入 scripts/verify-merge.mjs 的 verifyMerge 或 mergeOnce。向 lock 提供可信的 repo、newRepoId、number、admin、base、head、merge、workflowId 与两项 runs（id、attempt、workflowSha）。io.get 按仓库相对 REST 路径读取当前 PR、引用、提交、人员和运行。按 Link 与总数收齐分页，返回 items、page、total、next，尾页 next 为 null。对无法核明的写权或自动化主体停用合并。io.receipt 从对应 job 的指定尝试中独立提取检出核验步骤记录，逐项对照受审工作流、当前 dev 头和临时双父合并树。两次 full 必须都为 success。只在核验通过后用 io.put 执行带 sha 的单次 squash 合并。结果不明先查 PR、主干和合入 SHA，不自动重发。
+<details>
+<summary>合并校验器的输入与回执</summary>
 
-设置 GITHUB_REPOSITORY 为受控 owner/repo。合入后在干净工作树执行 `pnpm branch:sync dev`，核对 origin 双向地址、已合入头和主干，再按精确旧值租约对齐。漂移或租约失败时停止。
+`lock` 包含 `repo`、`newRepoId`、`number`、`admin`、`base`、`head`、`merge`，以及三个不同的工作流 ID。按下表传入每次运行的 `id`、`attempt` 和 `workflowSha`。
+
+| 运行 | 工作流 ID | 作业 | workflowSha |
+| --- | --- | --- | --- |
+| `runs[0]` | `devWorkflowId` | `dev` | 本次推送的 dev 头提交 |
+| `runs[1]` | `workflowId` | `full` | 本次 PR 的测试合并提交 |
+| `desktopRuns[0]` | `desktopWorkflowId` | `windows`、`android` | 同一测试合并提交 |
+
+`io.get` 按仓库相对 REST 路径读取 PR、引用、提交、人员和运行。按分页链接和总数收齐结果，返回 `items`、`page`、`total`、`next`，最后一页的 `next` 为 `null`。`io.receipt` 从指定作业的对应尝试中独立提取检出核验记录。三次运行、四个作业均须成功。只有 `mergeOnce` 会调用 `io.put` 发出合并请求。
+
+</details>

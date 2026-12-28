@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { startCloudSession } from "./sdk/dist/privacy.js";
+import { startCloudSession } from "../sdk/dist/privacy.js";
 
 // The normal SDK runs in the same suite. Exercise the authenticated envelope
 // emitted by a restarted native profile, with neither an interactive grant nor

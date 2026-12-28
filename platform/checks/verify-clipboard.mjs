@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { clipboard, validClipboard } from "./sdk/dist/clipboard.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { clipboard, validClipboard } from "../sdk/dist/clipboard.js";
+import { signedExample } from "../verify-sessions.mjs";
 
 export async function verifyClipboard(args) {
   const { rpc, db } = args;

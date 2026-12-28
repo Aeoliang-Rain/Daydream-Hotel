@@ -1,6 +1,6 @@
 # 运行与恢复指南
 
-> **历史运维记录**　本文保留旧版 API、数据库迁移和 Compose 容器的操作背景。不要在 0.3.1 酒店上执行这些恢复命令。现行测试环境和数据恢复范围见[平台说明](../platform/README.md)和[验收范围](../platform/acceptance.md)。
+> **历史运维记录**　本文保留旧版 API、数据库迁移和 Compose 容器的操作背景。不要在 0.3.1 酒店上执行这些恢复命令。请先按[内部备份和回档](../platform/src/recovery/README.md)或[异机备份与接管](../platform/transfer/README.md)确认恢复范围，再对照[验收指标](../platform/acceptance.md)。
 
 ## 升级前
 

@@ -7,7 +7,7 @@ import { manage as creatorPolicy, developer } from "./sdk/dist/developer.js";
 import { bindHost } from "./sdk/dist/host.js";
 import { clipboard, dream, verifyProgram } from "./sdk/dist/index.js";
 import { signedExample, traveler } from "./verify-sessions.mjs";
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 
 // Built-ins have a distribution origin, never a privileged execution mode.
 // Install identical signed examples under two local IDs, as for two catalogs.

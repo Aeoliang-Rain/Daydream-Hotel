@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { verifyProgram } from "./sdk/dist/program.js";
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 export async function verifyBackground({ db, rpc, builder, instance }) {
   const slug = "bgnotes";
   const source = fixtureSource(db, slug);

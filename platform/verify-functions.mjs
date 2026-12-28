@@ -8,7 +8,7 @@ import {
   functionApproval,
 } from "./sdk/dist/functions.js";
 import { verifyProgram } from "./sdk/dist/program.js";
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";

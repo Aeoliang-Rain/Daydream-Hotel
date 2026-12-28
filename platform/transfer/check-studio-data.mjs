@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, randomBytes, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { fixtureSource } from "../verify-source.mjs";
+import { fixtureSource } from "../checks/verify-source.mjs";
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const json = (b) => Buffer.from(JSON.stringify(b));
 const sort = (v) =>

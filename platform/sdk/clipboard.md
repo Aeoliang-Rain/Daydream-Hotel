@@ -57,4 +57,4 @@ export function receive({ value }: {
 
 ## 隔离验收
 
-在仓库构建 SDK 后，平台验收入口 `platform/verify.mjs` 使用独立测试库运行 `verify-clipboard.mjs`。前端可在 `apps/web` 执行 `pnpm exec vitest run v2/ClipboardBridge.test.ts v2/ClipboardTransfer.test.ts`。两组前端测试以合成粘贴事件、内存 Blob 和模拟传输验证，不触碰操作系统剪贴板。实际宿主可用格式需在与个人数据隔离的测试设备上另验。
+在仓库构建 SDK 后，平台验收入口 `platform/verify.mjs` 使用独立测试库运行 `platform/checks/verify-clipboard.mjs`。前端可在 `apps/web` 执行 `pnpm exec vitest run v2/ClipboardBridge.test.ts v2/ClipboardTransfer.test.ts`。两组前端测试以合成粘贴事件、内存 Blob 和模拟传输验证，不触碰操作系统剪贴板。实际宿主可用格式需在与个人数据隔离的测试设备上另验。

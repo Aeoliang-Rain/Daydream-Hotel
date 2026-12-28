@@ -5,8 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 // Exercise the real authenticated hotel route with a short-lived test signer.
 import { cloudRecords } from "./sdk/dist/records.js";
 import { agreement } from "./verify-legal.mjs";
-import { fixtureSource } from "./verify-source.mjs";
-import { verifyTandem } from "./verify-tandem.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
+import { verifyTandem } from "./checks/verify-tandem.mjs";
 
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);

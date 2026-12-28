@@ -1,5 +1,7 @@
 # Daydream Hotel 后端接口文档与 PostgreSQL 数据模型规范
 
+> **历史接口规范**　下文的 `/api/v1`、OpenAPI 文档和 Drizzle 表结构属于旧版 Hono API，仅供旧工程维护和回归。开发 0.3.1 请查阅[请求路径与权限边界](../platform/acceptance.md)、[酒店受管数据](../platform/records.md)及[文档导航](README.md)。
+
 - **文档编号**：`DH-SPEC-02`
 - **版本**：`v3.0.0`
 - **服务端技术栈**：`Hono` + `@hono/zod-openapi` + `Scalar` + `Better Auth` + `Drizzle ORM` + `PostgreSQL 17`

@@ -19,3 +19,7 @@ dist-plugins-pack/
 miniapps/*/.cache/
 apps/web/src/guest-runtime.txt
 /dist-legacy-compatibility/
+
+# Python checks and SDK archives generated at the repository root
+__pycache__/
+/daydream-sdk-*.tgz

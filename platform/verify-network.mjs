@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { net, networkSettings, networkStatus } from "./sdk/dist/network.js";
 import { verifyProgram } from "./sdk/dist/program.js";
 import { signedExample } from "./verify-sessions.mjs";
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 
 export async function verifyNetwork(args) {
   const { rpc, db } = args;

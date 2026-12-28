@@ -1,6 +1,6 @@
 # Daydream Hotel 小程序开发者指南（SDK 3.1）
 
-> **旧版小程序指南**　本文中的 SDK 3.1、脚手架、开发宿主和发布流程仅供旧工程追溯与兼容回归。现行平台 0.3.1 的独立 SDK 为 0.5.1，请从[教学示例](../platform/examples/README.md)和[版本对照](../platform/versions.md)开始。
+> **旧版小程序指南**　本文中的 SDK 3.1、脚手架、开发宿主和发布流程仅供旧工程追溯与兼容回归。旧 SDK 3.1 在[版本对照](../platform/versions.md)中重编号为 SDK 0.3.1。为软件 0.3.1 开发新梦境，请从[文档导航](README.md)中的 SDK 0.5.1 和[教学示例](../platform/examples/README.md)开始。
 
 本文面向纯前端小程序作者，说明 SDK 3.1 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
 

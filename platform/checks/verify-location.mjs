@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { location, validLocation } from "./sdk/dist/location.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { location, validLocation } from "../sdk/dist/location.js";
+import { signedExample } from "../verify-sessions.mjs";
 
 // Signed policy probes only. The verifier never requests device data.
 export async function verifyLocation(args) {

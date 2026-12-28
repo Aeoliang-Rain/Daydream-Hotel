@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID as uuid } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { verifyRecoveryPoint } from "../check-files.mjs";
+import { verifyRecoveryPoint } from "../checks/check-files.mjs";
 
 const digest = (body) => createHash("sha256").update(body).digest("hex");
 

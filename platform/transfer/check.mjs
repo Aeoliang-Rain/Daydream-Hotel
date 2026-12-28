@@ -22,7 +22,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
-import { verifyHealthyPoint } from "../check-files.mjs";
+import { verifyHealthyPoint } from "../checks/check-files.mjs";
 import { readyAccounts } from "../verify-legal.mjs";
 import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
 import { testPort } from "./test-port.mjs";

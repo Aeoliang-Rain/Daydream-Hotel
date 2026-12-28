@@ -7,7 +7,7 @@
 - **样式实现**：Fluent UI v9 语义令牌 + `packages/ui/src/theme.css` 中的 Tailwind 语义别名 + 语义化 Tailwind 类
 - **自动化门禁**：`scripts/check-guards.mjs`、Biome、TypeScript 严格模式
 
-> 本版本全面废止旧版视觉基准，全平台统一迁移至 Microsoft Fluent 2 Design System。宿主壳层、核心视图、小程序运行容器与全部共享组件均以本文档为唯一视觉与交互依据。
+> **适用范围**　`v2.0.0` 是本规范的版本。共享组件沿用 Fluent 2 的语义令牌、焦点和键盘交互要求。下文的旧宿主路由、页面布局与小程序容器示例用于兼容回归。验收 0.3.1 时，按[多端调试指南](../apps/web/v2/EnvironmentPreview.md)分别检查旅者、造梦空间和后台，结合[界面入口](../apps/web/v2/main.tsx)和[样式检查脚本](../scripts/check-guards.mjs)核对实现。其他版本见[文档导航](README.md)。
 
 ---
 

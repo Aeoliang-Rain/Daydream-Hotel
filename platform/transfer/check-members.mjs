@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { fixtureSource } from "../verify-source.mjs";
+import { fixtureSource } from "../checks/verify-source.mjs";
 const canonical = (v) =>
   Array.isArray(v)
     ? v.map(canonical)

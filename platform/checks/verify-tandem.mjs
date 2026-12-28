@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { randomUUID as uuid } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { cloudFunctions, functionApproval } from "./sdk/dist/functions.js";
-import { cloudRecords } from "./sdk/dist/records.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { cloudFunctions, functionApproval } from "../sdk/dist/functions.js";
+import { cloudRecords } from "../sdk/dist/records.js";
+import { signedExample } from "../verify-sessions.mjs";
 
 // Two isolated HTTP transports, each with its own connection failures.
 // Requests remain in process, the test socket carries only a one-use id.

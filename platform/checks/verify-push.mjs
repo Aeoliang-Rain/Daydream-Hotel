@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { notificationPreferences, notifications, pushDelivery } from "./sdk/dist/push.js";
-import { signedExample } from "./verify-sessions.mjs";
-import { agreement } from "./verify-legal.mjs";
+import { notificationPreferences, notifications, pushDelivery } from "../sdk/dist/push.js";
+import { signedExample } from "../verify-sessions.mjs";
+import { agreement } from "../verify-legal.mjs";
 
 // In the disposable database each inbox check takes a share lock on its
 // binding. Holding those two bindings lets us count actual refresh queries,

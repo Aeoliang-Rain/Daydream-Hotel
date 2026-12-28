@@ -1,4 +1,4 @@
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 import assert from "node:assert/strict";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";

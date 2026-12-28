@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { cloudRecords } from "./sdk/dist/records.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { cloudRecords } from "../sdk/dist/records.js";
+import { signedExample } from "../verify-sessions.mjs";
 
 export async function verifyDelegation(args) {
   const { db, rpc } = args;

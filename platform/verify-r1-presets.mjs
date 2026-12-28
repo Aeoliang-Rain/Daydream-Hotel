@@ -34,7 +34,7 @@ import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { testPort } from "./transfer/test-port.mjs";
 import { prepareConnectors } from "./verify-functions.mjs";
 import { agreement, readyAccounts, verifyLegal } from "./verify-legal.mjs";
-import { fixtureSource, sourceFixture } from "./verify-source.mjs";
+import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
 
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(

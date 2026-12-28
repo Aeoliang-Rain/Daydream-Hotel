@@ -26,7 +26,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { testPort } from "./transfer/test-port.mjs";
 import { agreement, readyAccounts, verifyLegal } from "./verify-legal.mjs";
-import { sourceFixture } from "./verify-source.mjs";
+import { sourceFixture } from "./checks/verify-source.mjs";
 
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(

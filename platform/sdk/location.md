@@ -57,4 +57,4 @@ export function interact(id: string) {
 
 主动拒绝返回 `LOCATION_DECLINED`。权限不足、设备不支持、超过频率限制或定位超时时，应分别处理 `LOCATION_DENIED`、`DEVICE_UNSUPPORTED`、`LOCATION_RATE_LIMIT`、`LOCATION_TIMEOUT` 等错误。无法确认授权时停止交付。每次交付前再次确认，静默期间也会复核权限。关闭自动允许、策略修订、会话退出、切换账号、切换前端或酒店隐藏会停止相关定位。只获前台权限时切换到另一个梦境即停止。
 
-平台验收入口 `platform/verify.mjs` 加载 `verify-location.mjs`，使用独立数据库验证声明、策略和额度。在 `apps/web` 运行 `pnpm exec vitest run v2/LocationBridge.test.ts` 可复验模拟定位、系统拒绝、账号变化、频率、移动距离和撤权。测试全部使用合成数据。操作系统授权和硬件可用性需在专用测试设备上另验，无法获取真实能力的环境应显示不支持或系统拒绝。
+平台验收入口 `platform/verify.mjs` 加载 `platform/checks/verify-location.mjs`，使用独立数据库验证声明、策略和额度。在 `apps/web` 运行 `pnpm exec vitest run v2/LocationBridge.test.ts` 可复验模拟定位、系统拒绝、账号变化、频率、移动距离和撤权。测试全部使用合成数据。操作系统授权和硬件可用性需在专用测试设备上另验，无法获取真实能力的环境应显示不支持或系统拒绝。

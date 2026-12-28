@@ -10,9 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connect } from "node:tls";
-import { checkPrivacyLocks } from "./check-privacy-locks.mjs";
+import { checkPrivacyLocks } from "./checks/check-privacy-locks.mjs";
 import { cloudPreferences, startCloudSession } from "./sdk/dist/privacy.js";
-import { fixtureSource } from "./verify-source.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
 
 function certificate() {
   const tmp = mkdtempSync(join(tmpdir(), "ddh-privacy-"));
@@ -948,9 +948,9 @@ export async function verifyPrivacy({
     await reader.close();
     await otherRun.close();
     await secondLogin.send("endCloudLogin");
-    const { verifyDerived } = await import("./verify-private-views.mjs");
+    const { verifyDerived } = await import("./checks/verify-private-views.mjs");
     await verifyDerived({ db, ctx, external, open, poll, read, decide, prefs, hash, rpc });
-    const { verifyAttachmentAccess } = await import("./verify-attachment-access.mjs");
+    const { verifyAttachmentAccess } = await import("./checks/verify-attachment-access.mjs");
     await verifyAttachmentAccess({
       db,
       ctx,

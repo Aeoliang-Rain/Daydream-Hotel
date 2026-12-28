@@ -15,7 +15,7 @@ import { bindHost } from "./sdk/dist/host.js";
 import * as current from "./sdk/dist/index.js";
 import { testPort } from "./transfer/test-port.mjs";
 import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
-import { fixtureSource, sourceFixture } from "./verify-source.mjs";
+import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
 
 const url = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(url));

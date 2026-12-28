@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { capture, validCapture } from "./sdk/dist/capture.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { capture, validCapture } from "../sdk/dist/capture.js";
+import { signedExample } from "../verify-sessions.mjs";
 export async function verifyCapture(args) {
   const { rpc } = args;
   const ctx = await signedExample(args, "capture", "会话采集测试");

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID as uuid } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { cloudFunctions, functionApproval } from "./sdk/dist/functions.js";
-import { dream as client, limitsRequest } from "./sdk/dist/index.js";
-import { cloudRecords } from "./sdk/dist/records.js";
-import { signedExample } from "./verify-sessions.mjs";
+import { cloudFunctions, functionApproval } from "../sdk/dist/functions.js";
+import { dream as client, limitsRequest } from "../sdk/dist/index.js";
+import { cloudRecords } from "../sdk/dist/records.js";
+import { signedExample } from "../verify-sessions.mjs";
 
 export async function verifyPolicy(args) {
   const { rpc, db } = args;

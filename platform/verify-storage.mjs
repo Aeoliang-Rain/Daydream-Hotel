@@ -93,7 +93,7 @@ export async function verifyStorage(args) {
       .n,
     0,
   );
-  const { verifyOrdinaryRestore } = await import("./verify-ordinary.mjs");
+  const { verifyOrdinaryRestore } = await import("./checks/verify-ordinary.mjs");
   await verifyOrdinaryRestore(args, ctx, participant, resource);
   const notes = resource("notes");
   const item = uuid();

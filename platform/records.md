@@ -115,4 +115,4 @@ for await (const update of db.watch(selection, cancel.signal, options)) {
 
 记录值沿用 `journal` 和 `record_blob` 的副本、去重、擦除屏障和检查点。`@record/` 是平台保留前缀，旧版读写和文件记录关联均拒绝使用。授权表独立于业务回档，回档不会恢复已撤销的共享。完整迁移还要保留 `managed_contract`、`managed_query`、`managed_item`、`managed_receipt` 等表。只复制业务值会丢失对象映射和权限边界。
 
-专项验收由 `verify.mjs` 调用 `verify-records.mjs`。该测试使用临时签名、独立测试库和真实酒店端点，执行权限变更、并发写入及梦境级回档。联动 `verify-tandem.mjs` 在独立 HTTP 连接上控制断流，覆盖首次订阅响应丢失、请求未送达、确认丢失、单名额重订阅和回档后的三类旧写入。仅限隔离测试环境。
+专项验收由 `verify.mjs` 调用 `verify-records.mjs`。该测试使用临时签名、独立测试库和真实酒店端点，执行权限变更、并发写入及梦境级回档。联动 `platform/checks/verify-tandem.mjs` 在独立 HTTP 连接上控制断流，覆盖首次订阅响应丢失、请求未送达、确认丢失、单名额重订阅和回档后的三类旧写入。仅限隔离测试环境。

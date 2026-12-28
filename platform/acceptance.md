@@ -9,15 +9,15 @@
 | 原功能与用例 | 处置 | 当前实现和可复验入口 |
 | --- | --- | --- |
 | auth、oidc、网关、会话（authority、topology、test-identity、test-gateway、test-sessions、test-ports） | 复用上游 Rauthy，重写网关、会话和客户端 | `src/identity`、`src/client.rs`、`host`，用 `check-identity.mjs`、`check-tunnel.mjs`、`verify-sessions.mjs` 和 `verify.mjs` 验证两种认证、代理、冷启动与撤销 |
-| catalog、详情、收藏、评论（api.integration、routes、feed-state） | 重写。旅者按“我的美梦、梦境大厅、旅者档案”进入 | `src/listing.rs`、`src/edition_watch.rs`，用 `verify-listing.mjs`、`verify-editions.mjs`、`EditionStream.test.ts` 检查。目录刷新不能重挂载运行包 |
+| catalog、详情、收藏、评论（api.integration、routes、feed-state） | 重写。旅者按“我的美梦、梦境大厅、旅者档案”进入 | `src/listing.rs`、`src/edition_watch.rs`，用 `platform/checks/verify-listing.mjs`、`platform/checks/verify-editions.mjs`、`EditionStream.test.ts` 检查。目录刷新不能重挂载运行包 |
 | social、资料、成员、邀请、临时选人（api.integration、app） | 重写，成员身份按梦境隔离 | `src/members.rs`、`src/dream_identity.rs`，用 `verify-dream-identity.mjs`、`MemberPicker.test.ts`。跨梦境委托另核 `PeerBridge.test.ts` |
-| chat、设备信任、消息和附件（crypto、recovery、test-chat-browser） | 重写为宿主和标准 SDK 能力。撤下首发内置聊天产品 | `src/devices.rs`、`src/secure.rs`、`src/vault`，用 `check-devices.mjs`、`check-sealed.mjs`、`check-sealed-ui.py`。未来官方梦境走相同准入流程 |
-| files、quota、图片（budgets、test-images） | 重写。本地默认，兼容 S3 可选 | `src/files.rs`、`src/volume.rs`、`src/control/budget.rs`，用 `check-files.mjs`、`verify-storage.mjs`、`verify-attachment-access.mjs` 覆盖原件、预览、引用上限与配额 |
-| miniapps、集合、KV、隐私、冲突与撤权（collection、test-revocation） | 重写。集合与受管表共享定义，KV 保留独立接口 | `src/records`、`src/privacy`、`src/functions`，用 `verify-records.mjs`、`verify-privacy.mjs`、`verify-functions.mjs` 与 `verify-tandem.mjs` |
+| chat、设备信任、消息和附件（crypto、recovery、test-chat-browser） | 重写为宿主和标准 SDK 能力。撤下首发内置聊天产品 | `src/devices.rs`、`src/secure.rs`、`src/vault`，用 `check-devices.mjs`、`platform/checks/check-sealed.mjs`、`check-sealed-ui.py`。未来官方梦境走相同准入流程 |
+| files、quota、图片（budgets、test-images） | 重写。本地默认，兼容 S3 可选 | `src/files.rs`、`src/volume.rs`、`src/control/budget.rs`，用 `platform/checks/check-files.mjs`、`verify-storage.mjs`、`platform/checks/verify-attachment-access.mjs` 覆盖原件、预览、引用上限与配额 |
+| miniapps、集合、KV、隐私、冲突与撤权（collection、test-revocation） | 重写。集合与受管表共享定义，KV 保留独立接口 | `src/records`、`src/privacy`、`src/functions`，用 `verify-records.mjs`、`verify-privacy.mjs`、`verify-functions.mjs` 与 `platform/checks/verify-tandem.mjs` |
 | snapshots、备份、代次（v120-non-ui、v120-r4） | 重写。内部恢复点和 Windows 后台异机备份分别验收 | `src/history.rs`、`src/recovery`、`transfer`，用 `transfer/check.mjs`、`verify-storage.mjs`。时间桶、部分回档和异机接管分别取证 |
-| forgejo、Git、源码、流水线（test-forgejo-pipeline） | 复用可选私有 Forgejo，重写构建与上架 | `src/forge`、`src/git_relay.rs`、`src/builder`、`src/studio.rs`，用 `check-forge.mjs`、`check-builds.mjs`、`verify-source.mjs`。公开来源不要求部署 Forgejo |
-| packages/contracts、packages/sdk、旧插件与沙箱（contracts、host-security、sdk-boundary、test-contracts、test-sdk、test-plugins、test-browser-sandbox） | 重写并分层，保留协议 4 受支持的书库路径 | `sdk/src`、`sdk-rust`、`src/program.rs`、`device_runtime.rs`，用 `verify-protocol.mjs`、`verify-layer-releases.mjs`、`sdk/program.test.mjs`、`guest-kit.py` 核对编译、签名与宿主 |
-| 计算、媒体、设备与资源（test-heap、test-plugin-heap、test-wasi-supervisor） | 重写为受控模块和宿主服务 | `computation.rs`、`module_calls.rs`、`src/capture.rs`，用 Rust 单测、`ServiceBridge.test.ts`、`ModuleAccess.test.ts`、`verify-capture.mjs` 和 pulse、compass 检查授权、资源、暂停与撤销 |
+| forgejo、Git、源码、流水线（test-forgejo-pipeline） | 复用可选私有 Forgejo，重写构建与上架 | `src/forge`、`src/git_relay.rs`、`src/builder`、`src/studio.rs`，用 `check-forge.mjs`、`check-builds.mjs`、`platform/checks/verify-source.mjs`。公开来源不要求部署 Forgejo |
+| packages/contracts、packages/sdk、旧插件与沙箱（contracts、host-security、sdk-boundary、test-contracts、test-sdk、test-plugins、test-browser-sandbox） | 重写并分层，保留协议 4 受支持的书库路径 | `sdk/src`、`sdk-rust`、`src/program.rs`、`device_runtime.rs`，用 `platform/checks/verify-protocol.mjs`、`verify-layer-releases.mjs`、`sdk/program.test.mjs`、`guest-kit.py` 核对编译、签名与宿主 |
+| 计算、媒体、设备与资源（test-heap、test-plugin-heap、test-wasi-supervisor） | 重写为受控模块和宿主服务 | `computation.rs`、`module_calls.rs`、`src/capture.rs`，用 Rust 单测、`ServiceBridge.test.ts`、`ModuleAccess.test.ts`、`platform/checks/verify-capture.mjs` 和 pulse、compass 检查授权、资源、暂停与撤销 |
 | apps/desktop、apps/web、packages/ui（ui-track、check-web、test-startup、test-hosts） | 重写三款前端和宿主。复用 Fluent 2 与品牌设计资产 | `host`、`check-workspace.py`、`EnvironmentPreview.test.ts`、`ArrivalScene.test.tsx`。模拟布局、安装包、原生窗口、实体设备分开记录 |
 | 构建、通告、合并（test-ci、test-isolation-gate、check-guards、check-notices、verify-merge） | 复用仓库守卫，改为按里程碑和合并候选做完整构建 | 见 [CI](ci.md)。dev 推送只执行轻量检查，手动完整检查不能代替待合入版本的必需检查 |
 

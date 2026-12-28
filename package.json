@@ -18,6 +18,7 @@
     "build": "turbo run build && node scripts/miniapp-cli.mjs build --all && node scripts/source.mjs",
     "build:release": "node scripts/build-release.mjs",
     "check:web": "node scripts/check-web.mjs",
+    "check:docs": "node scripts/check-doc-links.mjs",
     "test:sdk": "node scripts/test-sdk.mjs",
     "test:gateway": "node scripts/test-gateway.mjs",
     "test:startup": "node scripts/test-startup.mjs",

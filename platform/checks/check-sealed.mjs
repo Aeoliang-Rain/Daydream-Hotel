@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID as uuid } from "node:crypto";
-import { DeviceVault } from "./device/dist/device/device.js";
+import { DeviceVault } from "../device/dist/device/device.js";
 
 const time = () => BigInt(Math.floor(Date.now() / 1000));
 const pack = JSON.stringify;
