@@ -179,11 +179,13 @@ pub(super) fn history(root: &Path, authority: &[u8], instance: &str) -> Result<V
         let entry = f.map_err(|_| IO)?;
         let id = entry.file_name().into_string().unwrap_or_default();
         if valid_id(&id)
-            && let Ok((i, _)) = catalog(&entry.path(), authority)
+            && let Ok((i, raw)) = catalog(&entry.path(), authority)
             && i.package == id
             && i.instance == instance
         {
-            entries.push(i.summary());
+            let mut summary = i.summary();
+            summary["digest"] = json!(hash(&raw));
+            entries.push(summary);
         }
     }
     entries.sort_unstable_by_key(|i| std::cmp::Reverse(i["started"].as_u64().unwrap_or_default()));

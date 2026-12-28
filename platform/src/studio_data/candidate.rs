@@ -188,6 +188,53 @@ impl Delta {
     }
 }
 
+/// Keep the long import plan under the normal shared checkpoint fence.
+/// A short, unrelated writer may still be finishing at the commit boundary.
+async fn commit_fence(t: &Transaction<'_>) -> Res<()> {
+    const BUSY: Fault = Fault(409, "DATA_WRITES_BUSY");
+    if t.query_one("SELECT pg_try_advisory_xact_lock(208001)", &[])
+        .await?
+        .get::<_, bool>(0)
+    {
+        return Ok(());
+    }
+    // The two-int advisory namespace is separate from the bigint fence.
+    // Only one current shared holder may queue an upgrade. Another must
+    // roll back instead of waiting for the first while holding its share.
+    let settings = t
+        .query_one(
+            "SELECT pg_try_advisory_xact_lock(208001,1), setting::int
+             FROM pg_settings WHERE name='lock_timeout'",
+            &[],
+        )
+        .await?;
+    if !settings.get::<_, bool>(0) {
+        return Err(BUSY);
+    }
+    let prior_ms: i32 = settings.get(1);
+    let cap_wait = prior_ms == 0 || prior_ms > 500;
+    if cap_wait {
+        t.batch_execute("SET LOCAL lock_timeout='500ms'").await?;
+    }
+    t.execute("SELECT pg_advisory_xact_lock(208001)", &[])
+        .await
+        .map_err(|err| {
+            if err.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                BUSY
+            } else {
+                Fault::from(err)
+            }
+        })?;
+    if cap_wait {
+        t.query_one(
+            "SELECT set_config('lock_timeout',$1,true)",
+            &[&prior_ms.to_string()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn apply(
     s: &Hotel,
     t: &Transaction<'_>,
@@ -342,16 +389,8 @@ pub(super) async fn apply(
     if review.get::<_, &str>(0) != plan {
         return Err(STALE);
     }
-    // Take the global checkpoint fence only for the short commit phase.
-    // If any other writer is active, do not deadlock by upgrading two
-    // shared locks. The same confirmation can be retried until expiry.
-    if !t
-        .query_one("SELECT pg_try_advisory_xact_lock(208001)", &[])
-        .await?
-        .get::<_, bool>(0)
-    {
-        return Err(Fault(409, "DATA_WRITES_BUSY"));
-    }
+    // A lock timeout aborts this transaction, leaving the reviewed task intact.
+    commit_fence(t).await?;
     let n: i64 = t
         .query_one(
             "SELECT coalesce(max(change_id),0) FROM journal WHERE dream_id=$1",

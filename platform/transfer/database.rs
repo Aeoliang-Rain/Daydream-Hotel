@@ -20,6 +20,9 @@ const SKIP: &[&str] = &[
     "cloud_login",
     "cloud_run",
     "cloud_prompt",
+    "cloud_manage_prompt",
+    // Do not clone unused one-shot material. Devices replenish it after reconnect.
+    "mls_key_package",
     "cloud_run_preference",
     "connector_consent",
     "recovery_meter",
@@ -41,6 +44,7 @@ const SKIP: &[&str] = &[
     "restore_review",
     "removal_review",
     "chunk_retirement",
+    "chunk_staging",
     "secure_prekey",
 ];
 const GUARDED: &[&str] = &[
@@ -90,6 +94,15 @@ const GUARDED: &[&str] = &[
     "forge_policy",
     "edition",
     "secure_message",
+    // A fresh witness must cover removals and consumption, not just trust in
+    // the device itself. Never revive a group invalidated by a data rewind.
+    "mls_group",
+    "mls_group_member",
+    "mls_commit_log",
+    "mls_welcome",
+    "sync_object_key",
+    "managed_file_permission",
+    "app_member",
     "hotel_instance",
 ];
 const WRONG: &str = "DATABASE_LAYOUT_MISMATCH";
@@ -517,6 +530,9 @@ pub async fn restrictions(views: &[View<'_>]) -> Result<String> {
                     ("hotel", "edition") => "dream_id,digest,revoked,until_time,operator_hold",
                     ("hotel", "background_choice") => "actor,dream,blocked",
                     ("hotel", "secure_message") => "message_id,retracted",
+                    ("hotel", "sync_object_key") => "actor,object_id,key_version,revoked_at",
+                    ("hotel", "mls_commit_log") => "group_id,epoch,actor_device",
+                    ("hotel", "mls_welcome") => "id,group_id,recipient_device,epoch,consumed_at",
                     _ => "*",
                 }
             };
@@ -861,6 +877,17 @@ pub async fn restore(
     if v.name == "hotel" {
         pg(tx.batch_execute("ALTER TABLE journal ENABLE TRIGGER journal_sizes; ALTER TABLE traveler ENABLE TRIGGER recovery_profiles; ALTER TABLE device_identity ENABLE TRIGGER secure_device_change; UPDATE hotel_instance SET epoch=epoch+1,login_revision=login_revision+1;
       UPDATE background_choice SET revision=gen_random_uuid(),pending_until=NULL;
+      UPDATE verify_job SET status='cancelled',problem='TRANSFER_RESTART_REQUIRED',
+          updated=clock_timestamp(),finished=clock_timestamp() WHERE status IN ('queued','running');
+      DO $transfer$
+      BEGIN
+        IF to_regclass('mls_group') IS NOT NULL THEN
+          UPDATE mls_group SET data_epoch=h.epoch FROM hotel_instance h WHERE data_epoch=h.epoch-1;
+        END IF;
+        IF to_regclass('sync_object_key') IS NOT NULL THEN
+          UPDATE sync_object_key SET revoked_at=clock_timestamp() WHERE revoked_at IS NULL;
+        END IF;
+      END $transfer$;
       UPDATE attachment SET cancelled=true WHERE committed IS NULL;
       UPDATE build_job SET status='blocked',claimed=NULL WHERE status IN ('queued','building');").await)?;
     }

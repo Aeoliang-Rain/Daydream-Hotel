@@ -236,6 +236,16 @@ impl Choices {
                 .map_or(LoginPreset::Personal, |p| p.preset),
         }
     }
+    pub(super) fn rollback_notice(&self) -> Option<&'static str> {
+        match self.handshake.as_ref()? {
+            HandshakeState::RolledBack {
+                reason: "LOCAL_CONFIRM_TIMEOUT",
+                ..
+            } => Some("LOGIN_EXPIRED"),
+            HandshakeState::RolledBack { .. } => Some("LOGIN_CANCELLED"),
+            _ => None,
+        }
+    }
     #[cfg(test)]
     pub(super) fn handshake_state(&self) -> Option<&HandshakeState> {
         self.handshake.as_ref()
@@ -1202,7 +1212,7 @@ mod isolated_modal {
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     };
     use subtle::ConstantTimeEq;
@@ -2094,7 +2104,7 @@ Connection: close\r\n\r\n"
         let peer_check = Arc::new(peer_check);
         let parse_submit = Arc::new(parse_submit);
         let state = Arc::new(Mutex::new(ModalSessionState::default()));
-        let finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(Mutex::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::sync_channel::<Option<T>>(1);
 
@@ -2104,7 +2114,7 @@ Connection: close\r\n\r\n"
             }
             match listener.accept() {
                 Ok((mut stream, peer_addr)) => {
-                    if finished.load(Ordering::Acquire) {
+                    if *finished.lock().unwrap_or_else(|e| e.into_inner()) {
                         drop(stream);
                         if let Ok(result) = rx.try_recv() {
                             return result;
@@ -2184,7 +2194,21 @@ Connection: close\r\n\r\n"
                                 }
                                 Dispatch::Submit(body) => match parse_submit(&body) {
                                     Ok(decision) => {
-                                        if finished.swap(true, Ordering::AcqRel) {
+                                        // Serialize close/timeout with publication. Once the
+                                        // consumer can observe completion it must also be able
+                                        // to receive the decision, even if the peer disconnects.
+                                        let delivered = {
+                                            let mut done = finished
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            if *done || Instant::now() >= deadline {
+                                                false
+                                            } else {
+                                                *done = true;
+                                                tx.try_send(decision).is_ok()
+                                            }
+                                        };
+                                        if !delivered {
                                             write_response(
                                                 &mut stream,
                                                 "409 Conflict",
@@ -2199,7 +2223,6 @@ Connection: close\r\n\r\n"
                                             &cfg.nonce,
                                             &cfg.done_html,
                                         );
-                                        let _ = tx.try_send(decision);
                                     }
                                     Err(_) => {
                                         write_response(
@@ -2225,7 +2248,7 @@ Connection: close\r\n\r\n"
                 Err(_) => break,
             }
         }
-        finished.store(true, Ordering::Release);
+        *finished.lock().unwrap_or_else(|e| e.into_inner()) = true;
         rx.try_recv().ok().flatten()
     }
 
@@ -2274,37 +2297,36 @@ Connection: close\r\n\r\n"
         let bootstrap_url = format!("{expected_origin}/");
         let profile = std::env::temp_dir().join(format!("{profile_prefix}-{}", uuid::Uuid::new_v4()));
         crate::create_private_temp_dir(&profile).map_err(|_| ())?;
-        let mut child = std::process::Command::new(edge)
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--disable-background-mode",
-                window_size,
-            ])
-            .args(crate::EDGE_UI_ARGS)
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .arg(format!("--app={bootstrap_url}"))
-            .spawn()
-            .map_err(|_| {
-                let _ = std::fs::remove_dir_all(&profile);
-            })?;
-        let browser = match crate::SpawnedBrowser::from_child(&child).map(Arc::new) {
-            Some(b) => b,
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_dir_all(&profile);
-                return Err(());
-            }
-        };
+        let (mut child, browser) = crate::SpawnedBrowser::prepare(
+            std::process::Command::new(edge)
+                .args([
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--disable-background-mode",
+                    window_size,
+                ])
+                .args(crate::EDGE_UI_ARGS)
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .arg(format!("--app={bootstrap_url}")),
+            None,
+        )
+        .map_err(|_| {
+            let _ = std::fs::remove_dir_all(&profile);
+        })?;
         let html = render(&path, &csrf, &nonce);
         let done_html = render_done_html(done_msg, &nonce);
         let deadline = Instant::now() + Duration::from_secs(118);
         let peer_browser = browser.clone();
         let expected_csrf = csrf.clone();
+        if browser.start().is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&profile);
+            return Err(());
+        }
         let outcome = serve_modal_loop(
             listener,
             ModalServerConfig {
@@ -4294,6 +4316,114 @@ mod tests {
             "nonce-p",
         );
         assert!(pair_html.contains("<div class=\"group-body\"><div class=\"grid\"><label class=\"row\">"));
+    }
+
+    #[tokio::test]
+    async fn modal_decision_is_delivered_before_close_and_late_submits_stay_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap();
+        for finish in ["confirm", "cancel", "close", "timeout"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let origin = format!("http://127.0.0.1:{port}");
+            let path = "/_ddh/local-confirm/decision-test";
+            let cfg = isolated_modal::ModalServerConfig {
+                port,
+                expected_host: format!("127.0.0.1:{port}"),
+                expected_origin: origin.clone(),
+                expected_path: path.into(),
+                html: "form".into(),
+                done_html: "done".into(),
+                nonce: "fixture".into(),
+            };
+            let closed = Arc::new(AtomicBool::new(false));
+            let closing = closed.clone();
+            let parsed = Arc::new(tokio::sync::Notify::new());
+            let notify = parsed.clone();
+            let (resume, hold) = std::sync::mpsc::channel();
+            let hold = Mutex::new(hold);
+            let paused = matches!(finish, "close" | "timeout");
+            let server = std::thread::spawn(move || {
+                let deadline = Duration::from_secs(if finish == "timeout" { 3 } else { 12 });
+                isolated_modal::serve_modal_loop(
+                    listener,
+                    cfg,
+                    Instant::now() + deadline,
+                    move |addr, local| addr.ip().is_loopback() && local == port,
+                    move |body| {
+                        let decision = isolated_modal::parse_post(body, "fixture")?;
+                        if paused {
+                            // Hold an ordinary submit after parsing, before publication.
+                            notify.notify_one();
+                            hold.lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(15))
+                                .unwrap();
+                        }
+                        Ok(decision)
+                    },
+                    || closing.load(Ordering::Acquire),
+                )
+            });
+
+            let url = format!("{origin}{path}");
+            let page = client
+                .get(&origin)
+                .header("sec-fetch-site", "none")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(page.status().as_u16(), 303);
+            let form = client
+                .get(&url)
+                .header("sec-fetch-site", "same-origin")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(form.status().as_u16(), 200);
+            let action = if finish == "cancel" {
+                "cancel"
+            } else {
+                "confirm"
+            };
+            let post = client
+                .post(&url)
+                .header("origin", &origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!(
+                    "csrf=fixture&action={action}&ret_rememberAccount=1"
+                ));
+            if paused {
+                let reply = tokio::spawn(post.send());
+                tokio::time::timeout(Duration::from_secs(10), parsed.notified())
+                    .await
+                    .unwrap();
+                if finish == "close" {
+                    closed.store(true, Ordering::Release);
+                }
+                let terminal = tokio::task::spawn_blocking(move || server.join().unwrap())
+                    .await
+                    .unwrap();
+                resume.send(()).unwrap();
+                assert!(terminal.is_none());
+                assert_eq!(reply.await.unwrap().unwrap().status().as_u16(), 409);
+            } else {
+                let reply = post.send().await.unwrap();
+                closed.store(true, Ordering::Release);
+                assert_eq!(reply.status().as_u16(), 200);
+                let terminal = server.join().unwrap();
+                assert_eq!(terminal.is_some(), finish == "confirm");
+            }
+        }
     }
 
     #[test]

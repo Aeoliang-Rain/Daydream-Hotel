@@ -255,45 +255,80 @@ pub(super) async fn revoke(
                 .as_array()
                 .is_some_and(|v| v.iter().any(|x| x == key))
     };
+    // The policy write lock keeps the eligibility snapshot stable. Fetch bounded
+    // batches from one cursor per relation instead of collecting all actors.
+    const BATCH: i32 = 128;
     if changed("read") || changed("open") {
-        let rows=t.query("SELECT DISTINCT actor,dream FROM managed_subscription WHERE ($1::uuid IS NULL OR actor=$1)
-            AND ($2::uuid IS NULL OR dream=$2)",params).await?;
-        for row in rows {
-            let user: Uuid = row.get(0);
-            let dream: Uuid = row.get(1);
-            if !on(t, user, dream, "open").await? || !on(t, user, dream, "read").await? {
-                subscriptions += t
-                    .execute(
-                        "DELETE FROM managed_subscription WHERE actor=$1 AND dream=$2",
-                        &[&user, &dream],
-                    )
-                    .await?;
+        let cursor = t.bind(
+            "SELECT DISTINCT actor,dream FROM managed_subscription WHERE ($1::uuid IS NULL OR actor=$1)
+              AND ($2::uuid IS NULL OR dream=$2)",
+            params,
+        ).await?;
+        loop {
+            let rows = t.query_portal(&cursor, BATCH).await?;
+            let mut actors = Vec::new();
+            let mut dreams = Vec::new();
+            for row in &rows {
+                let user: Uuid = row.get(0);
+                let dream: Uuid = row.get(1);
+                if !on(t, user, dream, &["open", "read"]).await? {
+                    actors.push(user);
+                    dreams.push(dream);
+                }
+            }
+            if !actors.is_empty() {
+                subscriptions += t.execute(
+                    "DELETE FROM managed_subscription s USING unnest($1::uuid[],$2::uuid[]) p(actor,dream)
+                     WHERE s.actor=p.actor AND s.dream=p.dream",
+                    &[&actors, &dreams],
+                ).await?;
+            }
+            if rows.len() < BATCH as usize {
+                break;
             }
         }
     }
     if changed("fileUpload") || changed("open") {
-        let rows=t.query("SELECT id,traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL AND NOT cancelled AND expires>now()
-          AND epoch=(SELECT epoch FROM hotel_instance) AND ($1::uuid IS NULL OR traveler_id=$1) AND ($2::uuid IS NULL OR dream_id=$2)
-          ORDER BY created DESC,id",params).await?;
-        for row in rows {
-            let file: Uuid = row.get(0);
-            let user: Uuid = row.get(1);
-            let dream: Uuid = row.get(2);
-            let bytes: i32 = row.get(3);
-            if !on(t, user, dream, "open").await?
-                || !on(t, user, dream, "fileUpload").await?
-                || runtime(t, user, dream)
-                    .await?
-                    .upload_bytes
-                    .is_some_and(|n| bytes > n)
-                || (cmd == "setQuota" && limits(t, user, dream, false).await?.exceeded)
-            {
-                uploads += t
-                    .execute(
-                        "UPDATE attachment SET cancelled=true WHERE id=$1 AND committed IS NULL",
+        let cursor = t.bind(
+            "SELECT id,traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL AND NOT cancelled AND expires>now()
+              AND epoch=(SELECT epoch FROM hotel_instance) AND ($1::uuid IS NULL OR traveler_id=$1) AND ($2::uuid IS NULL OR dream_id=$2)
+              ORDER BY created DESC,id",
+            params,
+        ).await?;
+        loop {
+            let rows = t.query_portal(&cursor, BATCH).await?;
+            let mut budgets = std::collections::HashMap::new();
+            for row in &rows {
+                let file: Uuid = row.get(0);
+                let user: Uuid = row.get(1);
+                let dream: Uuid = row.get(2);
+                let bytes: i32 = row.get(3);
+                let (permitted, limit) = match budgets.entry((user, dream)) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let permitted = on(t, user, dream, &["open", "fileUpload"]).await?;
+                        let limit = if permitted {
+                            runtime(t, user, dream).await?.upload_bytes
+                        } else {
+                            None
+                        };
+                        *e.insert((permitted, limit))
+                    }
+                };
+                // A quota reduction must account for each preceding cancellation.
+                // Do not cache remaining bytes or reorder newer uploads.
+                if !permitted
+                    || limit.is_some_and(|n| bytes > n)
+                    || (cmd == "setQuota" && limits(t, user, dream, false).await?.exceeded)
+                {
+                    uploads += t.execute(
+                        "UPDATE attachment SET cancelled=true WHERE id=$1 AND committed IS NULL AND NOT cancelled",
                         &[&file],
-                    )
-                    .await?;
+                    ).await?;
+                }
+            }
+            if rows.len() < BATCH as usize {
+                break;
             }
         }
     }
@@ -304,35 +339,46 @@ pub(super) async fn revoke(
         || changed("backgroundTask")
         || changed("backgroundLong")
     {
-        let running = t
-            .query(
+        let cursor = t
+            .bind(
                 "SELECT id,actor,dream,mode FROM background_execution
-          WHERE ($1::uuid IS NULL OR actor=$1) AND ($2::uuid IS NULL OR dream=$2)
-          AND expires>clock_timestamp() AND (deadline IS NULL OR deadline>clock_timestamp())",
+              WHERE ($1::uuid IS NULL OR actor=$1) AND ($2::uuid IS NULL OR dream=$2)
+              AND expires>clock_timestamp() AND (deadline IS NULL OR deadline>clock_timestamp())",
                 params,
             )
             .await?;
-        for row in running {
-            let id: Uuid = row.get(0);
-            let user: Uuid = row.get(1);
-            let dream: Uuid = row.get(2);
-            let long = row.get::<_, &str>(3) == "long";
-            let cap = if long {
-                "backgroundLong"
-            } else {
-                "backgroundTask"
-            };
-            let b = runtime(t, user, dream).await?;
-            if !on(t, user, dream, "open").await?
-                || !on(t, user, dream, "localCompute").await?
-                || !on(t, user, dream, cap).await?
-                || !b.background_available()
-            {
+        loop {
+            let rows = t.query_portal(&cursor, BATCH).await?;
+            let mut stopped = Vec::new();
+            for row in &rows {
+                let id: Uuid = row.get(0);
+                let user: Uuid = row.get(1);
+                let dream: Uuid = row.get(2);
+                let long = row.get::<_, &str>(3) == "long";
+                let cap = if long {
+                    "backgroundLong"
+                } else {
+                    "backgroundTask"
+                };
+                let b = runtime(t, user, dream).await?;
+                if !b.background_available()
+                    || !on(t, user, dream, &["open", "localCompute", cap]).await?
+                {
+                    stopped.push(id);
+                } else if !long && cmd == "setQuota" {
+                    t.execute("UPDATE background_execution SET deadline=least(deadline,started+$2::int*interval '1 second') WHERE id=$1",&[&id,&b.background_seconds.unwrap_or(180)]).await?;
+                }
+            }
+            if !stopped.is_empty() {
                 background += t
-                    .execute("DELETE FROM background_execution WHERE id=$1", &[&id])
+                    .execute(
+                        "DELETE FROM background_execution WHERE id=ANY($1)",
+                        &[&stopped],
+                    )
                     .await?;
-            } else if !long && cmd == "setQuota" {
-                t.execute("UPDATE background_execution SET deadline=least(deadline,started+$2::int*interval '1 second') WHERE id=$1",&[&id,&b.background_seconds.unwrap_or(180)]).await?;
+            }
+            if rows.len() < BATCH as usize {
+                break;
             }
         }
     }
@@ -341,8 +387,13 @@ pub(super) async fn revoke(
         json!({"cancelledUploads":uploads,"closedSubscriptions":subscriptions,"closedConnections":connections,"stoppedBackground":background}),
     )
 }
-async fn on(t: &Transaction<'_>, user: Uuid, dream: Uuid, op: &str) -> Res<bool> {
-    match allowed(t, user, Some(dream), op).await {
+async fn on(
+    t: &deadpool_postgres::Transaction<'_>,
+    user: Uuid,
+    dream: Uuid,
+    ops: &[&str],
+) -> Res<bool> {
+    match allowed_many(t, user, Some(dream), ops).await {
         Ok(()) => Ok(true),
         Err(Fault(403, _)) => Ok(false),
         Err(e) => Err(e),

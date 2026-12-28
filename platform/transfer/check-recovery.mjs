@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
-import { exerciseFiles } from "../check-files.mjs";
+import { exerciseFiles, verifyRecoveryPoint } from "../check-files.mjs";
 import { readyAccounts } from "../verify-legal.mjs";
 import { sourceFixture } from "../verify-source.mjs";
 import { testPort } from "./test-port.mjs";
@@ -124,6 +124,7 @@ async function rpc(
   subject = "alice",
   authenticated = now(),
   pushSession = undefined,
+  signal = undefined,
 ) {
   const legalSequence = pushSession
     ? Number(
@@ -136,6 +137,7 @@ async function rpc(
       )
     : undefined;
   const r = await fetch(`${server}/v2`, {
+    signal,
     method: "POST",
     headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
     body: JSON.stringify({
@@ -264,7 +266,7 @@ async function run() {
   await exerciseFiles({ rpc, data, root, instance, db, backend: backend ? "s3" : "local" });
   if (process.env.TRANSFER_PRESSURE === "1") {
     const { pressure } = await import("./check-pressure.mjs");
-    await pressure({ db, rpc, admin, data, start, stop, backend });
+    await pressure({ db, rpc, admin, data, start, stop, backend, root });
     return;
   }
   const person = { scope: "traveler", traveler: bob, point: await checkpoint() };
@@ -525,12 +527,23 @@ async function run() {
   // point keeps its own seal and an authentic computed journal/profile root.
   {
     const target = { scope: "dream", dream, point: await checkpoint() };
+    const usage = () =>
+      one(
+        "SELECT coalesce(sum(bytes),0) AS used,(SELECT count(*) FROM visible_attachment WHERE dream_id=$1) AS files FROM billed_size WHERE dream_id=$1",
+        [dream],
+      );
+    const before = await usage();
+    assert.notEqual(before.files, "0");
     const value = Buffer.from(JSON.stringify({ test: "many" }));
     await db.query("INSERT INTO record_blob VALUES($1,$2,$2)", [hash(value), value]);
     await db.query(
       "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) SELECT $1,$2,'multiple-'||n,$3,gen_random_uuid() FROM generate_series(1,10005)n",
       [alice, dream, hash(value)],
     );
+    assert.deepEqual(await usage(), {
+      ...before,
+      used: String(BigInt(before.used) + BigInt(value.length * 10005)),
+    });
     const review = await inspect(target);
     assert.equal(review.changes, 10005);
     const applied = await admin("restore", confirm(target, review));
@@ -539,10 +552,16 @@ async function run() {
       (await one("SELECT count(*) FROM live_record_size WHERE k LIKE 'multiple-%'")).count,
       "0",
     );
+    assert.deepEqual(await usage(), before);
     console.log("10005 revisions streamed and restored atomically OK");
   }
+  const { verifyInspection } = await import("./check-inspection.mjs");
+  await verifyInspection({
+    db, rpc, admin, studio, checkpoint, confirm, alice, delegation,
+    data: { ...data, epoch: await currentEpoch() },
+  });
   const snapshot = await checkpoint();
-  assert.equal((await admin("verifyPoint", { point: snapshot })).valid, true);
+  assert.equal((await verifyRecoveryPoint(rpc, snapshot)).valid, true);
   const { document } = await one("SELECT document FROM checkpoint_seal WHERE point=$1", [snapshot]);
   const hour = Math.floor(now() / 3600);
   const rotate = async (id, slot, locked = false) => {
@@ -567,7 +586,7 @@ async function run() {
         seal,
         hash(JSON.stringify(seal)),
       ]);
-    assert.equal((await admin("verifyPoint", { point: id })).valid, true);
+    assert.equal((await verifyRecoveryPoint(rpc, id)).valid, true);
     return id;
   };
   const hours = [await rotate(uuid(), hour - 10), await rotate(uuid(), hour - 11)];
@@ -586,6 +605,7 @@ async function run() {
     request: uuid(),
     value: uuid(),
   };
+  const beforeCompact = (await one("SELECT coalesce(max(n),0) n FROM event_log")).n;
   const firstWrite = await rpc("write", duplicateScope);
   let revisionBefore = firstWrite.result.revision;
   for (let i = 0; i < 25; i++) {
@@ -621,13 +641,31 @@ async function run() {
   for (const [older, newer] of pairs) {
     assert(!retained.has(older), "redundant prior point");
     assert(retained.has(newer));
-    assert.equal((await admin("verifyPoint", { point: newer })).valid, true);
+    assert.equal((await verifyRecoveryPoint(rpc, newer)).valid, true);
   }
   assert.deepEqual([...new Set(pairs.map(([, p]) => retained.get(p).tier))], [1, 2, 3, 4]);
   for (const h of hours) assert.equal(retained.get(h).tier, 0);
   assert(retained.has(locked));
   assert.equal((await one("SELECT count(*) FROM journal WHERE k='test-intermediate'")).count, "1");
   assert.deepEqual(await rpc("write", duplicateScope), firstWrite);
+  const receiptCount = await one(
+    `SELECT count(*)::int AS versions, count(*) FILTER (
+       WHERE request_id=$3 AND change_id=$4 AND digest=$5)::int AS original
+     FROM recovery_receipt WHERE dream_id=$1 AND k=$2`,
+    [
+      dream,
+      duplicateScope.key,
+      duplicateScope.request,
+      firstWrite.result.revision,
+      hash(JSON.stringify(duplicateScope.value)),
+    ],
+  );
+  assert.deepEqual(receiptCount, { versions: 25, original: 1 });
+  const auditCount = await one(
+    "SELECT sum((detail->>'versions')::bigint) AS n FROM event_log WHERE action='compactVersions' AND n>$1",
+    [beforeCompact],
+  );
+  assert.ok(Number(auditCount.n) >= receiptCount.versions);
   assert.equal(
     (
       await one("SELECT count(*) FROM record_blob WHERE digest=$1", [
@@ -637,9 +675,9 @@ async function run() {
     "0",
   );
   await db.query("UPDATE checkpoint_seal SET checksum='damaged' WHERE point=$1", [hours[0]]);
-  assert.equal((await admin("verifyPoint", { point: hours[0] })).repairs, 1);
+  assert.equal((await verifyRecoveryPoint(rpc, hours[0])).repairs, 1);
   for (const id of [hours[1], pairs[2][1], pairs[4][1]])
-    assert.equal((await admin("verifyPoint", { point: id })).valid, true);
+    assert.equal((await verifyRecoveryPoint(rpc, id)).valid, true);
   console.log(
     "Five UTC tiers, yearly representatives, protected point, 25 compacted versions, replay, isolated repair OK",
   );
@@ -702,7 +740,7 @@ async function run() {
       (await one("SELECT count(*) FROM attachment_chunk WHERE file_id=$1", [id])).count,
       "0",
     );
-    assert((await admin("verifyPoint", { point: locked })).valid);
+    assert((await verifyRecoveryPoint(rpc, locked)).valid);
     await stop();
     await start();
     await waitFor(

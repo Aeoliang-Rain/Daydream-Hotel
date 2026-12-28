@@ -46,6 +46,7 @@ import { LoginTool } from "./LoginTool";
 import { formatGapRanges } from "./RecoveryPanel";
 import { SettingsView } from "./SettingsView";
 import { StoragePanel } from "./StoragePanel";
+import { StudioView } from "./StudioView";
 import { PendingManage, VisitPanel } from "./VisitPanel";
 
 const baseAccount: Account = {
@@ -172,6 +173,8 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       ).toBeTruthy();
     });
     expect(screen.queryByText("仅本机客户端")).toBeNull();
+    expect(screen.getByText(/网页版只管理云端权限/)).toBeTruthy();
+    expect(screen.queryByText(/鉴权|业务前端/)).toBeNull();
     expect(screen.queryByLabelText("通知（普通）：仅本机客户端")).toBeNull();
 
     const expiryNode = screen.getByLabelText(/本次登录期限/);
@@ -230,10 +233,10 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     // Local permission group omits duplicate count in title (badge owns count) and pins enabled items above collapsed disclosure.
     const localGroup = screen.getByLabelText("本机逐项权限状态");
     const localTitle = localGroup.querySelector("strong")?.textContent;
-    expect(localTitle).toBe("本机权限（酒店本地后端鉴权）");
+    expect(localTitle).toBe("本机权限（仅在这台设备生效）");
     expect(localTitle).not.toContain("已开启");
     const cloudGroup = screen.getByLabelText("云端逐项权限状态");
-    expect(cloudGroup.querySelector("strong")?.textContent).toBe("云端权限（酒店服务端鉴权）");
+    expect(cloudGroup.querySelector("strong")?.textContent).toBe("云端权限（在当前酒店生效）");
     const localDetails = localGroup.querySelector("details") as HTMLDetailsElement;
     expect(localDetails).toBeTruthy();
     expect(localDetails.open).toBe(false);
@@ -329,7 +332,7 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(rpcMock).toHaveBeenCalledTimes(3);
-    expect(onDone).toHaveBeenCalledWith("已在独立管理页完成撤销并轮换同步密钥，状态已刷新。");
+    expect(onDone).toHaveBeenCalledWith("已在独立管理页完成撤销并轮换同步密钥。", "completed");
   });
 
   it("Studio Creator.css aligns 3-col form top and switches toggle icon when expanded", async () => {
@@ -357,12 +360,54 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     const expandedSvg = expandedBtn.querySelector("svg")?.innerHTML;
     expect(expandedSvg).toBeTruthy();
 
+    const title = document.querySelector<HTMLInputElement>('input[name="title"]');
+    if (!title) throw Error("Missing creation title");
+    fireEvent.change(title, { target: { value: "海岛旅店" } });
     fireEvent.click(expandedBtn);
     const collapsedBtn = await screen.findByRole("button", { name: "创建梦境" });
     expect(collapsedBtn.getAttribute("aria-expanded")).toBe("false");
     const collapsedSvg = collapsedBtn.querySelector("svg")?.innerHTML;
     expect(collapsedSvg).toBeTruthy();
     expect(expandedSvg).not.toBe(collapsedSvg);
+    fireEvent.click(collapsedBtn);
+    expect(screen.getByDisplayValue("海岛旅店")).toBe(title);
+    fireEvent.click(screen.getByText("放弃草稿"));
+    fireEvent.click(await screen.findByText("取消"));
+    expect(title.value).toBe("海岛旅店");
+    fireEvent.click(screen.getByText("放弃草稿"));
+    fireEvent.click(await screen.findByText("确认继续"));
+    await waitFor(() => expect(title.value).toBe(""));
+  });
+
+  it("keeps the Studio draft only within the current account, hotel and session", async () => {
+    rpcMock.mockImplementation(async (cmd: string) =>
+      cmd === "forgeState" ? { enabled: false } : [],
+    );
+    postMock.mockResolvedValue({ configured: false });
+    const run = (fn: () => Promise<unknown>) => void fn();
+    const studio = (me: Account) => (
+      <FluentProvider theme={webLightTheme}>
+        <StudioView me={me} page={0} run={run} />
+      </FluentProvider>
+    );
+    let me: Account = { ...baseAccount, product: "studio", context: "first" };
+    const app = render(studio(me));
+    for (const change of [{ id: "other" }, { instance: "elsewhere" }, { context: "next" }]) {
+      const summary = await screen.findByRole("textbox", { name: /简介/ });
+      const source = screen.getByRole("textbox", { name: /公开仓库地址/ });
+      fireEvent.change(summary, { target: { value: "未发布简介" } });
+      fireEvent.change(source, { target: { value: "https://github.com/example/studio" } });
+      fireEvent.click(screen.getByRole("button", { name: "收起创建表单" }));
+      app.rerender(studio({ ...me }));
+      fireEvent.click(screen.getByRole("button", { name: "创建梦境" }));
+      expect(screen.getByDisplayValue("未发布简介")).toBe(summary);
+      expect(screen.getByDisplayValue("https://github.com/example/studio")).toBe(source);
+      me = { ...me, ...change };
+      app.rerender(studio(me));
+      await screen.findByRole("textbox", { name: /简介/ });
+      expect(screen.queryByDisplayValue("未发布简介")).toBeNull();
+      expect(screen.queryByDisplayValue("https://github.com/example/studio")).toBeNull();
+    }
   });
 
   it("LegalEditor uses 2-col Input grid without raw fieldset/details, supports missing-field jump focus, and hides setupOnly banner on 旅者档案", async () => {
@@ -534,7 +579,9 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     expect(legalSrc).toContain('"@container (max-width: 380px)"');
     expect(legalSrc).toContain('gridTemplateColumns: "minmax(88px, 128px) minmax(0, 1fr)"');
     expect(legalSrc).toContain('overflowWrap: "break-word"');
-    expect(legalSrc).not.toContain('overflowWrap: "anywhere"');
+    const details = legalSrc.slice(legalSrc.indexOf("  dd: {"), legalSrc.indexOf("  list: {"));
+    expect(details).toContain('overflowWrap: "anywhere"');
+    expect(details).toContain("minWidth: 0");
 
     for (const rel of ["v2/AdminView.tsx", "v2/StoragePanel.tsx"]) {
       const src = readFileSync(resolve(process.cwd(), rel), "utf8");
@@ -684,6 +731,16 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
       expect(metaDl?.querySelector("code")?.textContent).toBe(baseAccount.instance);
     });
     expect(screen.getByRole("button", { name: "复制标识" })).toBeTruthy();
+    const nav = screen.getByRole("navigation", { name: "设置" });
+    const tab = screen.getByRole("button", { name: "外观与动态效果" });
+    tab.focus();
+    fireEvent.click(tab);
+    expect(tab.getAttribute("aria-current")).toBe("true");
+    vi.spyOn(nav, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 180, 40));
+    vi.spyOn(tab, "getBoundingClientRect").mockReturnValue(new DOMRect(130, 0, 140, 40));
+    fireEvent.resize(window);
+    expect(nav.scrollLeft).toBe(90);
+    expect(document.activeElement).toBe(tab);
   });
 
   it("AdminView unifies overview cards, StoragePanel renders segmented capacity bar, hides spurious 使用中 when unfiltered, and formats zh-CN 24h timestamps", async () => {

@@ -1,0 +1,24 @@
+var Dream = (() => {
+  const [operations, resources] = __POLICY__;
+  const denied = { allow: false, error: "OPERATION_DENIED" };
+  return {
+    connect() {
+      return { ready: true };
+    },
+    invoke(call) {
+      if (!call || typeof call !== "object" || !operations.includes(call.name) ||
+          call.version !== 1 || !call.input || typeof call.input !== "object" ||
+          Array.isArray(call.input)) return denied;
+      if (call.name === "records.request" && !resources.includes(call.input.resource)) return denied;
+      return {
+        allow: true,
+        call: {
+          name: call.name,
+          version: 1,
+          input: call.input,
+          ...(call.temporaryFile === true ? { temporaryFile: true } : {})
+        }
+      };
+    }
+  };
+})();

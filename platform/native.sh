@@ -15,6 +15,16 @@ cargo fetch --manifest-path platform/host/Cargo.toml --locked
 cargo test --manifest-path platform/host/Cargo.toml --locked --offline -- --test-threads=1
 bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
+check_android_jni() {
+  local library="$1" report="$2" method
+  llvm-readelf --wide --dyn-symbols "$library" > "$report"
+  for method in HotelActivity_start HotelActivity_stop HotelActivity_windowSession SystemVerification_nativeBind; do
+    awk -v symbol="Java_org_daydream_nativeapp_$method" '
+      $4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $8 == symbol { found = 1 }
+      END { exit !found }
+    ' "$report"
+  done
+}
 case "$target" in
   windows)
     products=(traveler studio admin)
@@ -29,8 +39,7 @@ case "$target" in
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
     cargo build --manifest-path platform/host/Cargo.toml --target aarch64-linux-android --lib --locked --release --offline
     shared="$CARGO_TARGET_DIR/aarch64-linux-android/release/libdaydream_native.so"
-    llvm-readelf --wide --dyn-symbols "$shared" > "$RUNNER_TEMP/android-exports"
-    for method in start stop; do grep -Fq "Java_org_daydream_nativeapp_HotelActivity_$method" "$RUNNER_TEMP/android-exports"; done
+    check_android_jni "$shared" "$RUNNER_TEMP/android-exports"
     ;;
   *) exit 2;;
 esac
@@ -70,11 +79,13 @@ if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "
   export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=x86_64-linux-android29-clang
   export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
   cargo build --manifest-path platform/host/Cargo.toml --target x86_64-linux-android --lib --locked --release --offline --features loopback-test-ca
+  emulator_library="$CARGO_TARGET_DIR/x86_64-linux-android/release/libdaydream_native.so"
+  check_android_jni "$emulator_library" "$RUNNER_TEMP/android-emulator-exports"
   testdir="$RUNNER_TEMP/ddh-emulator"
   mkdir "$testdir"
   for product in traveler admin; do
     python3 platform/package-android.py "$product" 0.3.1-preview "apps/web/v2/dist/$product" \
-        "$testdir/$product-emulator-unsigned.apk" "$CARGO_TARGET_DIR/x86_64-linux-android/release/libdaydream_native.so" --emulator
+        "$testdir/$product-emulator-unsigned.apk" "$emulator_library" --emulator
   done
   (cd "$testdir" && sha256sum *.apk > SHA256SUMS)
 fi

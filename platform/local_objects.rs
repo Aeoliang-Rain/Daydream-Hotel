@@ -127,6 +127,7 @@ impl Running {
             return local_attachments::access(
                 &mut self.transfer,
                 store.as_ref(),
+                &app.to_string(),
                 &key,
                 &object,
                 operation,

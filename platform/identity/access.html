@@ -46,7 +46,7 @@
 <label class="agreement"><input type="checkbox" id="accept">我同意授予上述权限</label>
 </div>
 <div id="cloudChoice" hidden>
-<fieldset id="presetGroup">
+<fieldset id="presetGroup" aria-describedby="presetScope">
 <legend>本次登录预设</legend>
 <div class="row">
 <label><input type="radio" name="loginPreset" value="personal" checked><span>个人</span></label>
@@ -55,6 +55,7 @@
 <label><input type="radio" name="loginPreset" value="script"><span>脚本（含 AI）</span></label>
 <label><input type="radio" name="loginPreset" value="custom"><span>自定义</span></label>
 </div>
+<p id="presetScope" aria-live="polite"></p>
 </fieldset>
 <details id="cloudPermsDisclosure" class="cloud-perms-card">
 <summary id="cloudPermsToggle" class="cloud-perms-head">

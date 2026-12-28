@@ -217,8 +217,7 @@ async fn put(
     )
     .await?;
     let current = reclamation::generation(t, k).await?;
-    let staged = stage.part.take();
-    let matched_stage = staged.filter(|p| {
+    let matched_stage = stage.part.take().filter(|p| {
         p.file == file
             && p.part == part
             && p.hash == h
@@ -226,11 +225,16 @@ async fn put(
             && p.object_key == current
             && p.bytes_len == bytes
     });
-    if let Some(pre) = matched_stage {
-        pre.put_result?;
-    } else {
-        disk.put(&current, h, b).await?;
+    if digest(&b) != h {
+        return Err(Fault(400, "BAD_CHECKSUM"));
     }
+    let pre = matched_stage.ok_or(CONFLICT)?;
+    pre.put_result?;
+    t.execute(
+        "DELETE FROM chunk_staging WHERE file_id=$1 AND part=$2 AND target=$3 AND object_key=$4",
+        &[&file, &part, &disk.target()?, &current],
+    )
+    .await?;
     t.execute(
         "INSERT INTO attachment_chunk VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
         &[&file, &part, &h, &current, &bytes],
@@ -390,6 +394,12 @@ async fn render_chunks(
 type PreviewSlot = tokio::sync::Mutex<Option<(Uuid, Vec<u8>)>>;
 static PREVIEWS: std::sync::LazyLock<[PreviewSlot; 16]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(None)));
+
+// Rendering is serialized per cache stripe, separately from the short read lock.
+// Waiters recheck the cache after the first render. Distinct images still use
+// the bounded decoder pool, and a cancelled render releases its guard.
+static RENDERING: std::sync::LazyLock<[tokio::sync::Mutex<()>; 64]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
 
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -615,6 +625,9 @@ pub(crate) async fn finish_fetch(plan: FetchPlan, disk: &Volume) -> Res<Value> {
             thumb,
             chunks,
         } => {
+            let _render = RENDERING[file.as_bytes()[0] as usize % RENDERING.len()]
+                .lock()
+                .await;
             if let Some(hit) = preview_cached(file).await {
                 return Ok(json!({
                     "data": STANDARD.encode(&hit),
@@ -698,6 +711,7 @@ async fn precompute_publish_io(
     disk: &Volume,
     user: Uuid,
     app: Uuid,
+    file: Uuid,
     kind: &str,
     data_chunks: &[(i32, String, String, i32)],
 ) -> Res<PreparedPublishData> {
@@ -721,12 +735,13 @@ async fn precompute_publish_io(
         let thumb_key = {
             let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
             let t = db.transaction().await?;
-            let generation = reclamation::generation(&t, &thumb_base).await?;
-            drop(t);
-            drop(db);
+            let generation =
+                reclamation::reserve_part(&t, disk, file, -1, &thumb_base, &thumb_hash, bytes_len)
+                    .await?;
+            t.commit().await?;
             generation
         };
-        disk.put(&thumb_key, &thumb_hash, bytes).await?;
+        staged_write(disk, &thumb_key, &thumb_hash, bytes).await?;
         all_refs.push(protection::ChunkRef {
             hash: thumb_hash.clone(),
             object_key: thumb_key.clone(),
@@ -743,6 +758,16 @@ async fn precompute_publish_io(
     };
     let stripes = protection::compute_stripes(disk, user, app, &all_refs).await?;
     Ok(PreparedPublishData { thumb, stripes })
+}
+
+async fn staged_write(disk: &Volume, key: &str, hash: &str, bytes: Vec<u8>) -> Res<()> {
+    // Stay well inside the reservation lifetime, even if the storage service stalls.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        disk.put(key, hash, bytes),
+    )
+    .await
+    .map_err(|_| Fault(503, "STORAGE_TIMEOUT"))?
 }
 
 /// Performs upload disk/S3/image/parity I/O completely OUTSIDE the main write
@@ -806,6 +831,10 @@ pub(crate) async fn prestage(
                 .await
                 .ok()??
                 .get(0);
+            control::lock(&t, false).await.ok()?;
+            hotel::check_upload_context(&t, uid, app, envelope, cmd)
+                .await
+                .ok()?;
             if !grant(&t, uid, app, "open").await.ok()? {
                 return None;
             }
@@ -816,13 +845,14 @@ pub(crate) async fn prestage(
                 return None;
             }
             let has_upload_grant = grant(&t, uid, app, "fileUpload").await.ok()?;
-            if !has_upload_grant {
+            if !has_upload_grant && cmd != "sealed" {
                 let sess = login(envelope)?;
                 let ok_consent = t
                     .query_opt(
                         "SELECT 1 FROM upload_consent
                          WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3
-                           AND login_session=$4 AND expires>now()",
+                           AND login_session=$4 AND epoch=(SELECT epoch FROM hotel_instance)
+                           AND expires>clock_timestamp()",
                         &[&uid, &app, &request, &sess],
                     )
                     .await
@@ -837,8 +867,18 @@ pub(crate) async fn prestage(
                     "SELECT a.bytes, a.epoch=(SELECT epoch FROM hotel_instance)
                      FROM attachment a
                      WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND a.request_id=$4
-                       AND a.committed IS NULL AND NOT a.cancelled AND a.expires>now()",
-                    &[&file, &uid, &app, &request],
+                       AND a.committed IS NULL AND NOT a.cancelled AND a.expires>clock_timestamp()
+                       AND $5 = EXISTS(SELECT 1 FROM secure_media sm WHERE sm.file_id=a.id)
+                       AND $6 = EXISTS(SELECT 1 FROM cloud_folder cf WHERE cf.file_id=a.id)
+                       FOR SHARE OF a",
+                    &[
+                        &file,
+                        &uid,
+                        &app,
+                        &request,
+                        &(cmd == "sealed"),
+                        &(cmd == "privacyRead"),
+                    ],
                 )
                 .await
                 .ok()??;
@@ -868,7 +908,24 @@ pub(crate) async fn prestage(
                 }
                 None => false,
             };
-            Some((base_key, current, already_saved))
+            let object = if already_saved {
+                current
+            } else {
+                let reserved = reclamation::reserve_part(
+                    &t,
+                    disk,
+                    file,
+                    part,
+                    &base_key,
+                    h,
+                    bytes.len() as i32,
+                )
+                .await
+                .ok()?;
+                t.commit().await.ok()?;
+                reserved
+            };
+            Some((base_key, object, already_saved))
         }
         .await;
         if let Some((base_key, object_key, already_saved)) = lookup {
@@ -876,7 +933,7 @@ pub(crate) async fn prestage(
             let put_result = if already_saved {
                 Ok(())
             } else {
-                disk.put(&object_key, h, bytes).await
+                staged_write(disk, &object_key, h, bytes).await
             };
             stage.part = Some(PreparedPart {
                 file,
@@ -933,6 +990,8 @@ pub(crate) async fn prestage(
             .await
             .ok()??
             .get(0);
+        control::lock(&t, false).await.ok()?;
+        hotel::check_upload_context(&t, uid, app, envelope, cmd).await.ok()?;
         if !grant(&t, uid, app, "open").await.ok()? {
             return None;
         }
@@ -949,8 +1008,13 @@ pub(crate) async fn prestage(
                  WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3
                    AND ($4::uuid IS NULL OR a.request_id=$4)
                    AND a.epoch=(SELECT epoch FROM hotel_instance)
-                   AND a.committed IS NULL AND NOT a.cancelled AND a.expires>now()",
-                &[&file, &uid, &app, &req_filter],
+                   AND a.committed IS NULL AND NOT a.cancelled AND a.expires>clock_timestamp()
+                   AND (a.kind NOT LIKE 'image/%' OR
+                        EXISTS(SELECT 1 FROM grants_v2 g WHERE g.traveler_id=$2 AND g.dream_id=$3 AND g.cap='fileUpload')
+                        OR EXISTS(SELECT 1 FROM upload_consent u WHERE u.traveler_id=$2 AND u.dream_id=$3
+                                  AND u.request_id=a.request_id AND u.login_session=$5 AND u.epoch=a.epoch
+                                  AND u.expires>clock_timestamp()))",
+                &[&file, &uid, &app, &req_filter, &login(envelope)],
             )
             .await
             .ok()??;
@@ -970,7 +1034,7 @@ pub(crate) async fn prestage(
     .await;
 
     if let Some((uid, kind, data_chunks)) = lookup {
-        let outcome = precompute_publish_io(pool, disk, uid, app, &kind, &data_chunks).await;
+        let outcome = precompute_publish_io(pool, disk, uid, app, file, &kind, &data_chunks).await;
         stage.publish = Some(PreparedPublish {
             file,
             user: uid,
@@ -1038,6 +1102,10 @@ async fn publish(
                     &[&file, &th.hash, &th.object_key, &th.bytes_len],
                 )
                 .await?;
+                t.execute(
+                    "DELETE FROM chunk_staging WHERE file_id=$1 AND part=-1 AND target=$2 AND object_key=$3",
+                    &[&file,&disk.target()?,&th.object_key],
+                ).await?;
                 thumb = Some(th.hash);
             }
             protection::commit_stripes(t, file, &data.stripes).await?;
@@ -1045,18 +1113,11 @@ async fn publish(
         }
     }
     if !used_precomputed {
-        thumb = if kind.starts_with("image/") {
-            let img_chunks: Vec<(String, String)> = current_chunks
-                .iter()
-                .map(|(_, h, k, _)| (h.clone(), k.clone()))
-                .collect();
-            let bytes = render_chunks(disk, &img_chunks, kind, 160).await?;
-            let h = digest(&bytes);
-            put(t, disk, file, -1, &key(user, app, &h), &h, bytes, stage).await?;
-            Some(h)
-        } else {
-            None
-        };
+        // An image may only be published with its verified, reserved thumbnail.
+        // Other ciphertext attachments in a multi-file message have no thumbnail.
+        if kind.starts_with("image/") {
+            return Err(CONFLICT);
+        }
         protection::protect(t, disk, user, app, file, false).await?;
     }
     let payload =
@@ -1584,20 +1645,23 @@ mod preview_tests {
         let png_key = key(Uuid::new_v4(), Uuid::new_v4(), &png_hash);
         disk.put(&png_key, &png_hash, png.clone()).await.unwrap();
         let file_id = Uuid::new_v4();
-        let first = finish_fetch(
-            FetchPlan::Preview {
-                file: file_id,
-                kind: "image/png".to_owned(),
-                bytes: png.len() as i32,
-                expected: png_hash.clone(),
-                pending_reserved: 0,
-                thumb: None,
-                chunks: vec![(png_hash.clone(), png_key.clone())],
-            },
-            &disk,
-        )
-        .await
-        .unwrap();
+        let concurrent = futures_util::future::join_all((0..5).map(|_| {
+            finish_fetch(
+                FetchPlan::Preview {
+                    file: file_id,
+                    kind: "image/png".to_owned(),
+                    bytes: png.len() as i32,
+                    expected: png_hash.clone(),
+                    pending_reserved: 0,
+                    thumb: None,
+                    chunks: vec![(png_hash.clone(), png_key.clone())],
+                },
+                &disk,
+            )
+        }))
+        .await;
+        let first = concurrent[0].as_ref().unwrap();
+        assert!(concurrent.iter().all(|v| v.as_ref().unwrap() == first));
         assert_eq!(first["kind"], "image/jpeg");
         let jpeg_bytes = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
         assert!(jpeg_bytes.starts_with(&[0xff, 0xd8]));

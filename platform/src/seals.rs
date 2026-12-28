@@ -239,8 +239,36 @@ pub async fn inspect(
     dream: Option<Uuid>,
 ) -> Res<(i64, u64)> {
     let (cutoff, mut repairs) = validate(t, id).await?;
-    let (mut last_user, mut last_app, mut last_key) = (Uuid::nil(), Uuid::nil(), String::new());
+    let mut cursor = InspectionCursor::default();
     loop {
+        let (finished, fixed) = cursor.advance(t, disk, cutoff, user, dream, false).await?;
+        repairs += fixed;
+        if finished {
+            return Ok((cutoff, repairs));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InspectionCursor {
+    last_user: Uuid,
+    last_app: Uuid,
+    last_key: String,
+}
+
+impl InspectionCursor {
+    /// A preview can drop its transaction after this batch. A confirmed
+    /// restore walks the same keys while retaining the exclusive boundary.
+    pub(crate) async fn advance(
+        &mut self,
+        t: &Transaction<'_>,
+        disk: &Volume,
+        cutoff: i64,
+        user: Option<Uuid>,
+        dream: Option<Uuid>,
+        yield_after_file: bool,
+    ) -> Res<(bool, u64)> {
+        let mut repairs = 0;
         let rows=t.query("WITH bound AS (
             SELECT DISTINCT ON(traveler_id,dream_id,k) change_id,traveler_id,dream_id,k,digest FROM journal WHERE change_id<=$1
             AND (traveler_id,dream_id,k)>($2,$3,$4)
@@ -248,27 +276,33 @@ pub async fn inspect(
             ORDER BY traveler_id,dream_id,k,change_id DESC)
             SELECT j.change_id,j.traveler_id,j.dream_id,j.k,j.digest,b.payload,b.replica FROM bound j
             LEFT JOIN record_blob b USING(digest) WHERE j.digest IS NOT NULL
-            ORDER BY j.traveler_id,j.dream_id,j.k LIMIT 64",&[&cutoff,&last_user,&last_app,&last_key,&user,&dream]).await?;
-        if rows.is_empty() {
-            break;
-        }
-        for row in &rows {
-            last_user = row.get(1);
-            last_app = row.get(2);
-            last_key = row.get(3);
+            ORDER BY j.traveler_id,j.dream_id,j.k LIMIT 64",&[&cutoff,&self.last_user,&self.last_app,&self.last_key,&user,&dream]).await?;
+        for (index, row) in rows.iter().enumerate() {
+            self.last_user = row.get(1);
+            self.last_app = row.get(2);
+            self.last_key = row.get(3);
             let h: &str = row.get(4);
             let (good, n) = heal(t, h, row.get(5), row.get(6)).await?;
             repairs += n;
-            let key: &str = row.get(3);
-            if key.starts_with("@file/") {
-                repairs += files::check_restore(t, disk, row.get(1), row.get(2), key, good).await?;
+            if self.last_key.starts_with("@file/") {
+                repairs += files::check_restore(
+                    t,
+                    disk,
+                    self.last_user,
+                    self.last_app,
+                    &self.last_key,
+                    good,
+                )
+                .await?;
+                // A single file may comprise several stripes. Release its
+                // transaction before reading another complete attachment.
+                if yield_after_file {
+                    return Ok((index + 1 == rows.len() && rows.len() < 64, repairs));
+                }
             }
         }
-        if rows.len() < 64 {
-            break;
-        }
+        Ok((rows.len() < 64, repairs))
     }
-    Ok((cutoff, repairs))
 }
 
 pub async fn verify(
@@ -526,6 +560,7 @@ pub enum StepResult {
     More,
     Done,
     Busy,
+    Idle,
 }
 
 fn is_integrity_fault(code: &str) -> bool {
@@ -535,70 +570,40 @@ fn is_integrity_fault(code: &str) -> bool {
     )
 }
 
-/// Executes at most ONE short-transaction batch (`batch_limit` objects) for either
-/// a targeted `job_id` or the oldest active `verify_job`.
-/// Releases both the DB connection and `pg_advisory_xact_lock_shared(208001)` at the end
-/// of every batch so concurrent logins and writes are never starved.
+/// Take one batch. A hint affects only the order, never eligibility: cancelled
+/// and completed jobs drop out, locked rows are skipped, and a stale hint
+/// falls back to the oldest active job. Release the connection and shared
+/// checkpoint fence between batches.
 pub async fn step_verify_job(
     pool: &deadpool_postgres::Pool,
     disk: &Volume,
-    target_job: Option<Uuid>,
+    hint: Option<Uuid>,
     batch_limit: i64,
 ) -> Res<StepResult> {
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
     let t = db.transaction().await?;
-    let job_row = match target_job {
-        Some(jid) => {
-            t.query_opt(
-                "SELECT id, point, actor, status, cutoff, last_user, last_app, last_key, checked, repairs
-                 FROM verify_job WHERE id=$1 AND status IN ('queued','running') FOR UPDATE SKIP LOCKED",
-                &[&jid],
-            )
-            .await?
-        }
-        None => {
-            t.query_opt(
-                "SELECT id, point, actor, status, cutoff, last_user, last_app, last_key, checked, repairs
-                 FROM verify_job WHERE status IN ('queued','running')
-                 ORDER BY started ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+    let job_row = t
+        .query_opt(
+            "SELECT id, point, actor, status, cutoff, last_user, last_app, last_key, checked, repairs
+             FROM verify_job WHERE status IN ('queued','running')
+             ORDER BY (id=$1) DESC, started ASC LIMIT 1 FOR UPDATE SKIP LOCKED",
+            &[&hint],
+        )
+        .await?;
+    let Some(row) = job_row else {
+        let active = t
+            .query_opt(
+                "SELECT 1 FROM verify_job WHERE status IN ('queued','running') LIMIT 1",
                 &[],
             )
             .await?
-        }
-    };
-    let Some(row) = job_row else {
-        let outcome = match target_job {
-            Some(jid) => {
-                let still_active = t
-                    .query_opt(
-                        "SELECT 1 FROM verify_job WHERE id=$1 AND status IN ('queued','running')",
-                        &[&jid],
-                    )
-                    .await?
-                    .is_some();
-                if still_active {
-                    StepResult::Busy
-                } else {
-                    StepResult::Done
-                }
-            }
-            None => {
-                let any_active = t
-                    .query_opt(
-                        "SELECT 1 FROM verify_job WHERE status IN ('queued','running') LIMIT 1",
-                        &[],
-                    )
-                    .await?
-                    .is_some();
-                if any_active {
-                    StepResult::Busy
-                } else {
-                    StepResult::Done
-                }
-            }
-        };
+            .is_some();
         t.commit().await?;
-        return Ok(outcome);
+        return Ok(if active {
+            StepResult::Busy
+        } else {
+            StepResult::Idle
+        });
     };
     let job_id: Uuid = row.get(0);
     let point: Uuid = row.get(1);
@@ -750,40 +755,162 @@ async fn finish_job(
     Ok(())
 }
 
-/// Runs chunked batches for `job_id` up to `budget` (kept well below the 25s HTTP timeout).
-/// Small/medium checkpoints finish inline and return `status = "completed", valid = ...`;
-/// 100 GiB checkpoints return `status = "running", pending = true` while the background
-/// worker continues without ever triggering an empty HTTP 408 timeout.
-pub async fn advance_bounded(
+/// Compatibility callers may receive a small checkpoint's final result. Give
+/// slow jobs a head start, but reserve ample time inside the 12 s response
+/// target for admission, transport and scheduling. Only the read may time out,
+/// never an in-progress repair. An unfinished response retains the job ID.
+pub async fn wait_for_job(
     pool: &deadpool_postgres::Pool,
-    disk: &Volume,
     job_id: Uuid,
-    budget: std::time::Duration,
+    initial: Value,
+    started: tokio::time::Instant,
+    hint: impl Fn(),
 ) -> Res<Value> {
-    let deadline = std::time::Instant::now() + budget;
-    while std::time::Instant::now() < deadline {
-        match step_verify_job(pool, disk, Some(job_id), 64).await? {
-            StepResult::More => tokio::task::yield_now().await,
-            StepResult::Busy => {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(remaining.min(std::time::Duration::from_millis(50))).await;
-            }
-            StepResult::Done => break,
+    let deadline = started + std::time::Duration::from_secs(5);
+    wait_for_status(initial, deadline, hint, || async {
+        let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
+        let t = db.transaction().await?;
+        let st = job_status(&t, job_id).await?;
+        t.commit().await?;
+        Ok(st)
+    })
+    .await
+}
+
+async fn wait_for_status<F, R>(
+    mut last: Value,
+    deadline: tokio::time::Instant,
+    hint: impl Fn(),
+    mut read: F,
+) -> Res<Value>
+where
+    F: FnMut() -> R,
+    R: std::future::Future<Output = Res<Value>>,
+{
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep_until, timeout_at};
+    let job_id = last["jobId"].clone();
+    let mut checked = last["checked"].as_u64().unwrap_or_default();
+    let mut delay = Duration::from_millis(20);
+    while last["pending"] == true {
+        let next = Instant::now() + delay;
+        if next >= deadline {
+            break;
         }
+        sleep_until(next).await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        let status = match timeout_at(deadline, read()).await {
+            Ok(result) => result?,
+            Err(_) => break,
+        };
+        // One best-effort hint per observed advance, after releasing the read
+        // transaction. A full channel never causes retries at the same count.
+        if status["pending"] == true
+            && status["jobId"] == job_id
+            && let Some(count) = status["checked"].as_u64()
+            && count > checked
+            && Instant::now() < deadline
+        {
+            checked = count;
+            hint();
+        }
+        last = status;
+        delay = (delay * 2).min(Duration::from_millis(250));
     }
-    let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-    let t = db.transaction().await?;
-    let st = job_status(&t, job_id).await?;
-    t.commit().await?;
-    Ok(st)
+    Ok(last)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compatibility_returns_committed_progress_or_the_actual_terminal_state() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+        let queued = json!({"jobId": "a", "pending": true, "checked": 0, "valid": false});
+        let progress = json!({"jobId": "a", "pending": true, "checked": 64, "valid": false});
+        for status in ["completed", "failed", "cancelled"] {
+            let terminal = json!({
+                "jobId": "a", "pending": false, "status": status, "checked": 128, "valid": status == "completed"
+            });
+            let mut updates = [progress.clone(), terminal.clone()].into_iter();
+            let hints = std::cell::Cell::new(0);
+            let actual = wait_for_status(
+                queued.clone(),
+                Instant::now() + Duration::from_secs(5),
+                || hints.set(hints.get() + 1),
+                || std::future::ready(Ok(updates.next().expect("no read after completion"))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual, terminal);
+            assert_eq!(hints.get(), 1);
+        }
+        // A stalled status read must not turn a pending job into a pass or failure.
+        let actual = wait_for_status(
+            progress.clone(),
+            Instant::now() + Duration::from_millis(120),
+            || panic!("hint on timeout"),
+            || std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, progress);
+        let exhausted = wait_for_status(
+            queued.clone(),
+            Instant::now(),
+            || panic!("hint after deadline"),
+            || std::future::ready(Err(Fault(500, "READ_PAST_DEADLINE"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exhausted, queued);
+    }
+
+    #[tokio::test]
+    async fn compatibility_hints_only_for_new_pending_progress_on_the_same_job() {
+        let state = |job, n, pending| json!({"jobId": job, "checked": n, "pending": pending});
+        let initial = state("a", 64, true);
+        let done = state("a", 256, false);
+        let mut updates = [
+            (0, initial.clone()),
+            (0, state("b", 128, true)),
+            (0, state("a", 128, true)),
+            (1, state("a", 128, true)),
+            (1, state("a", 192, true)),
+            (2, done.clone()),
+        ]
+        .into_iter();
+        let hints = std::cell::Cell::new(0);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(0).unwrap();
+        let result = wait_for_status(
+            initial,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            || {
+                hints.set(hints.get() + 1);
+                let _ = tx.try_send(hints.get());
+            },
+            || {
+                let (before, next) = updates.next().expect("read after completion");
+                assert_eq!(hints.get(), before);
+                if before == 1 && next["checked"] == 128 {
+                    // The first hint hit a full queue. Free its slot before
+                    // returning the same count and check that it is not retried.
+                    assert_eq!(rx.try_recv().unwrap(), 0);
+                }
+                std::future::ready(Ok(next))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, done);
+        assert_eq!(hints.get(), 2);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+    }
 
     #[test]
     fn integrity_fault_classifier_excludes_transient_db_and_volume_errors() {

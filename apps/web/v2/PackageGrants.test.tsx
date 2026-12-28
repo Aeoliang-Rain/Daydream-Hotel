@@ -9,7 +9,7 @@ test("separates required native capabilities and binds a later review to missing
   const active = { required, granted: ["open", ...required], online: true, busy: false, revoke };
   const { rerender } = render(<PackageGrants {...active} />);
   fireEvent.click(screen.getByRole("button", { name: "撤回本机计算并关闭梦境" }));
-  expect(revoke.mock.calls).toEqual([["localCompute"]]);
+  expect(revoke.mock.calls).toEqual([["localCompute", "本机计算"]]);
   const granted = ["open", "mediaPlayback", "localState"];
   rerender(<PackageGrants {...active} granted={granted} />);
   expect(screen.queryByRole("button", { name: "撤回本机计算并关闭梦境" })).toBeNull();

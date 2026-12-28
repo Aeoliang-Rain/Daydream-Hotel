@@ -14,6 +14,7 @@ import pg from "../apps/api/node_modules/pg/esm/index.mjs";
 import { bindHost } from "./sdk/dist/host.js";
 import * as current from "./sdk/dist/index.js";
 import { testPort } from "./transfer/test-port.mjs";
+import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 import { fixtureSource, sourceFixture } from "./verify-source.mjs";
 
 const url = process.env.TEST_DATABASE_URL;
@@ -123,6 +124,13 @@ async function owner() {
   await db.query(
     "INSERT INTO traveler(subject,name,creator) VALUES ('alice','旅者',true),('bob','另一旅者',false)",
   );
+}
+// Pre-policy databases cannot manufacture an operator's publication or consent.
+// Record the decisions explicitly, in this isolated verification database only.
+async function currentTerms() {
+  await db.query("INSERT INTO traveler(subject,name,operator) VALUES ('test-operator','测试运营者',true)");
+  await readyAccounts(db, false);
+  await prepareEditionTerms(db);
 }
 async function install(pkg, slug = "library") {
   await db.query(
@@ -312,6 +320,8 @@ try {
   // pre-existing private notes. Do not republish or resign the old edition.
   await server(binary, fixture.publicKey, "", async (rpc, health) => {
     assert.deepEqual(health.protocols, [5, 4]);
+    assert.equal((await rpc("catalog", {}, "traveler", 409)).error, "POLICY_NOT_PUBLISHED");
+    await currentTerms();
     await library(rpc, current, bindHost, fixture, true);
     const ctx = { ...identity(fixture, current), epoch: 1, key: "reading-notes" };
     await rpc("open", { ...ctx, protocolVersion: 3 }, "traveler", 409);
@@ -383,6 +393,7 @@ try {
     await owner();
     await registry.setup();
     await install(legacy);
+    await currentTerms();
     await rpc("publish", publication(legacy), "studio", 409);
     assert(!current.supportsLibrary(three, health.protocols));
   });
@@ -393,6 +404,7 @@ try {
     await library(rpc, current, bindHost, legacy, false);
     await db.query("UPDATE dream SET slug='archive' WHERE id=$1", [legacy.dream]);
     await install(program);
+    await prepareEditionTerms(db);
     await rpc("publish", publication(program), "studio");
     await executable(rpc);
   });

@@ -358,6 +358,17 @@ impl Binding {
         }
         Ok(())
     }
+    // Called only after identify has set both fields from a verified "me" response.
+    // The document cannot possess its new generation until this call returns.
+    pub(super) fn verify_identified(&self, me: &Value) -> Outcome<()> {
+        if self.owner.is_none()
+            || self.owner.as_deref() != me["id"].as_str()
+            || me["context"].as_str() != Some(self.generation.as_str())
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
     pub(super) async fn identify(
         &mut self,
         product: &str,
@@ -481,7 +492,7 @@ impl Binding {
         })
         .await
     }
-    fn borrowed_session(&self, cookie: &str) -> bool {
+    pub(super) fn borrowed_session(&self, cookie: &str) -> bool {
         self.owner.is_none()
             && self.expected.as_ref().and_then(|p| p.session.as_deref()) == Some(cookie)
     }
@@ -685,7 +696,8 @@ pub(super) async fn handle(
             c.binding.policy = p.policy;
             c.binding.expected = Some(p);
             let out =
-                json!({"entry":c.entry,"modes":c.modes,"legal":c.legal,"signed":c.session.is_some()});
+                json!({"entry":c.entry,"modes":c.modes,"legal":c.legal,"signed":c.session.is_some(),
+                       "profile":c.binding.expected.as_ref().map(|p| &p.id)});
             let mut state = s.connection.lock().await;
             check(&s, &h)?;
             if state.is_some() {
@@ -748,6 +760,9 @@ pub(super) async fn handle(
         _ => Err(bad()),
     }
 }
+
+#[cfg(all(test, windows))]
+mod preset_tests;
 
 #[cfg(test)]
 mod tests {
@@ -844,6 +859,21 @@ mod tests {
         assert!(!b.borrowed_session("different-login"));
         b.owner = Some("a".into());
         assert!(!b.borrowed_session(&cookie));
+    }
+    #[test]
+    fn first_me_survives_restore_but_never_authorizes_an_unbound_document() {
+        let p = profile("a");
+        let mut binding = Binding::new(p.route, &json!({})).unwrap();
+        let response = json!({"id":"a", "context":binding.generation});
+        assert!(binding.verify_identified(&response).is_err());
+        binding.owner = Some("a".into());
+        assert!(binding.verify_identified(&response).is_ok());
+        assert!(binding.verify(&HeaderMap::new()).is_err());
+        binding.owner = Some("b".into());
+        assert!(binding.verify_identified(&response).is_err());
+        binding.owner = Some("a".into());
+        binding.generation = Uuid::new_v4().to_string();
+        assert!(binding.verify_identified(&response).is_err());
     }
     #[test]
     fn stale_document_cannot_issue_commands() {

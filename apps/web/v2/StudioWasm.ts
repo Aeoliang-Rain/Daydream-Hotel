@@ -26,7 +26,10 @@ export function invokeWorker(
       end("BAD_MODULE");
     };
     try {
-      worker.postMessage({ code, mib, input }, [code.buffer]);
+      // A caller may reuse this view or share its backing store with other
+      // modules. Transfer only an exact, worker-owned copy.
+      const bytes = new Uint8Array(code);
+      worker.postMessage({ code: bytes, mib, input }, [bytes.buffer]);
     } catch {
       end("BAD_MODULE");
     }

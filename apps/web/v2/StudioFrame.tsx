@@ -131,7 +131,11 @@ export function StudioFrame({ program }: { program: Program }) {
   const geometry = JSON.stringify(effective);
   useEffect(() => {
     if (!canvas.current) return;
-    const host = canvas.current.closest<HTMLElement>(".creator") ?? canvas.current;
+    // The scrollport is the host. The creator form grows with help text and
+    // the canvas is sized by the simulated environment itself.
+    const host =
+      canvas.current.closest<HTMLElement>("main.content") ??
+      canvas.current.ownerDocument.documentElement;
     return environment(host).listen((e) => observe(e.actualEnvironment));
   }, []);
   useEffect(() => {

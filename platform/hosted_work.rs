@@ -8,7 +8,7 @@ impl Sessions {
             .lock()
             .map_err(|_| CLOSED)?
             .get(app)
-            .cloned()
+            .map(|slot| slot.run.clone())
             .ok_or(CLOSED)
     }
     pub(crate) fn detach_hosted(&self, app: &str) {
@@ -62,6 +62,7 @@ impl Sessions {
         let response=running.compute(&json!({"operation":"compute.load","input":{"module":target["module"],"mode":"session"}}))?;
         let id = text(&response, "id")?;
         running.tasks.work.get_mut(id).ok_or(UNKNOWN)?.hosted = true;
+        running.last_active = Instant::now();
         Ok(id.to_owned())
     }
     pub(crate) fn host_readable(&self, v: &Value, source: &str) -> bool {
@@ -111,6 +112,10 @@ impl Sessions {
       active.selected=current;
       let result=result?;
       if result.get("access").is_some() || !result["result"].is_object(){return Err(DENIED)}
+      // A completed pulse counts as activity. It cannot renew the foreground
+      // authorization check or grant a new channel.
+      if !active.is_live() { return Err(CLOSED) }
+      active.last_active = Instant::now();
       Ok(result["result"].clone())
     }).await.map_err(|_|CLOSED)?
     }
@@ -189,6 +194,36 @@ mod tests {
         runs.host_cancel(&app, &id);
         assert_eq!(runs.host_tick(data, id, 3, limits()).await, Err(UNKNOWN));
     }
+    #[tokio::test]
+    async fn verified_pulses_refresh_idle_time_without_renewing_foreground_authority() {
+        let (runs, data, _) = setup().await;
+        let app = data["dream"].as_str().unwrap();
+        let id = runs.host_session(&data).unwrap();
+        let run = runs.hosted_run(app).unwrap();
+        let stale = Instant::now() - IDLE_TTL - Duration::from_secs(1);
+        {
+            let mut active = run.lock().unwrap();
+            active.checked = stale;
+            active.last_active = stale;
+        }
+        runs.host_tick(data.clone(), id.clone(), 0, limits())
+            .await
+            .unwrap();
+        runs.prune_idle(IDLE_TTL);
+        assert!(runs.hosted_run(app).is_ok());
+        assert_eq!(run.lock().unwrap().checked, stale);
+        assert!(!runs.host_readable(&data, "main"));
+        run.lock().unwrap().last_active = stale;
+        let mut expired = data.clone();
+        expired["epoch"] = json!(42);
+        assert_eq!(
+            runs.host_tick(expired, id.clone(), 1, limits()).await,
+            Err(CLOSED)
+        );
+        runs.prune_idle(IDLE_TTL);
+        assert_eq!(runs.host_tick(data, id, 1, limits()).await, Err(CLOSED));
+    }
+
     #[tokio::test]
     async fn tightened_limits_and_withdrawal_drop_the_hosted_instance() {
         let (runs, data, _) = setup().await;

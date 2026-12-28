@@ -51,8 +51,8 @@ const stepDigests = {
   deleted_dev: "b6a4e5e0e271229b181c2669da4493c20ce5c8bff8b8c478b0d68a3b73b1573f",
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
   full: "808bfb1fdf36fa5afdb9189fe473fc4bb01630a2ae9332cf4ad9f2aa17548956",
-  windows: "bf322cc1735f6ed4c2779411d01868f951be3565515fd1841ca69b41f62a076a",
-  android: "efeb021c2d1023fecf12d1ac782ec022e7ab3162f077ae08aa1a5f26d75f71d6",
+  windows: "518b1b8b130c49d45fc2df14e43f67b5833f4030346ae17629f343486aecbcc0",
+  android: "da42d9fe6a1fc9e7fe8bea850be7254bb32bfc0a732b65696ce06f9b29ae8eab",
   sign: "f63269974d0ca452a03913eb3bedda4b49a2b2f10fdad8f45fa9266ee0714d3f",
 };
 export function checkWorkflow(data, file = "ci.yml") {

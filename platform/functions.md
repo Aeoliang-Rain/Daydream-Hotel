@@ -4,7 +4,7 @@
 
 ## 构建晨光积分
 
-`examples/points` 包含一个 TypeScript 前端和一个使用 `daydream-guest` 的 Rust 云模块。它无需本地梦境模块。已构建的 `cloud/points.wasm` 对应 `cloud/src/lib.rs`。按项目构建说明安装 SDK 与 Rust 的 `wasm32-unknown-unknown` 目标后，在此目录执行以下操作。
+`examples/points` 包含一个 TypeScript 前端和一个使用 `daydream-guest` 的 Rust 云模块。它用本地转发声明限定可请求的积分操作。积分计算与发放仍由云模块完成。已构建的 `cloud/points.wasm` 对应 `cloud/src/lib.rs`。按项目构建说明安装 SDK 与 Rust 的 `wasm32-unknown-unknown` 目标后，在此目录执行以下操作。
 
 1. 在 `cloud` 中用 `cargo build --locked --release --target wasm32-unknown-unknown` 生成 `cloud_points.wasm`。对公开构建使用 `--remap-path-prefix` 映射本机目录，将产物放回 `cloud/points.wasm`。
 2. 在示例项目目录执行 `daydream build .` 与 `daydream verify .`。通过酒店验证的完整包保存在酒店。目录和 `open` 的返回体不会包含云模块字节。需要保密源代码的项目还应独立控制源仓库的可见性。

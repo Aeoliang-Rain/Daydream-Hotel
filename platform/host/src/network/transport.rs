@@ -89,6 +89,23 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 }
 
 pub(super) async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Result<SocketAddr> {
+    endpoint_with(u, zone, port, hotel, resolve).await
+}
+
+async fn resolve(name: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    Ok(tokio::net::lookup_host((name, port))
+        .await
+        .map_err(|_| FAILED)?
+        .collect())
+}
+
+pub(super) async fn endpoint_with(
+    u: &Url,
+    zone: &str,
+    port: u16,
+    hotel: &str,
+    lookup: impl AsyncFn(&str, u16) -> Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr> {
     let name = u.host_str().ok_or(INVALID)?.trim_matches(['[', ']']);
     let dest = u.port_or_known_default().ok_or(INVALID)?;
     let origin = Url::parse(hotel).map_err(|_| DENY)?;
@@ -102,22 +119,22 @@ pub(super) async fn endpoint(u: &Url, zone: &str, port: u16, hotel: &str) -> Res
     let mut hotel_ips: Vec<IpAddr> = Vec::new();
     if let Ok(literal) = origin_host.parse::<IpAddr>() {
         hotel_ips.push(canonical_ip(literal));
-    } else if let Ok(addrs) =
-        tokio::net::lookup_host((origin_host, origin_port.unwrap_or(443))).await
-    {
-        for sa in addrs {
+    } else {
+        // A missing origin address set cannot authorize any destination.
+        // Retry resolution on the next request, without changing login state.
+        for sa in lookup(origin_host, origin_port.unwrap_or(443)).await? {
             let ip = canonical_ip(sa.ip());
             if !hotel_ips.contains(&ip) {
                 hotel_ips.push(ip);
             }
         }
     }
+    if hotel_ips.is_empty() {
+        return Err(FAILED);
+    }
     let hotel_is_loopback = origin_host.eq_ignore_ascii_case("localhost")
         || hotel_ips.iter().any(|ip| ip.is_loopback());
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((name, dest))
-        .await
-        .map_err(|_| FAILED)?
-        .collect();
+    let resolved = lookup(name, dest).await?;
     let next = *resolved.first().ok_or(FAILED)?;
     for sa in &resolved {
         let ip = canonical_ip(sa.ip());

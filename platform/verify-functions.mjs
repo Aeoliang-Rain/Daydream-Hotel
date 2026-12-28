@@ -115,12 +115,14 @@ export async function prepareConnectors(root, handlePush) {
     await once(server, "listening");
     const endpoint = `https://connector.test:${server.address().port}/charges`;
     const relayCa = readFileSync(file("ca.crt"), "utf8");
-    writeFileSync(
-      file("services.json"),
-      JSON.stringify([
-        { id: "test", endpoint, relayCa, address: "127.0.0.1", maxCost: 10, whitelist: true },
-      ]),
-    );
+    const configure = (whitelist) =>
+      writeFileSync(
+        file("services.json"),
+        JSON.stringify([
+          { id: "test", endpoint, relayCa, address: "127.0.0.1", maxCost: 10, whitelist },
+        ]),
+      );
+    configure(true);
     writeFileSync(file("master"), randomBytes(32), { mode: 0o600 });
     return {
       env: {
@@ -132,6 +134,7 @@ export async function prepareConnectors(root, handlePush) {
       credentials,
       attempts,
       receipts,
+      configure,
       endpoint,
       close,
     };
@@ -232,6 +235,9 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
     assert.equal(visible[0].declared.ceiling, 10);
     assert.deepEqual(visible[0].uses, service.actions[0].cloud.payers);
     assert(!("operation" in visible[0].declared));
+    const page = await rpc("listConnectors", { dream, pageSize: 1 }, product);
+    assert.deepEqual(page.items, visible);
+    assert.equal(page.after, undefined);
   }
   await rpc("listConnectors", { dream }, "studio", 403, "bob");
   const creator = connectorAdministration(transport("studio"), target);
@@ -346,6 +352,10 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   await invoke(select("creator"), 403);
   assert.equal(attempts.length, 1);
   await mode("whitelist");
+  fixture.configure(false);
+  assert.equal((await invoke(select("traveler"), 403)).error, "EGRESS_DENIED");
+  assert.equal(attempts.length, 1);
+  fixture.configure(true);
   const personal = select("traveler");
   await allow(personal);
   await invoke(personal, 403, "bob");
@@ -416,7 +426,27 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   );
   assert.equal((await lookup("studio")).length, 2);
   assert.equal((await lookup("admin")).length, 2);
-  console.log("Connector directory excludes other owners and retains scoped historical statements");
+  // A second normal publication exercises an actual page boundary. Do not
+  // split a dream's historical billing entries from its active declaration.
+  const source = fixtureSource(db, "service-index");
+  const other = await rpc("create", {
+    slug: "service-index", title: "目录分页验证", summary: "另一份服务", category: "生活", source,
+  }, "studio");
+  await publish(service, "51".repeat(32), undefined, { dream: other.id, source });
+  for (const product of ["traveler", "studio", "admin"]) {
+    const original = await rpc("listConnectors", {}, product);
+    const page1 = await rpc("listConnectors", { pageSize: 1 }, product);
+    assert.equal(page1.after, page1.items[0].dream);
+    const page2 = await rpc("listConnectors", { pageSize: 1, after: page1.after }, product);
+    assert.equal(page2.after, undefined);
+    assert.equal(new Set(page1.items.map((item) => item.dream)).size, 1);
+    assert.equal(new Set(page2.items.map((item) => item.dream)).size, 1);
+    assert.notEqual(page1.items[0].dream, page2.items[0].dream);
+    const paged = [...page1.items, ...page2.items];
+    assert.deepEqual(paged, original.sort((a, b) => a.dream.localeCompare(b.dream)));
+  }
+  await rpc("listConnectors", { pageSize: 0 }, "traveler", 400);
+  console.log("PASS connector directory pagination, historical scopes and configuration refresh");
   await rpc(
     "allowFunction",
     { ...actor, ...changed, ...select("instance"), allow: true },
@@ -498,7 +528,8 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
     readFileSync(new URL("./examples/points/dream.json", import.meta.url), "utf8"),
   );
   assert.equal(pkg.layers.issuer.kind, "wasm");
-  async function publish(pkg, revision, base) {
+  const primary = { dream, source };
+  async function publish(pkg, revision, base, { dream, source } = primary) {
     const h = digest(pkg);
     const signature = sign(
       null,

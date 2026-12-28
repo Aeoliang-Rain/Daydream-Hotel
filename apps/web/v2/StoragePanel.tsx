@@ -198,7 +198,8 @@ type Usage = {
   };
   metrics: {
     database?: number;
-    bytes: number;
+    bytes: number | null;
+    databaseHour?: string | null;
     metadata: number;
     historical: number;
     staged: number;
@@ -329,6 +330,7 @@ export function StoragePanel({
         "fileStorage",
         {
           includeTables: false,
+          allowPendingDatabaseSize: true,
           traveler: filter.traveler || null,
           dream: filter.dream || null,
           kind: filter.kind || null,
@@ -999,6 +1001,26 @@ const actions: Record<string, string> = {
   removedChunk: "删除无引用分块",
   removalDeferred: "暂缓删除",
 };
+function verificationSummary({ action, detail }: Usage["metrics"]["recent"][number]) {
+  if (!["verifyPointQueued", "cancelVerifyPoint", "verifyPoint"].includes(action)) return;
+  const { point, jobId, status, valid, checked, repairs, problem } = detail;
+  const fields: string[] = [];
+  if (typeof point === "string" && point) fields.push(`恢复点 ${point}`);
+  if (typeof jobId === "string" && jobId) fields.push(`任务号 ${jobId}`);
+  // Queue and cancellation receipts also carry valid=false. Only verification
+  // results establish validity, and older results may have no task identifier.
+  if (action === "verifyPointQueued" && status === "queued") fields.push("已入队");
+  if (action === "cancelVerifyPoint" && status === "cancelled") fields.push("已取消");
+  if (action === "verifyPoint" && typeof valid === "boolean")
+    fields.push(valid ? "校验通过" : "校验未通过");
+  if (typeof checked === "number" && Number.isSafeInteger(checked) && checked >= 0)
+    fields.push(`已核对 ${checked} 项`);
+  if (typeof repairs === "number" && Number.isSafeInteger(repairs) && repairs >= 0)
+    fields.push(`已修复 ${repairs} 项`);
+  if (typeof problem === "string" && problem) fields.push(problem);
+  return fields.join(" · ");
+}
+
 function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
   const { metrics: m, previewCache: cache } = view;
   const [message, tell] = useState("");
@@ -1045,12 +1067,15 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
         }).map(([label, size]) => (
           <div className="panel" key={label}>
             <small>{label}</small>
-            <h3>{bytes(size)}</h3>
+            <h3>{size == null ? "暂无采样" : bytes(size)}</h3>
+            {label === "业务数据库" && m.databaseHour && (
+              <small>每小时采样 · {formatDateTime(new Date(m.databaseHour))} 所在时段</small>
+            )}
           </div>
         ))}
       </div>
       <small>
-        数据库分项包含在整库统计内。身份服务、独立仓库、异机备份和系统其他用量尚无独立计量。高清预览只占内存，基础缩略图与原件一起保留。
+        整库用量按小时采样，分项按本次查询统计，时间可能不同。身份服务、独立仓库、异机备份和系统其他用量尚无独立计量。高清预览只占内存，基础缩略图与原件一起保留。
       </small>
       <small>
         已缓存 {cache.entries} 份高清预览，上限 {bytes(cache.maxBytes)}。
@@ -1085,19 +1110,27 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
       </details>
       <details>
         <summary>最近的存储操作 · 最多 30 条</summary>
-        {m.recent.map((e, i) => (
-          <div key={e.at + String(i)} className="panel">
-            <strong>{actions[e.action] || e.action}</strong> · {formatDateTime(new Date(e.at))} ·{" "}
-            {e.actor || "系统"}
-            <p>
-              {e.detail.point && typeof e.detail.point === "string" ? e.detail.point : null}
-              {typeof e.detail.phase === "string" && phases[e.detail.phase]}
-              {typeof e.detail.bytes === "number" && bytes(e.detail.bytes)}
-              {typeof e.detail.count === "number" && ` · ${e.detail.count} 项`}
-              {typeof e.detail.problem === "string" && e.detail.problem}
-            </p>
-          </div>
-        ))}
+        {m.recent.map((e, i) => {
+          const verification = verificationSummary(e);
+          const actor = e.actor || (verification === undefined ? "系统" : null);
+          return (
+            <div key={e.at + String(i)} className="panel">
+              <strong>{actions[e.action] || e.action}</strong> · {formatDateTime(new Date(e.at))}
+              {actor && ` · ${actor}`}
+              {verification !== undefined ? (
+                <p style={{ overflowWrap: "anywhere" }}>{verification}</p>
+              ) : (
+                <p>
+                  {e.detail.point && typeof e.detail.point === "string" ? e.detail.point : null}
+                  {typeof e.detail.phase === "string" && phases[e.detail.phase]}
+                  {typeof e.detail.bytes === "number" && bytes(e.detail.bytes)}
+                  {typeof e.detail.count === "number" && ` · ${e.detail.count} 项`}
+                  {typeof e.detail.problem === "string" && e.detail.problem}
+                </p>
+              )}
+            </div>
+          );
+        })}
       </details>
     </div>
   );

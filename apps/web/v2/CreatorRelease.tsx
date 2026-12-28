@@ -231,6 +231,12 @@ export function CreatorRelease({
   const [busy, wait] = useState(false);
   const [attested, mark] = useState<string[]>([]);
   const [note, announce] = useState("");
+  const [terms, setTerms] = useState<"checking" | "ready" | "missing" | "stale" | "unknown">(
+    "checking",
+  );
+  const [check, checkAgain] = useState(0);
+  const [openRequest, openTerms] = useState(0);
+  const [confirmStatus, requireRefresh] = useState(false);
   const current = base === digest;
   const { ask, dialog } = useDecision();
   const live = useRef(true);
@@ -268,6 +274,28 @@ export function CreatorRelease({
       controller.abort();
     };
   }, [job.revision, job.version, project.id, digest, base, current, attempt]);
+  useEffect(() => {
+    if (!digest || !info || current || debug || job.revoked) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void check;
+    setTerms("checking");
+    announce("");
+    const scope = { dream: project.id, digest };
+    void rpc<{ snapshot: { scope: string } }>("legalRead", scope, signal).then(
+      (result) => {
+        if (!signal.aborted)
+          setTerms(result?.snapshot?.scope === `${project.id}@${digest}` ? "ready" : "unknown");
+      },
+      (e) => {
+        if (signal.aborted) return;
+        if (e instanceof Error && e.message === "POLICY_NOT_PUBLISHED") setTerms("missing");
+        else if (e instanceof Error && e.message === "LEGAL_REVIEW_STALE") setTerms("stale");
+        else setTerms("unknown");
+      },
+    );
+    return () => controller.abort();
+  }, [info, digest, project.id, current, debug, job.revoked, check]);
   const cutoff = Math.floor(Date.parse(deadline) / 1000);
   const timeOK = () => plan !== "deadline" || (cutoff > Date.now() / 1000 && cutoff < 4102444800);
   if (!digest || job.status !== "verified") return null;
@@ -302,6 +330,8 @@ export function CreatorRelease({
   const submit = async () => {
     if (
       !reviewed ||
+      terms !== "ready" ||
+      confirmStatus ||
       !timeOK() ||
       !live.current ||
       busy ||
@@ -312,6 +342,8 @@ export function CreatorRelease({
     )
       return;
     wait(true);
+    announce("");
+    let published = false;
     const policy = base ? plan : "compatible";
     const limit =
       policy === "deadline"
@@ -340,8 +372,22 @@ export function CreatorRelease({
         policy === "deadline" ? cutoff : undefined,
         corrections.map((c) => c.receipt),
       );
+      published = true;
+      requireRefresh(true);
       await changed();
     } catch (e) {
+      if (published) {
+        announce("上架已成功。项目记录未刷新，请重新读取。");
+        throw e;
+      }
+      if (e instanceof Error && e.message === "POLICY_NOT_PUBLISHED") {
+        setTerms("missing");
+        return;
+      }
+      if (e instanceof Error && e.message === "LEGAL_REVIEW_STALE") {
+        setTerms("stale");
+        return;
+      }
       if (e instanceof Error && e.message === "WRITE_CONFLICT") {
         announce("当前版本已变化。请刷新，重新核对版本和策略。");
         return;
@@ -359,7 +405,50 @@ export function CreatorRelease({
         );
         return;
       }
-      announce("发布状态未确认。请刷新项目并核对上架记录。");
+      const reason = e instanceof Error ? e.message : "";
+      if (reason === "DEADLINE") {
+        announce("更新截止时间无效，请重新选择未来的日期。");
+        return;
+      }
+      if (reason === "ALREADY_CURRENT") {
+        announce("该包已是当前上架版本，请刷新项目。");
+        requireRefresh(true);
+        return;
+      }
+      if (reason === "DATA_MIGRATION_REQUIRED") {
+        announce("需先完成数据迁移。请前往迁移页核对当前结构与目标版本。");
+        return;
+      }
+      if (
+        [
+          "BUILD_REQUIRED",
+          "VERSION_REVOKED",
+          "PROTOCOL_DISABLED",
+          "PROTOCOL_HELD",
+          "PROTOCOL_INCOMPATIBLE",
+          "DENIED",
+          "PROCESSING_LIMITED",
+          "VAULT_UNAVAILABLE",
+          "BUILD_SETTINGS_CHANGED",
+          "RUST_DISABLED",
+          "WASM_DISABLED",
+          "FORGE_DISABLED",
+          "SOURCE_RECHECK_REQUIRED",
+          "DATA_WRITES_BUSY",
+          "SDK_INCOMPATIBLE",
+          "MANIFEST_INCOMPATIBLE",
+          "INVALID",
+          "POLICY",
+          "SIGNED_OUT",
+          "ACCOUNT_CHANGED",
+          "LEGAL_LOGIN_REQUIRED",
+        ].includes(reason)
+      ) {
+        announce("酒店拒绝本次上架，请核对发布资格、构建与版本要求。");
+      } else {
+        requireRefresh(true);
+        announce("发布状态未确认。请刷新项目并核对上架记录。");
+      }
       throw e;
     } finally {
       if (live.current) wait(false);
@@ -371,7 +460,13 @@ export function CreatorRelease({
       <h2>版本详情 · 签名已核验</h2>
       <code>包摘要 {digest}</code>
       <ManifestReview manifest={candidate.manifest} />
-      <LegalEditor key={digest} dream={project.id} digest={digest} />
+      <LegalEditor
+        key={digest}
+        dream={project.id}
+        digest={digest}
+        openRequest={openRequest}
+        onPublished={() => checkAgain((v) => v + 1)}
+      />
       {!current && previous && (
         <div>
           <strong>与当前版本 {previous.manifest.version} 比较</strong>
@@ -453,9 +548,28 @@ export function CreatorRelease({
                 )}
               </>
             )}
+            {!confirmStatus && terms !== "ready" && (
+              <div className="row">
+                <output>
+                  {terms === "checking"
+                    ? "正在核对本版梦境条款…"
+                    : terms === "missing"
+                      ? "本版尚未发布有效的梦境条款。请先发布本版条款，再上架。"
+                      : terms === "stale"
+                        ? "实际接收方已变化。请重新核对并发布本版梦境条款。"
+                        : "暂时无法核对本版梦境条款，请检查连接后重试。"}
+                </output>
+                {(terms === "missing" || terms === "stale") && (
+                  <Button onClick={() => openTerms((n) => n + 1)}>前往梦境条款管理</Button>
+                )}
+                {terms !== "checking" && (
+                  <Button onClick={() => checkAgain((n) => n + 1)}>重新核对条款</Button>
+                )}
+              </div>
+            )}
             <Button
               appearance="primary"
-              disabled={!reviewed || busy || !timeOK()}
+              disabled={!reviewed || terms !== "ready" || confirmStatus || busy || !timeOK()}
               onClick={() => run(submit)}
             >
               {name}

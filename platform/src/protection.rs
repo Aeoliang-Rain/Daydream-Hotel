@@ -92,6 +92,28 @@ pub async fn compute_stripes(
     Ok(out)
 }
 
+// An equal stripe can already have been published by another file.
+// Lock the winner before linking it and never replace different content.
+async fn ensure_stripe(t: &Transaction<'_>, id: &str, checksum: &str, payload: &[u8]) -> Res<()> {
+    let inserted = t
+        .execute(
+            "INSERT INTO repair_stripe VALUES($1,$2,$3) ON CONFLICT(stripe) DO NOTHING",
+            &[&id, &checksum, &payload],
+        )
+        .await?;
+    if inserted == 0
+        && t.query_opt(
+            "SELECT 1 FROM repair_stripe WHERE stripe=$1 AND checksum=$2 AND payload=$3 FOR SHARE",
+            &[&id, &checksum, &payload],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 /// Persists precomputed parity stripes inside a short PostgreSQL commit transaction.
 /// Performs ZERO disk/S3 I/O while holding database locks.
 pub async fn commit_stripes(
@@ -102,25 +124,10 @@ pub async fn commit_stripes(
     if stripes.is_empty() {
         return Err(BAD);
     }
-    for s in stripes {
-        let prior = t
-            .query_opt(
-                "SELECT checksum,payload FROM repair_stripe WHERE stripe=$1",
-                &[&s.stripe],
-            )
-            .await?;
-        if let Some(row) = prior {
-            let saved: &[u8] = row.get(1);
-            if s.checksum != row.get::<_, &str>(0) || saved != s.payload.as_slice() {
-                return Err(BAD);
-            }
-        } else {
-            t.execute(
-                "INSERT INTO repair_stripe VALUES($1,$2,$3)",
-                &[&s.stripe, &s.checksum, &s.payload],
-            )
-            .await?;
-        }
+    let mut ordered: Vec<_> = stripes.iter().collect();
+    ordered.sort_by_key(|s| &s.stripe);
+    for s in ordered {
+        ensure_stripe(t, &s.stripe, &s.checksum, &s.payload).await?;
         t.execute(
             "INSERT INTO repair_link VALUES($1,$2) ON CONFLICT DO NOTHING",
             &[&file, &s.stripe],
@@ -239,11 +246,7 @@ pub async fn protect(
                     repairs += 1;
                 }
             } else {
-                t.execute(
-                    "INSERT INTO repair_stripe VALUES($1,$2,$3)",
-                    &[&group, &h, &parity],
-                )
-                .await?;
+                ensure_stripe(t, &group, &h, &parity).await?;
                 if check {
                     repairs += 1
                 }

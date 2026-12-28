@@ -283,6 +283,10 @@ async fn launch(
     {
         return Err(deny());
     }
+    let owner = &t.get(&hash).ok_or_else(deny)?.account_key;
+    if !g.launch_rate.allow_owner(owner) {
+        return Err(Fault(429, "LOGIN_LIMIT"));
+    }
     let l = t.remove(&hash).ok_or_else(deny)?;
     let mut a = g.active.lock().unwrap();
     a.retain(|_, v| v.expires > ts);

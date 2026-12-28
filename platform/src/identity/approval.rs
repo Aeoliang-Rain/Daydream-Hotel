@@ -651,7 +651,7 @@ fn render_manage_body(d: &Value, token: &str) -> String {
 <p>当前应用：{product} · 当前预设：<strong>{preset}</strong>（仅限本次登录）。普通业务前端无权直接改权或清除永久免提醒，所有撤销仅在此高一级受信页面生效。</p>
 <section><h2>本次登录云端预选权限</h2>{caps_html}</section>
 <section><h2>云端永久免提醒偏好</h2>{prefs_html}</section>
-<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="cancel"><button type="submit" class="cancel">关闭管理页</button></form>"#
+<form method="post" autocomplete="off"><input type="hidden" name="csrf" value="{token}"><input type="hidden" name="op" value="cancel"><button type="submit" class="cancel">取消本次修改</button></form>"#
     )
 }
 
@@ -761,8 +761,13 @@ fn render_manage_done_body(op: &str) -> String {
             "<svg width=\"22\" height=\"22\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"m5.5 10.4 3.1 3.1 6-6.6\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         )
     };
+    let message = if op == "cancel" {
+        "本次操作没有修改权限或提醒偏好。请关闭此标签页或窗口，返回酒店查看状态。"
+    } else {
+        "请关闭此标签页或窗口，返回酒店查看更新后的状态。"
+    };
     format!(
-        "<section class=\"done-card\" role=\"status\"><div class=\"{badge_cls}\">{icon_svg}</div><h1>{note}</h1><p>可以关闭此页，返回酒店刷新状态。</p></section>"
+        "<section class=\"done-card\" role=\"status\"><div class=\"{badge_cls}\">{icon_svg}</div><h1>{note}</h1><p>{message}</p></section>"
     )
 }
 
@@ -801,6 +806,10 @@ mod tests {
         let cancel_body = super::render_manage_done_body("cancel");
         assert!(cancel_body.contains("class=\"done-badge neutral\""));
         assert!(cancel_body.contains("已取消权限管理"));
+        assert!(cancel_body.contains("本次操作没有修改权限或提醒偏好"));
+        assert!(cancel_body.contains("关闭此标签页或窗口"));
+        assert!(!cancel_body.contains("<script"));
+        assert!(!cancel_body.contains("<form"));
     }
 
     #[test]
@@ -925,6 +934,7 @@ mod tests {
             ]
         });
         let html = super::render_manage_body(&display, "csrf-manage-1");
+        assert!(html.contains("取消本次修改"));
         assert!(html.contains("造梦空间"));
         assert!(html.contains("自定义"));
         assert!(html.contains(r#"name="scope" value="cloudPrivacyRead""#));

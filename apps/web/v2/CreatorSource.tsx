@@ -2,6 +2,7 @@ import { Button, Field, Input, Select, Textarea } from "@fluentui/react-componen
 import { useState } from "react";
 import { type Project, developer } from "../../../platform/sdk/src/developer";
 import { ReceiptField, parseReceipt } from "./CreatorIdentity";
+import { useDecision } from "./Decision";
 import { StudioKits } from "./StudioKits";
 import { rpc } from "./connection";
 
@@ -42,21 +43,23 @@ function repository(value: string, local: boolean, extra?: string) {
 }
 const fits = (value: string, max: number) =>
   !!value.trim() && new TextEncoder().encode(value.trim()).length <= max;
+const emptyDraft: Draft = { title: "", slug: "", summary: "", category: "", source: "" };
+
 export function NewProject({
   forge,
   publicGitOrigin,
   run,
   created,
 }: { forge: boolean; publicGitOrigin?: string; run: Run; created: (id: string) => Promise<void> }) {
-  const [draft, edit] = useState<Draft>({
-    title: "",
-    slug: "",
-    summary: "",
-    category: "",
-    source: "",
-  });
+  const { ask, dialog } = useDecision();
+  const [draft, edit] = useState<Draft>(emptyDraft);
   const [method, mode] = useState("github");
   const [receiptText, enter] = useState("");
+  const reset = () => {
+    edit(emptyDraft);
+    mode("github");
+    enter("");
+  };
   const local = method === "forgejo";
   const importing = method === "import";
   const receipt = parseReceipt(receiptText);
@@ -84,6 +87,7 @@ export function NewProject({
               importing && receipt
                 ? await dev.importOrigin(receipt, { title, slug, summary, category })
                 : await dev.create({ ...draft, source: local ? `forgejo:${source}` : source });
+            reset();
             await created(result.id);
           } finally {
             wait(false);
@@ -186,6 +190,18 @@ export function NewProject({
             onChange={(_, v) => edit({ ...draft, source: v.value })}
           />
         </Field>
+      )}
+      {dialog}
+      {(receiptText || Object.values(draft).some(Boolean)) && (
+        <Button
+          type="button"
+          disabled={busy}
+          onClick={async () => {
+            if (await ask("放弃创建草稿并清空本次填写的字段？")) reset();
+          }}
+        >
+          放弃草稿
+        </Button>
       )}
       <Button appearance="primary" type="submit" disabled={!valid || busy}>
         {busy ? "正在创建…" : importing ? "导入梦境" : "创建项目"}

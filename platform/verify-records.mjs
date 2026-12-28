@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 // Exercise the real authenticated hotel route with a short-lived test signer.
 import { cloudRecords } from "./sdk/dist/records.js";
+import { agreement } from "./verify-legal.mjs";
 import { fixtureSource } from "./verify-source.mjs";
 import { verifyTandem } from "./verify-tandem.mjs";
 
@@ -216,6 +217,14 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   assert.deepEqual(duplicate.changes, first.changes);
   assert.equal(duplicate.replay, true);
   await batch([{ ...kv, value: "red" }], "alice", 409, receipt);
+  const ledger = await db.query(
+    `SELECT r.result, (SELECT count(*)::int FROM event_log e
+       WHERE e.actor=r.actor AND e.action='recordCommit'
+         AND e.detail->>'dream'=r.dream::text AND e.detail->>'request'=r.request::text) AS events
+     FROM managed_receipt r WHERE r.dream=$1 AND r.request=$2`,
+    [dream, receipt],
+  );
+  assert.deepEqual(ledger.rows, [{ result: first, events: 1 }]);
   assert.deepEqual((await request({ kind: "kvList" })).keys, ["accent"]);
   assert.equal((await request({ kind: "kvGet", key: "accent" })).value, "blue");
   assert.equal((await request({ kind: "kvGet", key: "accent" }, "bob")).value, null);
@@ -421,5 +430,100 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   console.log(
     "Records: schema modes, private denial, KV, named projections and joins, row ACL, CAS, snapshot deltas, policy, restore and generation OK",
   );
+  await verifySharingLifecycle({ rpc, db, ctx, request, write, batch });
   await verifyTandem({ rpc, db, builder, instance });
+}
+
+async function verifySharingLifecycle({ rpc, db, ctx, request, write, batch }) {
+  const { dream, digest } = ctx;
+  const owner = "records-owner";
+  const reader = "records-reader";
+  const peer = "records-peer";
+  const join = async (subject) => {
+    await rpc("allowProgram", { dream, digest, allow: ["localCompute", "read", "write"] },
+      "traveler", 200, subject);
+    assert.equal((await rpc("open", ctx, "traveler", 200, subject)).epoch, ctx.epoch);
+  };
+  for (const subject of [owner, reader, peer]) {
+    await db.query("INSERT INTO traveler(subject,name) VALUES ($1,$1)", [subject]);
+    await join(subject);
+  }
+  const member = (await db.query(
+    "SELECT member FROM app_member m JOIN traveler t ON t.id=m.account WHERE dream=$1 AND t.subject=$2",
+    [dream, reader],
+  )).rows[0].member;
+  const table = "tasks";
+  const create = (subject) => write({ kind: "create", table, values: { title: subject, done: false } }, subject);
+  const target = await create(owner);
+  const other = await create(peer);
+  const rows = async (subject, id) =>
+    (await request({ kind: "list", selection: { table, id } }, subject)).rows;
+  const share = async (subject, id, allow = true) => {
+    const [{ revision }] = await rows(subject, id);
+    const members = allow ? [member] : [];
+    await write({ kind: "share", table, id, revision, readers: members, writers: members }, subject);
+  };
+  const update = { kind: "update", table, id: target.id, overwrite: true,
+    values: { title: "a longer title saved by the shared writer" } };
+  // Keep storage billing separate from request metering. An authorized list
+  // costs a read even when empty, a rejected mutation must leave both intact.
+  const usage = async () => (await db.query(
+    "SELECT t.subject, (SELECT coalesce(sum(bytes),0)::int FROM billed_size " +
+      "WHERE traveler_id=t.id AND dream_id=$1) AS bytes, m.minute, m.units, " +
+      "(SELECT count(*) FROM managed_receipt WHERE dream=$1 AND actor=t.id) AS receipts, " +
+      "(SELECT count(*) FROM journal WHERE traveler_id=t.id AND dream_id=$1) AS changes " +
+      "FROM traveler t LEFT JOIN managed_meter m ON m.actor=t.id AND m.dream=$1 " +
+      "WHERE t.subject IN ($2,$3) ORDER BY t.subject",
+    [dream, owner, reader],
+  )).rows;
+  const hidden = async () => {
+    assert.deepEqual((await rows(reader)).map((row) => row.id), [other.id]);
+    assert.deepEqual(await rows(reader, target.id), []);
+    assert.equal((await rows(reader, other.id))[0].values.title, peer);
+    const before = await usage();
+    await batch([update], reader, 403);
+    assert.deepEqual(await usage(), before);
+  };
+  const restoreShare = async () => {
+    await share(owner, target.id);
+    assert.equal((await rows(reader, target.id))[0].values.title, update.values.title);
+  };
+  await share(owner, target.id);
+  await share(peer, other.id);
+  assert.equal((await rows(reader)).length, 2);
+  const prior = await usage();
+  await write(update, reader);
+  const after = await usage();
+  assert.ok(after[0].bytes > prior[0].bytes);
+  assert.equal(after[1].bytes, prior[1].bytes);
+  assert.equal((await rows(owner, target.id))[0].values.title, update.values.title);
+  await share(owner, target.id, false);
+  await hidden();
+  await restoreShare();
+
+  await rpc("revoke", { dream, cap: "open" }, "traveler", 200, owner);
+  await hidden();
+  await join(owner);
+  await hidden();
+  await restoreShare();
+
+  const { snapshot } = await rpc("legalRead", { dream, digest }, "traveler", 200, owner);
+  const terms = { dream, digest, ...agreement(snapshot) };
+  await rpc("legalWithdraw", terms, "traveler", 200, owner);
+  await hidden();
+  await rpc("legalAccept", terms, "traveler", 200, owner);
+  await join(owner);
+  await hidden();
+  await restoreShare();
+
+  const { id } = await rpc("legalRights", {
+    op: "request", kind: "restrict", confirm: "restrict", reason: "Synthetic records lifecycle",
+  }, "traveler", 200, owner);
+  await rpc("legalRights", { op: "verify", id, revision: 1, response: "Checked" }, "admin");
+  await rpc("legalRights", {
+    op: "complete", id, revision: 2, confirm: "restrict", response: "Limited",
+  }, "admin");
+  await hidden();
+  assert.equal((await request({ kind: "list", selection: { table } }, owner, 403)).error, "PROCESSING_LIMITED");
+  console.log("PASS shared records, owner billing, revoke, leave/rejoin, withdrawal, restriction and unaffected peer");
 }

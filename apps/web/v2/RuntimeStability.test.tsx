@@ -180,6 +180,125 @@ describe("Web v2 runtime stability, polling, style sync & concurrency", () => {
     expect(calls).toBe(3);
   });
 
+  it("reconciles a lost verification reply, shares the existing job and confirms cancellation", async () => {
+    const point = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const jobId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const job = {
+      jobId,
+      point,
+      pending: true,
+      status: "running",
+      checked: 7,
+      repairs: 0,
+      valid: false,
+    };
+    let pending = false;
+    let starts = 0;
+    rpcMock.mockImplementation(async (cmd: string, data: { jobId?: string }) => {
+      if (cmd === "points") return [{ id: point, captured: "2026-12-20T00:00:00Z", repaired: 0 }];
+      if (cmd === "checkpointStatus")
+        return {
+          directoryHealthy: true,
+          gaps: [],
+          locked: 0,
+          pending: 1,
+          failed: 0,
+          versionBytes: 0,
+          replicaBytes: 0,
+          metaBytes: 0,
+          activeVerifyJobs: pending ? [job] : [],
+        };
+      if (cmd === "startVerifyPoint") {
+        starts++;
+        pending = true;
+        throw Error("OFFLINE");
+      }
+      if (cmd === "verifyPointStatus") return job;
+      if (cmd === "cancelVerifyPoint") {
+        expect(data.jobId).toBe(jobId);
+        pending = false;
+        return { ...job, status: "cancelled", pending: false };
+      }
+      throw Error(cmd);
+    });
+    render(<History run={(fn) => void fn()} />);
+    fireEvent.click(await screen.findByText("校验与修复"));
+    await screen.findByText(/已核对 7 项/);
+    fireEvent.click(screen.getByText("刷新恢复点"));
+    fireEvent.click(await screen.findByText("取消校验"));
+    await screen.findByText("已取消恢复点校验。");
+    expect(starts).toBe(1);
+    expect(pending).toBe(false);
+    expect(screen.queryByText(/校验未通过|校验通过|尚未确认/)).toBeNull();
+  });
+
+  it.each(["both", "unrelated", "none"])(
+    "reconciles only the requested point after a lost start reply (active: %s)",
+    async (active) => {
+      const a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      const first = {
+        point: a,
+        jobId: "job-a",
+        status: "running",
+        checked: 11,
+        pending: true,
+        repairs: 0,
+      };
+      const second = { ...first, point: b, jobId: "job-b", checked: 27 };
+      const start = vi.fn();
+      const cancel = vi.fn();
+      let jobs: (typeof first)[] = [];
+      rpcMock.mockImplementation(async (cmd: string, data: unknown) => {
+        if (cmd === "points")
+          return [a, b].map((id) => ({ id, captured: "2026-12-20T00:00:00Z", repaired: 0 }));
+        if (cmd === "checkpointStatus")
+          return {
+            directoryHealthy: true,
+            gaps: [],
+            locked: 0,
+            pending: jobs.length,
+            failed: 0,
+            versionBytes: 0,
+            replicaBytes: 0,
+            metaBytes: 0,
+            activeVerifyJobs: jobs,
+          };
+        if (cmd === "startVerifyPoint") {
+          start(data);
+          jobs = active === "both" ? [first, second] : active === "unrelated" ? [first] : [];
+          throw Error("OFFLINE");
+        }
+        if (cmd === "verifyPointStatus") return second;
+        if (cmd === "cancelVerifyPoint") {
+          cancel(data);
+          jobs = [first];
+          return { ...second, status: "cancelled", pending: false };
+        }
+        throw Error(cmd);
+      });
+      render(<History run={(fn) => void fn()} />);
+      fireEvent.click((await screen.findAllByText("校验与修复"))[1]!);
+      if (active !== "both") {
+        await screen.findByText(/尚未确认校验结果/);
+        expect(screen.queryByText("取消校验")).toBeNull();
+        expect(screen.queryByText(/正在刷新|已核对 11 项/)).toBeNull();
+        jobs = [first, second];
+        fireEvent.click(screen.getByText("刷新恢复点"));
+      }
+      expect((await screen.findByText(/已核对 27 项/)).closest("output")?.textContent).toContain(b);
+      fireEvent.click(screen.getByText("取消校验"));
+      await screen.findByText("已取消恢复点校验。");
+      await screen.findByText("查看校验进度");
+      expect(screen.queryByText(/已核对 11 项/)).toBeNull();
+      expect(start.mock.calls).toEqual([[{ point: b }]]);
+      expect(cancel.mock.calls).toEqual([[{ jobId: second.jobId }]]);
+      fireEvent.click(screen.getByText("查看校验进度"));
+      expect((await screen.findByText(/已核对 11 项/)).closest("output")?.textContent).toContain(a);
+      expect(start).toHaveBeenCalledOnce();
+    },
+  );
+
   it("RecoveryPanel verify poller never overlaps slow RPCs and pauses while tab is hidden", async () => {
     vi.useFakeTimers();
     const pointId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

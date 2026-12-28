@@ -105,15 +105,37 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   // exportSecret agreement & divergence, and passwordWrapKey/passwordUnwrapKey checks.
   const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
   const gid = b64("mls-room-check-1");
-  const alice = new DeviceVault("hotel", "alice", "pc");
+  const legacy = new DeviceVault("hotel", "alice", "pc");
   const bob = new DeviceVault("hotel", "bob", "phone");
   const carol = new DeviceVault("hotel", "carol", "tablet");
   const bobId = JSON.parse(bob.publicIdentity());
   const carolId = JSON.parse(carol.publicIdentity());
-  const aliceId = JSON.parse(alice.publicIdentity());
+  const aliceId = JSON.parse(legacy.publicIdentity());
 
-  const g0 = JSON.parse(alice.mlsCreateGroup(gid));
+  // Reopen a historical group with no recorded dream. Reading never assigns
+  // ownership. Only a matching, freshly retrieved record restores its scope.
+  const g0 = JSON.parse(legacy.mlsCreateGroup(gid));
+  const legacyKey = crypto.getRandomValues(new Uint8Array(32));
+  const savedLegacy = legacy.protect(legacyKey);
+  legacy.free();
+  const alice = DeviceVault.resume(JSON.stringify(aliceId), legacyKey, savedLegacy);
+  legacyKey.fill(0);
   assert.equal(g0.epoch, 0);
+  const scopeA = "11111111-1111-4111-8111-111111111111";
+  const scopeB = "22222222-2222-4222-8222-222222222222";
+  assert.throws(() => alice.mlsRequireDream(gid, scopeA));
+  assert.throws(() => alice.mlsRequireDream(gid, scopeB));
+  assert.throws(() => alice.mlsRecoverScope(gid, scopeA, 1n, g0.treeHashHex));
+  assert.throws(() => alice.mlsRecoverScope(gid, scopeA, 0n, "00".repeat(32)));
+  assert.throws(() => alice.mlsRequireDream(gid, scopeA));
+  alice.mlsRecoverScope(gid, scopeA, 0n, g0.treeHashHex);
+  alice.mlsRequireDream(gid, scopeA);
+  assert.throws(() => alice.mlsRecoverScope(gid, scopeB, 0n, g0.treeHashHex));
+  assert.throws(() => alice.mlsRequireDream(gid, scopeB));
+  const otherGroup = b64("mls-room-check-2");
+  alice.mlsCreateScoped(otherGroup, scopeB);
+  alice.mlsRequireDream(otherGroup, scopeB);
+  assert.throws(() => alice.mlsRequireDream(otherGroup, scopeA));
   const ct0 = alice.mlsEncryptApplication(
     gid,
     new TextEncoder().encode("before-bob"),
@@ -151,6 +173,9 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   alice.free();
   const alice2 = DeviceVault.resume(JSON.stringify(aliceId), kAlice, savedAlice);
   kAlice.fill(0);
+  alice2.mlsRequireDream(gid, scopeA);
+  alice2.mlsRequireDream(otherGroup, scopeB);
+  assert.throws(() => alice2.mlsRequireDream(gid, scopeB));
   assert.equal(JSON.parse(alice2.mlsGroupSummary(gid)).treeHashHex, g1.treeHashHex);
 
   // Concurrent commit conflict: Bob prepares self-update, Alice wins with add(Carol)
@@ -269,13 +294,25 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   );
   assert(!syncPacketA1.includes("private-sync-payload"));
   assert.equal(
-    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1)),
+    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1, scopeA1)),
     "private-sync-payload",
   );
-  assert.throws(() => alice2.syncOpenItem(syncKeyB1, syncPacketA1));
+  assert.throws(() => alice2.syncOpenItem(syncKeyB1, syncPacketA1, scopeA1));
+  for (const changed of [
+    { instanceId: "other-hotel" },
+    { userId: "bob" },
+    { dreamId: "dream-2" },
+    { objectId: "obj-b" },
+    { itemId: "other" },
+    { keyVersion: 2 },
+    { revision: 2 },
+  ]) {
+    const expected = JSON.stringify({ ...JSON.parse(scopeA1), ...changed });
+    assert.throws(() => alice2.syncOpenItem(syncKeyA1, syncPacketA1, expected));
+  }
   const tamperedSync = JSON.parse(syncPacketA1);
   tamperedSync.scope.objectId = "obj-b";
-  assert.throws(() => alice2.syncOpenItem(syncKeyA1, JSON.stringify(tamperedSync)));
+  assert.throws(() => alice2.syncOpenItem(syncKeyA1, JSON.stringify(tamperedSync), scopeA1));
   const scopeA2 = JSON.stringify({
     instanceId: "hotel",
     userId: "alice",
@@ -290,9 +327,9 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     scopeA2,
     new TextEncoder().encode("post-rotate"),
   );
-  assert.throws(() => alice2.syncOpenItem(syncKeyA1, syncPacketA2));
+  assert.throws(() => alice2.syncOpenItem(syncKeyA1, syncPacketA2, scopeA2));
   assert.equal(
-    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA2, syncPacketA2)),
+    new TextDecoder().decode(alice2.syncOpenItem(syncKeyA2, syncPacketA2, scopeA2)),
     "post-rotate",
   );
 
@@ -443,19 +480,98 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   assert.equal(batchRes.value.packages.length, 4);
   assert.equal(idbWriteCommits - commitsBeforeBatch, 1);
 
+  // Each dream joins through the regular Worker entry. Switching accounts
+  // drops the current in-memory vault so both reads use persisted membership.
+  const inviter = new DeviceVault(base.instance, "inviter", "pc");
+  const rooms = [
+    {
+      dream: "11111111-1111-4111-8111-111111111111",
+      groupIdB64: Buffer.from("room-one").toString("base64"),
+    },
+    {
+      dream: "22222222-2222-4222-8222-222222222222",
+      groupIdB64: Buffer.from("room-two").toString("base64"),
+    },
+  ];
+  const memberships = [];
+  for (const [index, room] of rooms.entries()) {
+    inviter.mlsCreateScoped(room.groupIdB64, room.dream);
+    const pkg = batchRes.value.packages[index];
+    const add = JSON.parse(inviter.mlsPrepareAddMember(room.groupIdB64, pkg.packageB64));
+    const confirmed = JSON.parse(
+      inviter.mlsConfirmPendingCommit(room.groupIdB64, add.commitB64, 1n, add.nextTreeHashHex),
+    );
+    const joined = await callWorker({
+      ...base,
+      op: "mlsJoinFromWelcome",
+      args: {
+        ...room,
+        deviceId: device.deviceId,
+        welcomeB64: add.welcomeB64,
+        epoch: confirmed.epoch,
+      },
+    });
+    assert.equal(joined.ok, true);
+    assert.equal(joined.value.treeHashHex, confirmed.treeHashHex);
+    memberships.push(confirmed);
+  }
+  inviter.free();
+  const otherAccount = await callWorker({ instance: base.instance, user: "other-w", op: "create" });
+  assert.equal(otherAccount.ok, true);
+  const beforeReopen = idbWriteCommits;
+  for (const [index, room] of rooms.entries()) {
+    const args = { ...room, deviceId: device.deviceId };
+    const summary = await callWorker({ ...base, op: "mlsGroupSummary", args });
+    assert.equal(summary.ok, true);
+    assert.equal(summary.value.treeHashHex, memberships[index].treeHashHex);
+    assert.equal(summary.value.epoch, memberships[index].epoch);
+    const differentDream = { ...args, dream: rooms[1 - index].dream };
+    const outside = await callWorker({ ...base, op: "mlsGroupSummary", args: differentDream });
+    assert.equal(outside.ok, false);
+    assert.equal(outside.value, undefined);
+    const restore = await callWorker({
+      ...base,
+      op: "mlsRecoverScope",
+      args: { ...differentDream, epoch: summary.value.epoch, treeHash: summary.value.treeHashHex },
+    });
+    assert.equal(restore.ok, false);
+    assert.equal(restore.value, undefined);
+    assert.equal(idbWriteCommits, beforeReopen);
+    const reopened = await callWorker({ ...base, op: "mlsGroupSummary", args });
+    assert.equal(reopened.ok, true);
+    assert.deepEqual(reopened.value, summary.value);
+  }
+  console.log("Two Worker dream memberships joined, persisted, reopened and read only in scope OK");
+
   // Create group, read-only summary skips commit, encrypt wipes Uint8Array
   const gid = Buffer.from("worker-mls-room").toString("base64");
   const grp = await callWorker({
     ...base,
     op: "mlsCreateGroup",
-    args: { deviceId: device.deviceId, groupIdB64: gid },
+    args: {
+      deviceId: device.deviceId,
+      dream: "11111111-1111-4111-8111-111111111111",
+      groupIdB64: gid,
+    },
   });
   assert.equal(grp.ok, true);
   const commitsBeforeSummary = idbWriteCommits;
+  for (const dream of [undefined, "22222222-2222-4222-8222-222222222222"]) {
+    const denied = await callWorker({
+      ...base,
+      op: "mlsGroupSummary",
+      args: { deviceId: device.deviceId, groupIdB64: gid, dream },
+    });
+    assert.equal(denied.ok, false);
+  }
   const sum = await callWorker({
     ...base,
     op: "mlsGroupSummary",
-    args: { deviceId: device.deviceId, groupIdB64: gid },
+    args: {
+      deviceId: device.deviceId,
+      dream: "11111111-1111-4111-8111-111111111111",
+      groupIdB64: gid,
+    },
   });
   assert.equal(sum.ok, true);
   assert.equal(idbWriteCommits, commitsBeforeSummary, "read-only mlsGroupSummary must not commit");
@@ -465,7 +581,13 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   const enc = await callWorker({
     ...base,
     op: "mlsEncryptApplication",
-    args: { deviceId: device.deviceId, groupIdB64: gid, plaintext: pt, aad },
+    args: {
+      deviceId: device.deviceId,
+      dream: "11111111-1111-4111-8111-111111111111",
+      groupIdB64: gid,
+      plaintext: pt,
+      aad,
+    },
   });
   assert.equal(enc.ok, true);
   assert.ok(
@@ -498,6 +620,26 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   assert.equal(idbWriteCommits, commitsBeforeSeal, "read-only passwordSealPayload must not commit");
   assert.ok(sealPw.every((b) => b === 0));
   assert.ok(sealPt.every((b) => b === 0));
+
+  // A resource refusal is not a failed password. The guard and persisted
+  // snapshot are unchanged, and a subsequent supported restore still works.
+  const overBudget = structuredClone(sealed.value);
+  overBudget.wrappedKey.mCostKib = 524289;
+  const rejectedPassword = new TextEncoder().encode("correct-worker-pass");
+  const rejected = await callWorker({
+    ...base,
+    op: "passwordOpenPayload",
+    args: {
+      deviceId: device.deviceId,
+      scope: pwScope,
+      password: rejectedPassword,
+      sealed: overBudget,
+    },
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, "RECOVERY_RESOURCE_LIMIT");
+  assert.ok(rejectedPassword.every((b) => b === 0));
+  assert.equal(idbWriteCommits, commitsBeforeSeal);
 
   // Normal unlocked open succeeds with 0 IDB commits
   const okOpen = await callWorker({
@@ -582,6 +724,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
         args: {
           deviceId: device.deviceId,
           keyBytes: new Uint8Array(syncKey),
+          scope: { ...syncScope, itemId: `item-${i}` },
           packet: sealedItem.value,
         },
       });
@@ -613,7 +756,11 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     const afterExternalUpdate = await callWorker({
       ...base,
       op: "mlsGroupSummary",
-      args: { deviceId: device.deviceId, groupIdB64: gid },
+      args: {
+        deviceId: device.deviceId,
+        dream: "11111111-1111-4111-8111-111111111111",
+        groupIdB64: gid,
+      },
     });
     assert.equal(afterExternalUpdate.ok, true);
     assert.equal(resumeCalls, 1, "external IDB revision bump must invalidate hot vault and resume");

@@ -368,16 +368,24 @@ pub async fn start() {
 }
 mod jobs;
 pub(crate) use jobs::{cancel, enqueue};
-// The local and cloud runtime share the same ABI. Compile all backend layers
-// before signing. This checks imports, exports and resource limits without
-// executing guest instructions or holding database locks.
+// Every compute backend goes through the same Wasm ABI check. A local
+// forwarding policy may only contain the SDK's fixed adapter and two lists of
+// names. It cannot act as a compute backend. No guest code is executed here.
 async fn validate_modules(m: &Value) -> Res<()> {
     if m["format"] != program::FORMAT {
         return Ok(());
     }
     let mib = m["requirements"]["memoryMiB"].as_u64().unwrap_or_default();
-    for layer in m["layers"].as_object().ok_or_else(invalid)?.values() {
+    let mut policy_seen = false;
+    for (id, layer) in m["layers"].as_object().ok_or_else(invalid)? {
         if layer["role"] == "frontend" {
+            continue;
+        }
+        if layer["kind"] == "js" {
+            if policy_seen || !program::is_local_policy(m, id, layer) {
+                return Err(Fault(400, "INVALID_MODULE"));
+            }
+            policy_seen = true;
             continue;
         }
         let encoded = layer["body"].as_str().ok_or_else(invalid)?.to_owned();
@@ -398,6 +406,52 @@ async fn validate_modules(m: &Value) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn every_shipped_example_passes_offline_artifact_validation() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let mut checked = Vec::new();
+        for folder in std::fs::read_dir(dir).unwrap() {
+            let file = folder.unwrap().path().join("dream.json");
+            if !file.is_file() {
+                continue;
+            }
+            let raw = std::fs::read(&file).unwrap();
+            let manifest = compile(&raw).unwrap_or_else(|e| panic!("{file:?}: {}", e.1));
+            validate_modules(&manifest)
+                .await
+                .unwrap_or_else(|e| panic!("{file:?}: {}", e.1));
+            checked.push(file);
+        }
+        assert!(checked.len() >= 19);
+    }
+
+    #[tokio::test]
+    async fn policy_is_a_fixed_adapter_with_declared_resource_names_only() {
+        let m = compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
+        let bytes = URL_SAFE_NO_PAD
+            .decode(m["layers"]["bridge"]["body"].as_str().unwrap())
+            .unwrap();
+        let source = String::from_utf8(bytes).unwrap();
+        for changed in [
+            source.replace("journal", "unknownResource"),
+            source.replace("journal", "cycle"),
+            source.replace("return denied", "return null"),
+            "var Dream = {};".to_owned(),
+        ] {
+            assert_ne!(source, changed);
+            let mut other = m.clone();
+            other["layers"]["bridge"]["body"] = json!(URL_SAFE_NO_PAD.encode(&changed));
+            other["layers"]["bridge"]["sha256"] = json!(digest(changed.as_bytes()));
+            assert!(matches!(
+                validate_modules(&other).await,
+                Err(Fault(400, "INVALID_MODULE"))
+            ));
+        }
+        let mut cloud = m;
+        cloud["layers"]["bridge"]["role"] = json!("cloud");
+        assert!(validate_modules(&cloud).await.is_err());
+    }
+
     #[tokio::test]
     async fn signing_checks_the_abi_of_every_executable_backend() {
         let m = compile(include_bytes!("../examples/relay/dream.json")).unwrap();

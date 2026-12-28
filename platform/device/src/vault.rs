@@ -36,6 +36,7 @@ impl From<Error> for JsValue {
     fn from(e: Error) -> Self {
         JsValue::from_str(match e {
             Error::Invalid => "INVALID_RECORD",
+            Error::ResourceLimit => "RECOVERY_RESOURCE_LIMIT",
             Error::Random => "RANDOM_UNAVAILABLE",
             Error::Untrusted => "UNTRUSTED_DEVICE",
             Error::Expired => "PREKEY_EXPIRED",
@@ -491,6 +492,43 @@ impl DeviceVault {
         wire(&serde_json::json!({ "packages": packages }))
     }
 
+    #[wasm_bindgen(js_name = mlsRequireDream)]
+    pub fn mls_require_dream(&self, gid: &str, dream: &str) -> Result<()> {
+        self.mls.require_dream(&mls_gid(gid)?, dream)
+    }
+
+    #[wasm_bindgen(js_name = mlsRecoverScope)]
+    pub fn mls_recover_scope(
+        &mut self,
+        gid: &str,
+        dream: &str,
+        epoch: u64,
+        tree: &str,
+    ) -> Result<String> {
+        wire(&self.mls.recover_scope(&mls_gid(gid)?, dream, epoch, tree)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsCreateScoped)]
+    pub fn mls_create_scoped(&mut self, gid: &str, dream: &str) -> Result<String> {
+        wire(&self.mls.create_scoped(&mls_gid(gid)?, Some(dream))?)
+    }
+
+    #[wasm_bindgen(js_name = mlsJoinScoped)]
+    pub fn mls_join_scoped(
+        &mut self,
+        welcome: &str,
+        gid: &str,
+        epoch: u64,
+        dream: &str,
+    ) -> Result<String> {
+        let gid = mls_gid(gid)?;
+        wire(
+            &self
+                .mls
+                .join_from_welcome_inner(welcome, Some((&gid, epoch)), Some(dream))?,
+        )
+    }
+
     #[wasm_bindgen(js_name = mlsCreateGroup)]
     pub fn mls_create_group(&mut self, group_id_b64: &str) -> Result<String> {
         wire(&self.mls.create_group(&mls_gid(group_id_b64)?)?)
@@ -755,34 +793,53 @@ impl DeviceVault {
     ) -> Result<String> {
         let key_bytes = Zeroizing::new(key_bytes);
         let plaintext = Zeroizing::new(plaintext);
-        require(key_bytes.len() == 32 && plaintext.len() <= 1_048_576, Error::Invalid)?;
-        let raw: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| Error::Invalid)?;
+        require(
+            key_bytes.len() == 32 && plaintext.len() <= crate::sync_cipher::MAX_SYNC_ITEM_BYTES,
+            Error::Invalid,
+        )?;
         let scope: SyncItemScope = parse(scope)?;
         let owner = &self.identity.device;
         require(
             scope.instance_id == owner.instance_id && scope.user_id == owner.user_id,
             Error::Untrusted,
         )?;
-        let sync_key = SyncObjectKey::from_raw(&scope.object_id, scope.key_version, raw)?;
+        let sync_key = SyncObjectKey::from_raw(
+            &scope.object_id,
+            scope.key_version,
+            key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        )?;
         let packet = sync_key.seal_item(scope, &plaintext)?;
         wire(&packet)
     }
 
     #[wasm_bindgen(js_name = syncOpenItem)]
-    pub fn sync_open_item(&self, key_bytes: Vec<u8>, packet: &str) -> Result<Vec<u8>> {
+    pub fn sync_open_item(
+        &self,
+        key_bytes: Vec<u8>,
+        packet: &str,
+        expected_scope: &str,
+    ) -> Result<Vec<u8>> {
         let key_bytes = Zeroizing::new(key_bytes);
         require(key_bytes.len() == 32 && packet.len() <= 2_796_204, Error::Invalid)?;
-        let raw: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| Error::Invalid)?;
-        let packet: SyncCiphertext = serde_json::from_str(packet).map_err(|_| Error::Invalid)?;
+        let expected: SyncItemScope = parse(expected_scope)?;
         let owner = &self.identity.device;
         require(
-            packet.scope.instance_id == owner.instance_id
-                && packet.scope.user_id == owner.user_id,
+            expected.instance_id == owner.instance_id && expected.user_id == owner.user_id,
             Error::Untrusted,
         )?;
-        let sync_key =
-            SyncObjectKey::from_raw(&packet.scope.object_id, packet.scope.key_version, raw)?;
-        let plain = sync_key.open_item(&packet)?;
+        let packet: SyncCiphertext = serde_json::from_str(packet).map_err(|_| Error::Invalid)?;
+        let sync_key = SyncObjectKey::from_raw(
+            &expected.object_id,
+            expected.key_version,
+            key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Invalid)?,
+        )?;
+        let plain = sync_key.open_item(&packet, &expected)?;
         Ok(plain.to_vec())
     }
 }

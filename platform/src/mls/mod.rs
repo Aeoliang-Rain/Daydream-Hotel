@@ -637,7 +637,12 @@ pub(crate) async fn claim_key_package(
     if owner != access.uid {
         let owner_member = t
             .query_opt(
-                "SELECT 1 FROM app_member WHERE dream=$1 AND account=$2",
+                "SELECT 1 FROM app_member m
+                 JOIN traveler p ON p.id=m.account AND p.enabled
+                 JOIN grants_v2 g ON g.traveler_id=p.id AND g.dream_id=m.dream AND g.cap='open'
+                 WHERE m.dream=$1 AND m.account=$2
+                   AND NOT EXISTS(SELECT 1 FROM legal_restriction WHERE account=m.account)
+                 FOR SHARE OF m,p,g",
                 &[&access.app, &owner],
             )
             .await?;
@@ -654,7 +659,7 @@ pub(crate) async fn claim_key_package(
                 WHERE kp.device_id=$1
                   AND kp.traveler_id=$2
                   AND kp.instance_id=$3
-                  AND (kp.dream_id=$4 OR kp.dream_id IS NULL)
+                  AND kp.dream_id=$4
                   AND kp.ciphersuite=1
                   AND kp.consumed_at IS NULL
                   AND kp.expires_at > clock_timestamp()

@@ -29,15 +29,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
-function exercise() {
-  const flags = { revision: "1", visible: true, max: 2000, allowed: true };
+function exercise(installed = false) {
+  const flags = { revision: "1", visible: true, max: 2000, allowed: true, preset: false };
   const ask = vi.fn(async (i: Intent): Promise<string | Blob | true> => {
     if (i.kind === "read") return "temporary";
     await i.recheck?.();
     return true;
   });
   const check = vi.fn(async (_command: string, _input: unknown) => ({
-    result: { revision: flags.revision, allowed: flags.allowed, clipboardBytes: flags.max },
+    result: {
+      revision: flags.revision,
+      allowed: flags.allowed,
+      clipboardBytes: flags.max,
+      automaticDevice: flags.preset,
+    },
   }));
   const folder = { read: vi.fn() };
   const bridge = clipboardBridge(
@@ -49,6 +54,7 @@ function exercise() {
     () => flags.visible,
     folder,
     check,
+    installed,
   );
   return { flags, ask, check, bridge, folder };
 }
@@ -115,6 +121,68 @@ it("copy-only does not authorize reading and unsupported file writes fail", asyn
   );
   expect(ask).toHaveBeenCalledTimes(1);
 });
+it("always prompts on the web, even with a device preset, and consumes each confirmation once", async () => {
+  const { flags, bridge, ask } = exercise();
+  flags.preset = true;
+  await bridge.invoke(clipboard.write("text", "sample"), true);
+  ask.mockRejectedValueOnce(Error("CLIPBOARD_DECLINED"));
+  await expect(bridge.invoke(clipboard.write("text", "second"), true)).rejects.toThrow(
+    "CLIPBOARD_DECLINED",
+  );
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+});
+it("requires a current gesture and an uninterrupted native preset for automatic copy", async () => {
+  const { flags, bridge, ask, check } = exercise(true);
+  flags.preset = true;
+  await expect(bridge.invoke(clipboard.write("text", "first"), false)).rejects.toThrow(
+    "FOREGROUND_REQUIRED",
+  );
+  await bridge.invoke(clipboard.write("text", "first"), true);
+  expect(ask).not.toHaveBeenCalled();
+  expect(navigator.clipboard.writeText).toHaveBeenCalledWith("first");
+  const decide = async (automaticDevice: boolean) => ({
+    result: { revision: "1", allowed: true, clipboardBytes: 2000, automaticDevice },
+  });
+  check
+    .mockImplementationOnce(() => decide(true))
+    .mockImplementationOnce(() => decide(true))
+    .mockImplementationOnce(() => decide(false));
+  await bridge.invoke(clipboard.write("text", "review"), true);
+  expect(ask).toHaveBeenCalledTimes(1);
+  flags.preset = false;
+  await bridge.invoke(clipboard.write("text", "again"), true);
+  expect(ask).toHaveBeenCalledTimes(2);
+  flags.allowed = false;
+  await expect(bridge.invoke(clipboard.write("text", "blocked"), true)).rejects.toThrow(
+    "CLIPBOARD_DENIED",
+  );
+  expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(1);
+});
+it("does not write after loss of focus or device support", async () => {
+  const { flags, bridge, check } = exercise(true);
+  flags.preset = true;
+  const allow = {
+    result: { revision: "1", allowed: true, clipboardBytes: 2000, automaticDevice: true },
+  };
+  check
+    .mockResolvedValueOnce(allow)
+    .mockResolvedValueOnce(allow)
+    .mockImplementationOnce(async () => {
+      flags.visible = false;
+      return allow;
+    });
+  await expect(bridge.invoke(clipboard.write("text", "sample"), true)).rejects.toThrow(
+    "FOREGROUND_REQUIRED",
+  );
+  expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
+  flags.visible = true;
+  vi.stubGlobal("navigator", {});
+  await expect(bridge.invoke(clipboard.write("text", "unsupported"), true)).rejects.toThrow(
+    "DEVICE_UNSUPPORTED",
+  );
+});
+
 it("rechecks scope after a paste or before writing when a quota shrinks", async () => {
   const { bridge, ask, flags } = exercise();
   ask.mockImplementationOnce(async () => {

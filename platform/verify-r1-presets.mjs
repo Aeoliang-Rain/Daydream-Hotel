@@ -739,6 +739,69 @@ async function runSuite() {
     return { task: begin.id, plan: prev.plan };
   }
 
+  // Exercise only the activation commit fence. Keep a real short-lived
+  // shared writer until the one native activation is queued behind it.
+  async function verifyStudioFence(session, activation) {
+    const state = async (task) => (await db.query(
+      "SELECT t.state, t.review IS NOT NULL AS reviewed, " +
+        "(SELECT count(*)::int FROM studio_commit c WHERE c.dream=t.dream AND c.batch=t.batch) AS commits, " +
+        "(SELECT count(*)::int FROM recovery_guard g WHERE g.source=t.id) AS guards " +
+        "FROM studio_task t WHERE t.id=$1", [task],
+    )).rows[0];
+    const hold = async () => {
+      await db.query("BEGIN");
+      await db.query("SELECT pg_advisory_xact_lock_shared(208001)");
+    };
+    let pending, observed = false;
+    try {
+      await hold();
+      pending = session.rpc("studioData", activation).then(
+        (value) => ({ value }), (error) => ({ error }),
+      );
+      for (let i = 0; i < 150; i++) {
+        const waiting = await db.query(
+          "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND mode='ExclusiveLock' " +
+            "AND classid=0 AND objid=208001 AND objsubid=1 AND NOT granted " +
+            "AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+        );
+        if (waiting.rowCount) {
+          observed = true;
+          break;
+        }
+        await delay(10);
+      }
+    } finally {
+      await db.query("ROLLBACK");
+    }
+    const { value, error } = await pending;
+    if (error) throw error;
+    assert.ok(observed, "activation did not wait for the short writer");
+    assert.equal(value.applied, 1);
+    assert.deepEqual(await state(activation.task),
+      { state: "done", reviewed: false, commits: 1, guards: 1 });
+
+    // A different import under sustained contention must stay reviewed,
+    // with neither a commit nor a guard. No activation request is replayed.
+    const busy = await stageStudioDataImport(session);
+    const before = await state(busy.task);
+    assert.deepEqual(before, { state: "ready", reviewed: true, commits: 0, guards: 0 });
+    let busyMs;
+    try {
+      await hold();
+      const start = performance.now();
+      const refused = await session.rpc("studioData", {
+        ...activation, task: busy.task, confirm: busy.plan,
+      }, 409);
+      busyMs = Math.round(performance.now() - start);
+      assert.equal(refused.error, "DATA_WRITES_BUSY");
+    } finally {
+      await db.query("ROLLBACK");
+    }
+    assert.deepEqual(await state(busy.task), before);
+    await session.rpc("studioData", { dream: studioDream, op: "cancel", task: busy.task });
+    console.log("PASS studio activation waits for short writer, one commit, long writer rolls back", { busyMs });
+  }
+
   // Real login through real `client.rs` (traveler/studio) + real `identity`!
   async function loginViaClient({
     product = "traveler",
@@ -1176,29 +1239,32 @@ async function runSuite() {
     "R1 Phase 1a OK: personal preset (Web + Native, cloudAllowed=[]) succeeds on delete, fileDelete, records kvDelete, network, notifications send, dreamInvoke, callFunction(payment)",
   );
 
-  // `temporary`, `incognito`, and human `custom` (with `cloudPrivacyRead`) presets also succeed!
-  for (const [preset, cloudAllowed] of [
-    ["temporary", []],
-    ["incognito", []],
-    ["custom", ["cloudPrivacyRead"]],
-  ]) {
-    const s = await loginViaClient({ product: "traveler", preset, cloudAllowed, native: false });
-    assert.equal(s.me.loginChoices.preset, preset);
-    assert.deepEqual(s.me.loginChoices.cloudAllowed, cloudAllowed);
-    const kvKey = `kv-${preset}-${uuid()}`;
-    const kvRev = await setKvKey(s, kvKey);
-    await s.rpc("records", {
-      ...payCtx,
-      resource: "invoice",
-      operation: {
-        kind: "commit",
-        request: uuid(),
-        actions: [{ kind: "kvDelete", key: kvKey, revision: kvRev }],
-      },
-    });
-    const inv = await s.rpc("check", dreamInvokePayload());
-    assert.equal(inv.result.allowed, true);
-    await s.logout();
+  // Keep the original Web cases and exercise the native client route too.
+  for (const native of [false, true]) {
+    for (const [preset, cloudAllowed] of [
+      ["temporary", []],
+      ["incognito", []],
+      ["custom", ["cloudPrivacyRead"]],
+    ]) {
+      const s = await loginViaClient({ product: "traveler", preset, cloudAllowed, native });
+      assert.equal(s.me.loginChoices.preset, preset);
+      assert.deepEqual(s.me.loginChoices.cloudAllowed, cloudAllowed);
+      const kvKey = `kv-${preset}-${uuid()}`;
+      const kvRev = await setKvKey(s, kvKey);
+      await s.rpc("records", {
+        ...payCtx,
+        resource: "invoice",
+        operation: {
+          kind: "commit",
+          request: uuid(),
+          actions: [{ kind: "kvDelete", key: kvKey, revision: kvRev }],
+        },
+      });
+      const inv = await s.rpc("check", dreamInvokePayload());
+      assert.equal(inv.result.allowed, true);
+      await s.logout();
+    }
+    console.log("PASS human presets: temporary, incognito, custom", native ? "Native" : "Web");
   }
   console.log(
     "R1 Phase 1b OK: temporary, incognito, and human custom presets succeed without false 403",
@@ -1223,13 +1289,15 @@ async function runSuite() {
     });
     currentStudioDigest = dig;
     const staged = await stageStudioDataImport(st);
-    await st.rpc("studioData", {
+    const activation = {
       dream: studioDream,
       op: "activate",
       task: staged.task,
       confirm: staged.plan,
       confirmDream: studioDream,
-    });
+    };
+    if (native) await verifyStudioFence(st, activation);
+    else await st.rpc("studioData", activation);
     await refreshEpochs();
     // Automation header on personal Studio session still fails closed!
     const deniedAuto = await st.rpc(

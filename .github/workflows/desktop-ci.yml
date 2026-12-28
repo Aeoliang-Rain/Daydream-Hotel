@@ -81,7 +81,6 @@ jobs:
             mkdir -p ../packages
             cp target/release/bundle/msi/*.msi ../packages/daydream-preview.msi
             cp target/release/bundle/nsis/*.exe ../packages/daydream-preview.exe
-            echo "ARTIFACT_NAME=windows-preview-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           else
             unset TAURI_CONFIG
             cargo build --release --locked --offline
@@ -89,13 +88,8 @@ jobs:
             mkdir -p ../packages
             cp target/release/bundle/msi/*.msi ../packages/daydream.msi
             cp target/release/bundle/nsis/*.exe ../packages/daydream.exe
-            echo "ARTIFACT_NAME=windows-unsigned-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: apps/desktop/packages/*
-          if-no-files-found: error
+      # Legacy outputs are built for regression coverage and stay on this runner.
       - name: Package platform candidates
         run: bash platform/native.sh windows
       - name: Test upgrades, coexistence, launch and removal on the hosted Windows runner
@@ -226,7 +220,6 @@ jobs:
             cp ../src-tauri/target/aarch64-linux-android/release/libdaydream_desktop.so app/src/main/jniLibs/arm64-v8a/
             assemble_legacy_android -Pchannel=preview -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
             cp app/build/outputs/apk/release/app-release-unsigned.apk ../packages/daydream-preview-unsigned.apk
-            echo "ARTIFACT_NAME=android-preview-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           else
             unset TAURI_CONFIG
             cargo rustc --lib --crate-type cdylib --target aarch64-linux-android --release --locked --offline
@@ -235,13 +228,8 @@ jobs:
             cp ../src-tauri/target/aarch64-linux-android/release/libdaydream_desktop.so app/src/main/jniLibs/arm64-v8a/
             assemble_legacy_android -PbuildNumber="$GITHUB_RUN_NUMBER" -PappLinkHost="${LINK_HOST:-unconfigured.invalid}"
             cp app/build/outputs/apk/release/app-release-unsigned.apk ../packages/daydream.apk
-            echo "ARTIFACT_NAME=android-unsigned-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
           fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: apps/desktop/packages/*
-          if-no-files-found: error
+      # Legacy outputs are built for regression coverage and stay on this runner.
       - name: Record verification receipt
         run: |
           node -e 'const e=process.env; console.log(JSON.stringify({run_id:e.GITHUB_RUN_ID,run_attempt:e.GITHUB_RUN_ATTEMPT,job:e.GITHUB_JOB,head:e.GITHUB_SHA,event:e.GITHUB_EVENT_NAME,ref:e.GITHUB_REF,workflow:e.GITHUB_WORKFLOW_REF,sha:e.GITHUB_WORKFLOW_SHA}))'

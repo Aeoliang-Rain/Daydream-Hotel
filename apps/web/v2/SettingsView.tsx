@@ -1,6 +1,14 @@
 import { Button, Spinner } from "@fluentui/react-components";
 import { CheckmarkRegular, CopyRegular } from "@fluentui/react-icons";
-import { type ReactNode, Suspense, lazy, useEffect, useState } from "react";
+import {
+  type ReactNode,
+  Suspense,
+  lazy,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
 import { Accounts } from "./Accounts";
@@ -122,9 +130,34 @@ export function SettingsView({
     if (selected < 0 || selected >= catCount) select(0);
   }, [selected, catCount]);
   const current = cats[activeIndex] ?? cats[0] ?? "";
+  const categories = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const nav = categories.current;
+    if (!nav || !current) return;
+    // Moving between columns and a horizontal strip must not steal focus or scroll the page.
+    function reveal() {
+      if (!nav) return;
+      const selected = nav.querySelector<HTMLElement>('[aria-current="true"]');
+      if (!selected) return;
+      const outer = nav.getBoundingClientRect();
+      const item = selected.getBoundingClientRect();
+      if (item.left < outer.left) nav.scrollLeft += item.left - outer.left;
+      else if (item.right > outer.right) nav.scrollLeft += item.right - outer.right;
+      if (item.top < outer.top) nav.scrollTop += item.top - outer.top;
+      else if (item.bottom > outer.bottom) nav.scrollTop += item.bottom - outer.bottom;
+    }
+    reveal();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", reveal);
+      return () => window.removeEventListener("resize", reveal);
+    }
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, [current]);
   return (
     <div className="preferences">
-      <nav aria-label="设置">
+      <nav ref={categories} aria-label="设置">
         <h2>设置</h2>
         {cats.map((v, i) => (
           <button key={v} type="button" aria-current={activeIndex === i} onClick={() => select(i)}>

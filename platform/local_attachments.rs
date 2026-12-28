@@ -54,11 +54,16 @@ fn slot() -> Result<OwnedSemaphorePermit> {
 pub(super) fn access(
     active: &mut Option<Transfer>,
     journal: &dyn Journal,
+    dream: &str,
     folder: &str,
     object: &str,
     op: &Value,
 ) -> Result<Value> {
-    let name = digest(format!("{folder}/{object}").as_bytes());
+    // Keep the legacy digest intact. The host uses the opaque prefix to
+    // account all folders of the same verified dream together.
+    let owner = digest(dream.as_bytes());
+    let object_key = digest(format!("{folder}/{object}").as_bytes());
+    let name = format!("{owner}-{object_key}");
     let command = text(op, "kind")?;
     if command == "remove" {
         let expected = Uuid::parse_str(text(op, "revision")?)
@@ -210,6 +215,7 @@ mod tests {
             access(
                 a,
                 &Empty,
+                "dream",
                 "folder",
                 &object,
                 &json!({"kind":"pick","size":43}),
@@ -232,6 +238,7 @@ mod tests {
             let reply = access(
                 &mut active,
                 &Empty,
+                "dream",
                 "folder",
                 &path,
                 &json!({"kind":op,"transfer":ticket,"offset":0,"data":"AQ"}),
@@ -248,6 +255,7 @@ mod tests {
                 access(
                     &mut active,
                     &Empty,
+                    "dream",
                     "folder",
                     &object,
                     &json!({"kind":"part","transfer":ticket,"offset":0})
@@ -256,11 +264,12 @@ mod tests {
             );
         }
         let ticket = pick(&mut active);
-        access(&mut active,&Empty,"folder",&object,&json!({"kind":"part","transfer":ticket,"offset":0,"data":URL_SAFE_NO_PAD.encode([1;43])})).unwrap();
+        access(&mut active,&Empty,"dream", "folder",&object,&json!({"kind":"part","transfer":ticket,"offset":0,"data":URL_SAFE_NO_PAD.encode([1;43])})).unwrap();
         assert_eq!(
             access(
                 &mut active,
                 &Empty,
+                "dream",
                 "folder",
                 &object,
                 &json!({"kind":"finish","transfer":ticket,"value":{}})
@@ -272,6 +281,7 @@ mod tests {
             access(
                 &mut active,
                 &Empty,
+                "dream",
                 "folder",
                 &object,
                 &json!({"kind":"pick","size":MAX+1})

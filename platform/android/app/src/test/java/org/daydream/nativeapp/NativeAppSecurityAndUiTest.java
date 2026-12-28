@@ -100,6 +100,33 @@ public final class NativeAppSecurityAndUiTest {
         assertFalse(HotelActivity.isCurrentGeneration(-1L, -1L), "negative generation rejected");
         assertTrue(HotelActivity.isCurrentGeneration(2L, 2L), "matching positive generation active");
         assertFalse(HotelActivity.isCurrentGeneration(1L, 2L), "stale generation rejected after recreate");
+
+        assertEquals(7L, HotelActivity.sample(7L, -1L), "busy can keep this pause's candidate");
+        assertEquals(0L, HotelActivity.sample(7L, 0L), "logout clears the candidate");
+        assertEquals(0L, HotelActivity.sample(7L, 8L), "another login cannot inherit a page");
+        assertEquals(0L, HotelActivity.sample(0L, 7L), "invalidation is final for this pause");
+
+        java.util.concurrent.atomic.AtomicInteger released = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.Supplier<HotelActivity.Handoff<String>> offer =
+            () -> new HotelActivity.Handoff<>(2L, 7L, 100L, "page", old -> released.incrementAndGet());
+        HotelActivity.Handoff<String> kept = offer.get();
+        assertEquals("page", kept.take(2L, true, 7L, 99L), "same window and session");
+        kept.run();
+        assertEquals(null, kept.take(2L, true, 7L, 99L), "claim only once");
+        assertEquals(0, released.get(), "old timeout cannot stop a claimed window");
+        assertEquals(null, offer.get().take(3L, true, 7L, 99L), "new native runtime");
+        assertEquals(null, offer.get().take(2L, false, 7L, 99L), "another owner");
+        assertEquals(null, offer.get().take(2L, true, 0L, 99L), "session ended");
+        assertEquals(null, offer.get().take(2L, true, 8L, 99L), "same user signed in again");
+        assertEquals(null, offer.get().take(2L, true, -1L, 99L), "busy cannot confirm a session");
+        assertEquals(null, offer.get().take(2L, true, 7L, 100L), "deadline");
+        HotelActivity.Handoff<String> unclaimed = offer.get();
+        assertTrue(unclaimed.eligible(2L, true, 90L), "another configuration change can keep the same ticket");
+        assertFalse(unclaimed.eligible(2L, true, 100L), "a retry never extends the original deadline");
+        unclaimed.run();
+        unclaimed.run();
+        assertEquals(null, unclaimed.take(2L, true, 7L, 99L), "expired page cannot be reclaimed");
+        assertEquals(7, released.get(), "refused and unclaimed pages each released once");
     }
 
     private static void testCloudPermLabels() {
@@ -161,6 +188,28 @@ public final class NativeAppSecurityAndUiTest {
     }
 
     private static void testPendingLatchesCancelAndZero() {
+        HotelActivity.PendingConsent consent = new HotelActivity.PendingConsent("read", true, 100);
+        consent.cancel();
+        consent.complete(3);
+        assertEquals(0, consent.result.get(), "late read cannot restore cancelled consent");
+
+        HotelActivity.PendingPassword next = new HotelActivity.PendingPassword("next", 100);
+        byte[] old = {1, 2};
+        assertFalse(next.receiveResult("old", true, 10, old), "ignore earlier prompt result");
+        assertTrue(Arrays.equals(old, new byte[2]), "discarded result wiped");
+        assertEquals(1L, next.done.getCount(), "next prompt stays active");
+        byte[] accepted = {3, 4};
+        assertTrue(next.receiveResult("next", true, 99, accepted), "accept current prompt");
+        assertTrue(next.takePassword() == accepted, "result available once");
+        assertEquals(null, next.takePassword(), "result consumed");
+        Arrays.fill(accepted, (byte) 0);
+        HotelActivity.PendingPassword expired = new HotelActivity.PendingPassword("end", 100);
+        byte[] delayed = {5};
+        assertTrue(expired.receiveResult("end", true, 100, delayed), "timeout settles current prompt");
+        assertEquals(null, expired.takePassword(), "expired result ignored");
+        assertEquals((byte) 0, delayed[0], "expired result wiped");
+        assertEquals(0L, expired.done.getCount(), "timeout releases waiters");
+
         HotelActivity.PendingLoginDecision login = new HotelActivity.PendingLoginDecision("req-1", Long.MAX_VALUE);
         assertEquals(1L, login.done.getCount(), "login latch armed");
         login.cancel();

@@ -13,7 +13,7 @@ import type { RecordContext } from "../../../platform/sdk/src/records";
 import { confirmAttachment } from "./AttachmentAccess";
 import { encryptedAction } from "./StorageFiles";
 import { VaultPolicyPanel } from "./VaultPolicyPanel";
-import { type CloudManageTask, PendingManage, startCloudManage } from "./VisitPanel";
+import { PendingManage, useCloudManagement } from "./VisitPanel";
 import { native, rpc } from "./connection";
 
 type Preference = CloudPreference & { label?: string; kind?: string };
@@ -21,24 +21,24 @@ function Preferences({ local }: { local: boolean }) {
   const [rows, list] = useState<Preference[]>();
   const [note, report] = useState("");
   const [working, wait] = useState(false);
-  const [manageTask, setManageTask] = useState<CloudManageTask>();
+  const { task: manageTask, start, clear } = useCloudManagement();
   const service = cloudPreferences(rpc);
-  async function refresh() {
+  async function refresh(outcome = "") {
     wait(true);
-    report("");
+    report(outcome);
     try {
       list(local ? await rpc<Preference[]>("localPrivacyPreferences") : await service.list());
     } catch {
-      report(
-        local
-          ? "无法读取本机偏好，请核对当前账号的数据保留设置。"
-          : "无法核对云端偏好，请检查连接和登录状态。",
-      );
+      const error = local
+        ? "无法读取本机偏好，请核对当前账号的数据保留设置。"
+        : "无法核对云端偏好，请检查连接和登录状态。";
+      report(outcome + error);
     } finally {
       wait(false);
     }
   }
   async function managePreference(object?: string) {
+    if (working || manageTask) return;
     wait(true);
     report("");
     try {
@@ -55,8 +55,7 @@ function Preferences({ local }: { local: boolean }) {
         }
         return;
       }
-      const task = await startCloudManage({ kind: "privacy", object });
-      setManageTask(task);
+      await start({ kind: "privacy", object });
     } catch {
       report(
         local
@@ -77,7 +76,11 @@ function Preferences({ local }: { local: boolean }) {
         <Button onClick={() => void refresh()} disabled={working}>
           {local ? "查看本机偏好" : "查看云端偏好"}
         </Button>
-        <Button appearance="secondary" onClick={() => void managePreference()} disabled={working}>
+        <Button
+          appearance="secondary"
+          onClick={() => void managePreference()}
+          disabled={working || !!manageTask}
+        >
           {local ? "在独立管理界面管理本机偏好" : "在酒店独立页管理云端偏好"}
         </Button>
       </div>
@@ -85,11 +88,10 @@ function Preferences({ local }: { local: boolean }) {
         <PendingManage
           task={manageTask}
           onDone={(msg) => {
-            setManageTask(undefined);
-            report(msg);
-            void refresh();
+            clear();
+            void refresh(msg);
           }}
-          onClose={() => setManageTask(undefined)}
+          onClose={clear}
         />
       )}
       {rows?.length === 0 && <p>没有记住的选择。</p>}
@@ -102,7 +104,10 @@ function Preferences({ local }: { local: boolean }) {
           <span>用途（造梦者声明）　{item.declaration.purpose}</span>
           <span>包含内容（造梦者声明）　{item.declaration.contents.join("、")}</span>
           <div className="row">
-            <Button disabled={working} onClick={() => void managePreference(item.object)}>
+            <Button
+              disabled={working || !!manageTask}
+              onClick={() => void managePreference(item.object)}
+            >
               {local ? "在独立界面管理此项" : "在酒店独立页管理此项"}
             </Button>
           </div>

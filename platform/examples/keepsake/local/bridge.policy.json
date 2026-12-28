@@ -1,0 +1,11 @@
+{
+  "operations": [
+    "records.request"
+  ],
+  "resources": [
+    "journal",
+    "cycle",
+    "letters",
+    "cards"
+  ]
+}

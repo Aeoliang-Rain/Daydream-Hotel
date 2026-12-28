@@ -130,6 +130,7 @@ pub(crate) async fn run(
         JOIN grants_v2 g ON g.dream_id=a.dream_id AND g.traveler_id=a.traveler_id AND g.cap='open'
         JOIN traveler p ON p.id=a.traveler_id AND p.enabled
         WHERE a.id=$1 AND a.dream_id=$2 AND f.object_id=$3 AND a.record_key IS NULL AND a.kind<>'application/ciphertext'
+        AND NOT EXISTS(SELECT FROM legal_restriction WHERE account=a.traveler_id)
         AND NOT EXISTS(SELECT FROM secure_media WHERE file_id=a.id) FOR SHARE OF a,f,g,p",
         &[&file,&app,&folder]).await?.ok_or(MISSING)?;
     let owner: Uuid = row.get(0);

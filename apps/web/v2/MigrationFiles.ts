@@ -194,19 +194,37 @@ export async function prepareImport(
   file: File,
   schema: number,
   mapping: Mapping,
+  signal?: AbortSignal,
 ): Promise<Prepared> {
+  signal?.throwIfAborted();
   demand(file.size > 0 && file.size <= maxPackage);
   const raw = new Uint8Array(await file.arrayBuffer());
+  signal?.throwIfAborted();
+  demand(raw.length === file.size && raw.length <= maxPackage);
   if (encrypted(raw)) return { bytes: raw, sha256: await fingerprint(raw), encrypted: true };
   const contents = decoder.decode(raw);
   let pkg: Source;
   if (/\.csv$/i.test(file.name)) {
     pkg = csvPackage(contents, mapping, schema) as Source;
   } else if (/\.(jsonl|ndjson)$/i.test(file.name)) {
-    const records = contents
-      .split(/\r?\n/)
-      .filter((s) => s.trim())
-      .map((s) => JSON.parse(s));
+    const records: Source["records"] = [];
+    let start = 0;
+    // Do not materialize an unbounded line array. Check the count before
+    // parsing each non-empty record, including the first line over budget.
+    while (start < contents.length) {
+      const end = contents.indexOf("\n", start);
+      const line = contents.slice(start, end < 0 ? contents.length : end).trim();
+      start = end < 0 ? contents.length : end + 1;
+      if (!line) continue;
+      demand(records.length < 5000 && line.length <= 22 * 1024 * 6, "DATA_PACKAGE_TOO_LARGE");
+      if (signal && records.length % 128 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        signal.throwIfAborted();
+      }
+      const record = JSON.parse(line);
+      validRecord(record);
+      records.push(record);
+    }
     pkg = { format: "daydream.source/1", schema, records, files: [] };
   } else pkg = JSON.parse(contents);
   checked(pkg, ["format", "schema", "records", "files"]);
@@ -219,6 +237,7 @@ export async function prepareImport(
   demand(pkg.records.length <= 5000 && pkg.files.length <= 256, "DATA_PACKAGE_TOO_LARGE");
   const ids = new Set<string>();
   for (const row of pkg.records) {
+    signal?.throwIfAborted();
     validRecord(row);
     demand(encoder.encode(JSON.stringify({ ...row, files: row.files ?? [] })).length <= 22 * 1024);
     const key = JSON.stringify([row.member?.toLowerCase(), row.id]);
@@ -228,6 +247,7 @@ export async function prepareImport(
   }
   const refs = new Set<string>();
   for (const f of pkg.files) {
+    signal?.throwIfAborted();
     checked(f, ["id", "name", "kind", "bytes", "sha256", "content"]);
     demand(
       typeof f.id === "string" &&
@@ -255,6 +275,7 @@ export async function prepareImport(
   const existing = new Set(
     pkg.records.flatMap((row) => (row.files ?? []).filter((id) => !refs.has(id))),
   );
+  signal?.throwIfAborted();
   const bytes = encoder.encode(JSON.stringify(pkg));
   demand(bytes.length <= maxPackage);
   return {
@@ -316,10 +337,13 @@ export async function download(
   while (offset < out.length) {
     signal.throwIfAborted();
     const reply = await api.download(task.id, offset);
+    signal.throwIfAborted();
     demand(reply.total === task.total && reply.offset === offset && reply.chunk.length <= 360000);
     const bytes = Uint8Array.from(atob(reply.chunk), (v) => v.charCodeAt(0));
     demand(
-      bytes.length > 0 && bytes.length <= chunkBytes && (await fingerprint(bytes)) === reply.sha256,
+      bytes.length > 0 &&
+        bytes.length <= Math.min(chunkBytes, out.length - offset) &&
+        (await fingerprint(bytes)) === reply.sha256,
       "CORRUPT_DOWNLOAD",
     );
     out.set(bytes, offset);

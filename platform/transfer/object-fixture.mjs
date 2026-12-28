@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import {
-  existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
@@ -48,40 +48,56 @@ const http = createServer(async (req, res) => {
     );
     return;
   }
-  if (
+  // The SDK also sends a single removal in a DeleteObjects envelope.
+  const envelope =
     req.method === "POST" &&
     u.pathname.replace(/\/?$/, "/") === root &&
-    u.searchParams.has("delete")
-  ) {
+    u.searchParams.has("delete");
+  let object;
+  if (envelope) {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks).toString("utf8");
     if (body.length > 2048) return fail(400);
-    const item = /<Key>([^<]+)<\/Key>/.exec(body)?.[1] || "";
-    const id = item.slice(checkPrefix.length);
-    if (!item.startsWith(checkPrefix) || !/^[a-z0-9-]{36}$/.test(id)) return fail(403);
-    unlinkSync(join(dir, `probe-${id}`));
-    res.writeHead(200, { "Content-Type": "application/xml" });
-    res.end(
-      `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>${item}</Key></Deleted></DeleteResult>`,
-    );
-    return;
+    const keys = [...body.matchAll(/<Key>([^<]+)<\/Key>/g)];
+    if (keys.length !== 1) return fail(400);
+    object = keys[0][1];
+  } else {
+    if (!u.pathname.startsWith(root)) return fail(403);
+    object = decodeURIComponent(u.pathname.slice(root.length));
   }
-  if (!u.pathname.startsWith(root)) return fail(403);
-  const object = decodeURIComponent(u.pathname.slice(root.length));
+  if (!lstatSync(dir).isDirectory()) return fail(403);
   const parts = accept.exec(object);
   let path;
   if (parts?.[2].startsWith(parts[1])) {
-    path = join(dir, parts[1], parts[2]);
-    if (req.method === "PUT") mkdirSync(join(dir, parts[1]), { recursive: true });
+    const shard = join(dir, parts[1]);
+    const existing = lstatSync(shard, { throwIfNoEntry: false });
+    if (existing && !existing.isDirectory()) return fail(403);
+    if (!existing && req.method === "PUT") mkdirSync(shard);
+    path = join(shard, parts[2]);
   } else if (
     object.startsWith(checkPrefix) &&
     /^[a-z0-9-]{36}$/.test(object.slice(checkPrefix.length))
   ) {
     path = join(dir, `probe-${object.slice(checkPrefix.length)}`);
   } else return fail(403);
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (file && !file.isFile()) return fail(403);
+  if (envelope || req.method === "DELETE") {
+    if (file) unlinkSync(path);
+    if (envelope) {
+      res.writeHead(200, { "Content-Type": "application/xml" });
+      res.end(
+        `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Deleted><Key>${object}</Key></Deleted></DeleteResult>`,
+      );
+    } else {
+      res.writeHead(204);
+      res.end();
+    }
+    return;
+  }
   if (req.method === "PUT") {
-    if (req.headers["if-none-match"] !== "*" || existsSync(path)) return fail(412);
+    if (req.headers["if-none-match"] !== "*" || file) return fail(412);
     const chunks = [];
     let n = 0;
     for await (const c of req) {
@@ -93,18 +109,14 @@ const http = createServer(async (req, res) => {
     writeFileSync(path, data, { mode: 0o600, flag: "wx" });
     res.writeHead(200, { ETag: createHash("sha256").update(data).digest("hex") });
     res.end();
-  } else if (req.method === "GET" && existsSync(path)) {
+  } else if ((req.method === "GET" || req.method === "HEAD") && file) {
     const body = readFileSync(path);
     res.writeHead(200, {
       "Content-Length": body.length,
       ETag: createHash("sha256").update(body).digest("hex"),
       "Last-Modified": "Wed, 01 Jan 2025 00:00:00 GMT",
     });
-    res.end(body);
-  } else if (req.method === "DELETE" && object.startsWith(checkPrefix) && existsSync(path)) {
-    unlinkSync(path);
-    res.writeHead(204);
-    res.end();
+    res.end(req.method === "HEAD" ? undefined : body);
   } else fail(404);
 });
 http.listen(0, "127.0.0.1", () => process.send(http.address().port));

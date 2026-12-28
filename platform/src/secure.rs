@@ -95,6 +95,7 @@ pub(crate) async fn run(
     stage: &mut files::FileStage,
     fetch_plan: &mut Option<files::FetchPlan>,
     export_audit: &mut Option<Value>,
+    wake_users: &mut Vec<Uuid>,
 ) -> Res<Value> {
     let action = text(v, "action")?;
     let (protocol, source) = if let Some((manifest, source)) = program {
@@ -262,7 +263,9 @@ pub(crate) async fn run(
         )
         .await?;
         if inserted != 0 {
-            crate::push::secure(t,user,app,room,Uuid::new_v4(),None,Some(target)).await?;
+            wake_users.extend(
+                crate::push::secure(t, user, app, room, Uuid::new_v4(), None, Some(target)).await?,
+            );
         }
         return Ok(json!({"invited":true}));
     }
@@ -318,7 +321,7 @@ pub(crate) async fn run(
             Ok(json!({"context":group.ctx,"devices":group.devices,"spare":spare,"latest":latest}))
         }
         "prepare" if sending => group.prepare(t, device).await,
-        "send" if sending => group.post(t, &a, room, v, stage).await,
+        "send" if sending => group.post(t, &a, room, v, stage, wake_users).await,
         _ => Err(DENIED),
     }
 }
@@ -596,6 +599,7 @@ impl Group {
         room: Uuid,
         v: &Value,
         stage: &mut files::FileStage,
+        wake_users: &mut Vec<Uuid>,
     ) -> Res<Value> {
         let sender = a.device;
         if v["context"] != self.ctx {
@@ -664,7 +668,7 @@ impl Group {
                 .commit(t, file.parse().map_err(|_| BAD)?, n, stage)
                 .await?;
         }
-        crate::push::secure(t,a.user,a.app,room,mid,Some(n),None).await?;
+        wake_users.extend(crate::push::secure(t,a.user,a.app,room,mid,Some(n),None).await?);
         Ok(json!({"sequence":n.to_string(),"duplicate":false}))
     }
 }

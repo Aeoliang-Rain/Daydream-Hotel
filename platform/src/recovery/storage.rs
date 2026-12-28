@@ -83,7 +83,7 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
         out[key] = value.clone();
     }
     let target = disk.target().ok();
-    let metrics:Value=t.query_one("WITH live_digests AS (
+    let mut metrics:Value=t.query_one("WITH live_digests AS (
         SELECT j.digest FROM live_record_size l
         JOIN LATERAL (
             SELECT digest FROM journal
@@ -98,7 +98,7 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
         'historical',(SELECT coalesce(sum(octet_length(b.payload)),0) FROM record_blob b
            WHERE NOT EXISTS(SELECT 1 FROM live_digests d WHERE d.digest=b.digest)),
         'staged',(SELECT coalesce(sum(c.bytes),0) FROM attachment_chunk c JOIN attachment a ON a.id=c.file_id WHERE a.committed IS NULL),
-        'bytes',pg_database_size(current_database()),'audit',pg_total_relation_size('event_log'),
+        'audit',pg_total_relation_size('event_log'),
         'metadata',pg_total_relation_size('checkpoint')+pg_total_relation_size('checkpoint_seal')+
          pg_total_relation_size('checkpoint_mirror')+pg_total_relation_size('checkpoint_health')+
          pg_total_relation_size('recovery_profile')+pg_total_relation_size('recovery_receipt')+pg_total_relation_size('journal'),
@@ -113,6 +113,24 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
            'database',db_bytes,'pressure',pressure) ORDER BY sampled DESC) FROM
            (SELECT * FROM recovery_meter WHERE destination=$1 ORDER BY sampled DESC LIMIT 168) a),'[]'))",
          &[&target]).await?.get(0);
+    // pg_database_size walks the whole database directory. Never repeat
+    // that walk on every interactive filter change. The newest hourly
+    // reading is already scoped to this volume and sorted newest first.
+    // Older clients expect a number even before the first sample.
+    let latest = &metrics["trend"][0];
+    let (bytes, hour) = if let Some(size) = latest["database"].as_i64() {
+        (Some(size), latest["at"].clone())
+    } else if v["allowPendingDatabaseSize"] == true {
+        (None, Value::Null)
+    } else {
+        let live: i64 = t
+            .query_one("SELECT pg_database_size(current_database())", &[])
+            .await?
+            .get(0);
+        (Some(live), Value::Null)
+    };
+    metrics["bytes"] = json!(bytes);
+    metrics["databaseHour"] = hour;
     out["metrics"] = metrics;
     out["target"] = json!(
         target

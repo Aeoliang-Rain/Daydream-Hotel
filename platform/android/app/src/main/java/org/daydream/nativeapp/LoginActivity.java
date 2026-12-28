@@ -118,7 +118,10 @@ public final class LoginActivity extends Activity {
             @Override public void onPageFinished(WebView v,String url) {
                 if(url==null)return;
                 Uri finished = Uri.parse(url);
-                if(callback(finished,port) || callbackDone(finished,port))finish();
+                if (!isFinishing() && (callback(finished, port) || callbackDone(finished, port))) {
+                    setResult(RESULT_OK);
+                    finish();
+                }
             }
             @Override public void onReceivedError(WebView v, WebResourceRequest r,WebResourceError error) {
                 if(r.isForMainFrame()){

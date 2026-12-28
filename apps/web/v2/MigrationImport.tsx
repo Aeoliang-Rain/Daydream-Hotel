@@ -1,6 +1,6 @@
 import { Button, Checkbox, Field, Input, Textarea } from "@fluentui/react-components";
 import { ArrowDownloadRegular, ArrowUploadRegular } from "@fluentui/react-icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DataTask } from "../../../platform/sdk/src/migration";
 import {
   type Mapping,
@@ -49,9 +49,12 @@ export function MigrationImport({
   const [issue, warn] = useState("");
   const [checked, approve] = useState(false);
   const [loading, wait] = useState(false);
+  const checking = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => checking.current?.abort(), []);
   const busy = m.busy || loading;
   const csv = file && /\.csv$/i.test(file.name);
   function clear() {
+    checking.current?.abort();
     stage(undefined);
     unlock(undefined);
     warn("");
@@ -61,13 +64,17 @@ export function MigrationImport({
   async function check() {
     if (!file || busy) return;
     clear();
+    const controller = new AbortController();
+    checking.current = controller;
     wait(true);
     try {
       const data = await prepareImport(
         file,
         m.data.schema,
         csv ? mapping(column, fields) : { key: "id", rename: {} },
+        controller.signal,
       );
+      controller.signal.throwIfAborted();
       if (resume)
         demand(
           data.sha256 === resume.sha256 && data.bytes.length === resume.total,
@@ -75,13 +82,17 @@ export function MigrationImport({
         );
       stage(data);
     } catch (e) {
+      if (controller.signal.aborted) return;
       warn(
         e instanceof SyntaxError || e instanceof TypeError
           ? "无法读取文件。请检查 UTF-8 编码和数据格式。"
           : message(e),
       );
     } finally {
-      wait(false);
+      if (checking.current === controller) {
+        checking.current = undefined;
+        wait(false);
+      }
     }
   }
   async function start() {
@@ -265,8 +276,14 @@ export function MigrationImport({
         >
           {resume ? "继续上传" : "上传至私有暂存"}
         </Button>
-        <Button disabled={busy} onClick={close}>
-          放弃本机选择
+        <Button
+          disabled={m.busy}
+          onClick={() => {
+            clear();
+            close();
+          }}
+        >
+          {loading ? "取消检查" : "放弃本机选择"}
         </Button>
       </div>
     </div>

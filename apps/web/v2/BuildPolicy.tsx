@@ -20,15 +20,15 @@ const api = developer(rpc);
 export function describeBuildPolicy(p: BuildSettings) {
   if (!p.allowRust)
     return p.allowWasm
-      ? "酒店只接收预编译的 WASM。请先在本地完成编译。"
+      ? "计算模块只接收预编译 WASM。如有 Rust 模块，请在本地先编译这些模块。"
       : "酒店暂未开放 Rust 源码编译或预编译 WASM 提交。";
   if (!p.rustOnline)
     return p.allowWasm
       ? "Rust 编译节点尚未就绪，可先提交预编译 WASM。"
-      : "只开放了 Rust 源码构建。编译节点尚未就绪，请联系酒店管理员。";
+      : "计算模块仅开放 Rust 源码构建。编译节点尚未就绪，请联系酒店管理员。";
   return p.allowWasm
     ? "可提交预编译 WASM，也可由酒店编译 Rust 源码。"
-    : "只开放了 Rust 源码构建。请用 daydream source 生成构建输入。";
+    : "计算模块只开放 Rust 源码构建。如含 Rust 模块，请用 daydream source 生成构建输入。";
 }
 const errors: Record<string, string> = {
   RUST_DISABLED: "酒店已关闭 Rust 源码构建，请查看最新构建方式。",
@@ -39,7 +39,8 @@ const errors: Record<string, string> = {
   RUST_OUTPUT: "编译产物缺失或超过 384 KiB，请缩小模块体积。",
   RUST_LOCK: "依赖与工具包不匹配，请使用当前 SDK 的锁定依赖。",
   RUST_FAILED: "Rust 编译失败。可在本地运行诊断，查看源码中的具体问题。",
-  INVALID_MODULE: "模块接口、导入项或资源限制不符合运行要求。请用本地试跑检查。",
+  INVALID_MODULE:
+    "计算模块未通过校验。检查 dream.json 中本地模块和云函数的格式、接口、导入项和资源限制。运行 daydream check 项目目录，重新构建并用 daydream verify 项目目录核对后，提交新版本。",
 };
 export function buildIssue(code?: string) {
   if (code && /^E[0-9]{4}$/.test(code)) return `Rust 诊断 ${code}，请在本地核对源码。`;
@@ -76,7 +77,7 @@ export function Recipe({ job }: { job: Build }) {
     </details>
   );
 }
-export function BuilderHint() {
+export function BuilderHint({ job }: { job?: Build }) {
   const [p, show] = useState<BuildSettings>();
   const [failure, fail] = useState(false);
   const [attempt, retry] = useState(0);
@@ -98,10 +99,24 @@ export function BuilderHint() {
       );
     return () => controller.abort();
   }, [attempt]);
+  const recipe =
+    job?.status === "verified" && job.recipe?.revision === job.revision ? job.recipe : undefined;
+  const modules = recipe && Object.entries(recipe.layers);
   return (
     <div className="row">
       <output>
-        {p ? describeBuildPolicy(p) : failure ? "未能读取酒店构建设置。" : "正在确认构建方式…"}
+        {!modules
+          ? "纯前端项目无需编译 WASM，按固定提交提供 dream.json 即可。"
+          : !modules.length
+            ? "此提交没有构建 WASM 计算模块，无需额外编译 WASM。"
+            : `此提交的计算模块 · ${modules.map(([name, layer]) => `${name}（${layer.toolchain ? "Rust 源码" : "预编译 WASM"}）`).join("、")}。`}
+        {p
+          ? !modules || modules.length > 0
+            ? describeBuildPolicy(p)
+            : ""
+          : failure
+            ? "未能读取酒店构建设置。"
+            : "正在确认构建方式…"}
       </output>
       <Button disabled={!p && !failure} onClick={() => retry((v) => v + 1)}>
         刷新构建方式

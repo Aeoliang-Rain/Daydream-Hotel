@@ -1,10 +1,12 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(super) enum Job {
     Verify {
         path: PathBuf,
         authority: Vec<u8>,
+        expected: String,
+        history: bool,
     },
     Transfer {
         ticket: Arc<Ticket>,
@@ -277,7 +279,13 @@ fn local_verify(p: &Panel, root: &Path, index: &Index) -> Result<()> {
     })
 }
 impl Job {
-    pub fn prepare(p: &Panel, action: &str, proof: &str, package: Option<&str>) -> Result<Self> {
+    pub fn prepare(
+        p: &Panel,
+        action: &str,
+        proof: &str,
+        package: Option<&str>,
+        expected: Option<String>,
+    ) -> Result<Self> {
         let s = p.selection()?;
         if action == "verify" {
             ensure(s.authority.len() == 32, INVALID)?;
@@ -286,9 +294,15 @@ impl Job {
                 None => s.archive.clone().ok_or(IO)?,
                 _ => return Err(INVALID),
             };
+            let expected = expected.ok_or(INVALID)?;
+            if package.is_none() {
+                ensure(s.archive_digest.as_deref() == Some(expected.as_str()), BAD)?;
+            }
             return Ok(Self::Verify {
                 path,
                 authority: s.authority.clone(),
+                expected,
+                history: package.is_some(),
             });
         }
         let ticket = s.ticket.clone().ok_or(INVALID)?;
@@ -313,16 +327,25 @@ impl Job {
     }
     pub async fn run(self, p: &Arc<Panel>) -> Result<Value> {
         let (t, path, cancel) = match self {
-            Self::Verify { path, authority } => {
+            Self::Verify {
+                path,
+                authority,
+                expected,
+                history,
+            } => {
+                let digest = expected.clone();
                 let panel = p.clone();
                 let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
-                    let (i, _) = catalog(&path, &authority)?;
+                    let (i, raw) = catalog(&path, &authority)?;
+                    ensure(hash(&raw) == expected, BAD)?;
                     local_verify(&panel, &path, &i)?;
                     Ok(i.summary())
                 })
                 .await
                 .map_err(|_| IO)??;
-                return Ok(json!({"phase":"verified","result":summary}));
+                return Ok(
+                    json!({"phase":"verified","result":summary,"digest":digest,"history":history}),
+                );
             }
             Self::Transfer {
                 ticket,
@@ -434,6 +457,86 @@ fn bounded_channels_for_remaining_bytes_only() {
     }
 }
 
+// gateway.rs serializes writes by the first digest byte modulo 64. A sorted
+// index can send hundreds of consecutive blocks to one lock. Rotate through
+// one cursor per stripe, skipping received blocks before yielding a turn.
+// This changes only upload order, never the signed index or worker count.
+fn pending_blocks<'a, K: Ord + std::borrow::Borrow<str>>(
+    blocks: &'a BTreeMap<String, usize>,
+    known: &'a BTreeSet<K>,
+    parallel_upload: bool,
+) -> impl Iterator<Item = (&'a String, &'a usize)> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    const STRIPES: usize = 64;
+    // One full range preserves the original order on downloads and single-link uploads.
+    let ranges = if parallel_upload { 256 } else { 1 };
+    let mut cursors: VecDeque<_> = (0..ranges.min(STRIPES))
+        .map(|stripe| {
+            (stripe..ranges).step_by(STRIPES).flat_map(move |prefix| {
+                let start = if prefix == 0 {
+                    Unbounded
+                } else {
+                    Included(format!("{prefix:02x}"))
+                };
+                let end = if prefix + 1 == ranges {
+                    Unbounded
+                } else {
+                    Excluded(format!("{:02x}", prefix + 1))
+                };
+                blocks.range::<String, _>((start, end))
+            })
+        })
+        .collect();
+    std::iter::from_fn(move || {
+        while let Some(mut cursor) = cursors.pop_front() {
+            if let Some(item) = cursor.find(|(id, _)| !known.contains(id.as_str())) {
+                cursors.push_back(cursor);
+                return Some(item);
+            }
+        }
+        None
+    })
+}
+
+#[test]
+fn parallel_upload_rotates_all_gateway_stripes_without_changing_inventory() {
+    let blocks: BTreeMap<_, _> = (0..256)
+        .flat_map(|prefix| (0..3).map(move |i| (format!("{prefix:02x}{i:062x}"), 100 + i)))
+        .collect();
+    let empty = BTreeSet::<String>::new();
+    let ordered = pending_blocks(&blocks, &empty, true).collect::<Vec<_>>();
+    for turn in ordered.chunks(64) {
+        let stripes = turn
+            .iter()
+            .map(|(id, _)| u8::from_str_radix(&id[..2], 16).unwrap() % 64);
+        assert!(stripes.eq(0..64));
+    }
+    let mut restored = ordered;
+    restored.sort_unstable();
+    assert!(restored.into_iter().eq(blocks.iter()));
+}
+
+#[test]
+fn resumed_upload_skips_received_blocks_before_rotating_and_keeps_sparse_tails() {
+    let blocks: BTreeMap<_, _> = ["00", "01", "02", "03", "40", "41", "80", "c0", "ff"]
+        .into_iter()
+        .map(|id| (format!("{id}{}", "0".repeat(62)), 100))
+        .collect();
+    let known: BTreeSet<_> = ["00", "02", "03", "41"]
+        .into_iter()
+        .map(|id| format!("{id}{}", "0".repeat(62)))
+        .collect();
+    let prefixes = |parallel| {
+        pending_blocks(&blocks, &known, parallel)
+            .map(|(id, _)| &id[..2])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prefixes(true), ["40", "01", "ff", "80", "c0"]);
+    assert_eq!(prefixes(false), ["01", "40", "80", "c0", "ff"]);
+    let all = blocks.keys().cloned().collect::<BTreeSet<_>>();
+    assert!(pending_blocks(&blocks, &all, true).next().is_none());
+}
+
 enum Direction<'a> {
     Upload,
     Download {
@@ -471,12 +574,13 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
         let p = self.panel;
         check(p)?;
         let bytes = self.index.size();
-        let pending = self
+        let remaining = self
             .index
             .blocks
             .iter()
-            .filter(|(id, _)| !self.known.contains(id.as_str()));
-        let remaining = pending.clone().map(|(_, n)| *n as u64).sum::<u64>();
+            .filter(|(id, _)| !self.known.contains(id.as_str()))
+            .map(|(_, n)| *n as u64)
+            .sum::<u64>();
         if remaining == 0 {
             return Ok(0);
         }
@@ -494,7 +598,11 @@ impl<K: Ord + std::borrow::Borrow<str>> Blocks<'_, K> {
         } else {
             workers.iter_mut().collect()
         };
-        let queue = &Mutex::new(pending);
+        let queue = &Mutex::new(pending_blocks(
+            &self.index.blocks,
+            self.known,
+            upload && count > 1,
+        ));
         let completed = &Mutex::new(bytes - remaining);
         let mut jobs = Vec::with_capacity(count);
         for link in links {
@@ -841,7 +949,6 @@ async fn restore_with<C: Channel>(
 #[cfg(test)]
 mod retry_tests {
     use super::*;
-    use std::collections::{BTreeMap, VecDeque};
 
     #[test]
     fn retryable_transfer_errors_exclude_terminal_conditions() {

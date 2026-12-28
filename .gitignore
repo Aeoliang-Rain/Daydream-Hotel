@@ -18,3 +18,4 @@ dist-plugins/
 dist-plugins-pack/
 miniapps/*/.cache/
 apps/web/src/guest-runtime.txt
+/dist-legacy-compatibility/

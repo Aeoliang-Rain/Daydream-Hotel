@@ -16,6 +16,7 @@ import {
   InfoRegular,
 } from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { reviewFlows } from "./LegalEditorFlows";
 import { type Policy, PolicyView } from "./LegalView";
 import { rpc } from "./connection";
 
@@ -159,18 +160,29 @@ type Fields = [string, string][];
 type Editor = {
   base: number;
   draft: Draft | null;
-  current: Policy | null;
+  current: (Policy & { context?: { flows?: string; receivers?: string[] } }) | null;
   editor: { fields: Fields; process: Fields; template: { terms: string; privacy: string } };
-  context: { flows: string; flowsDigest: string };
+  context: { flows: string; flowsDigest: string; receivers?: string[] };
   preview: { missing: string[]; snapshot?: Policy };
 };
 
-function differences(before: string, after: string) {
-  const old = new Set(before.split("\n").filter(Boolean));
-  const next = new Set(after.split("\n").filter(Boolean));
+export function differences(before: string, after: string) {
+  if (before === after) return "";
+  const old = before ? before.split(/\r?\n/) : [];
+  const next = after ? after.split(/\r?\n/) : [];
+  // A contiguous replacement preserves repeated clauses and moves without
+  // building a quadratic edit matrix for long policies.
+  let start = 0;
+  while (start < old.length && old[start] === next[start]) start++;
+  let endOld = old.length;
+  let endNew = next.length;
+  while (endOld > start && endNew > start && old[endOld - 1] === next[endNew - 1]) {
+    endOld--;
+    endNew--;
+  }
   return [
-    ...[...old].filter((l) => !next.has(l)).map((l) => `− ${l}`),
-    ...[...next].filter((l) => !old.has(l)).map((l) => `+ ${l}`),
+    ...old.slice(start, endOld).map((line) => `− ${line}`),
+    ...next.slice(start, endNew).map((line) => `+ ${line}`),
   ].join("\n");
 }
 
@@ -180,18 +192,23 @@ export function LegalEditor({
   setupOnly = false,
   activeNav,
   hideSetupBanner = false,
+  onPublished,
+  openRequest = 0,
 }: {
   dream?: string;
   digest?: string;
   setupOnly?: boolean;
   activeNav?: string;
   hideSetupBanner?: boolean;
+  onPublished?: (published: Policy) => void;
+  openRequest?: number;
 }) {
   const styles = useStyles();
   const [expanded, setExpanded] = useState(setupOnly);
   const [keys, identify] = useState<string[]>([]);
   const [openUses, setOpenUses] = useState<Record<string, boolean>>({});
   const [showDiff, setShowDiff] = useState(false);
+  const [showFacts, setShowFacts] = useState(false);
   const [editor, load] = useState<Editor>();
   const [draft, update] = useState<Draft>();
   const [error, say] = useState("");
@@ -199,13 +216,14 @@ export function LegalEditor({
   const [busy, wait] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [done, finish] = useState<Policy>();
-  const [focusedField, setFocusedField] = useState("");
+  const [edited, setEdited] = useState<Set<string>>(new Set());
   const [pendingFocus, setPendingFocus] = useState<string | null>(null);
   const [inProfileHeading, setInProfileHeading] = useState(false);
   const rootRef = useRef<HTMLElement>(null);
   const fieldRefs = useRef<Map<string, HTMLElement>>(new Map());
   const busyRef = useRef(false);
   const autoOpenedRef = useRef(false);
+  const lastRequest = useRef(0);
 
   const { current, preview, context } = editor ?? {};
   const ready = preview?.snapshot;
@@ -238,10 +256,23 @@ export function LegalEditor({
             review: ready.digest,
           });
           finish(answer.published);
+          onPublished?.(answer.published);
           load(undefined);
           return;
         }
         const data = await rpc<Editor>("legalEditor", scope);
+        // An existing publication can also be in setup mode when its recipient
+        // list no longer covers the active routes. Keep that editor available.
+        const prior = data.current?.context?.receivers ?? [];
+        if (
+          setupOnly &&
+          data.current &&
+          data.context.receivers?.every((id) => prior.includes(id))
+        ) {
+          finish(data.current);
+          load(undefined);
+          return;
+        }
         const nextKeys = (data.draft?.uses ?? [{}]).map(() => crypto.randomUUID());
         identify(nextKeys);
         setOpenUses(nextKeys[0] ? { [nextKeys[0]]: true } : {});
@@ -259,7 +290,14 @@ export function LegalEditor({
         );
         dirtyState(false);
         setConfirmed(false);
-        setFocusedField("");
+        setEdited(new Set());
+        if (
+          setupOnly &&
+          action === "open" &&
+          data.editor.fields[0] &&
+          (!document.activeElement || document.activeElement === document.body)
+        )
+          setPendingFocus(`fact:${data.editor.fields[0][0]}`);
       } catch {
         say("未能完成。请核对发布权限、酒店条款与签名，检查草稿是否已更新。");
       } finally {
@@ -267,7 +305,7 @@ export function LegalEditor({
         wait(false);
       }
     },
-    [dream, digest, editor, draft, confirmed, dirty, ready],
+    [dream, digest, editor, draft, confirmed, dirty, ready, setupOnly, onPublished],
   );
 
   useEffect(() => {
@@ -278,13 +316,23 @@ export function LegalEditor({
   }, [setupOnly, expanded, editor, done, send]);
 
   useEffect(() => {
+    if (!openRequest || openRequest === lastRequest.current) return;
+    lastRequest.current = openRequest;
+    setExpanded(true);
+    if (!editor && !done) void send("open");
+    const root = rootRef.current;
+    root?.scrollIntoView?.({ block: "start" });
+    root?.focus({ preventScroll: true });
+  }, [openRequest, editor, done, send]);
+
+  useEffect(() => {
     if (!pendingFocus) return;
     const node = fieldRefs.current.get(pendingFocus);
-    if (!node) return;
+    if (!node || busy) return;
     setPendingFocus(null);
     node.scrollIntoView?.({ behavior: "smooth", block: "center" });
     node.focus?.();
-  }, [pendingFocus]);
+  }, [pendingFocus, busy]);
 
   function registerRef(key: string) {
     return (el: HTMLElement | null) => {
@@ -294,7 +342,24 @@ export function LegalEditor({
   }
 
   function modify(change: Partial<Draft>) {
-    if (draft) update({ ...draft, ...change });
+    if (draft) {
+      update({ ...draft, ...change });
+      const fields = new Set<string>();
+      if (change.facts) {
+        for (const key of Object.keys(change.facts))
+          if (change.facts[key] !== draft.facts[key]) fields.add(`fact:${key}`);
+      }
+      if (change.uses) {
+        fields.add("meta:uses");
+        for (const [i, use] of change.uses.entries()) {
+          for (const key of Object.keys(use)) {
+            if (draft.uses[i]?.[key] !== use[key]) fields.add(`use:${i}:${key}`);
+          }
+        }
+      }
+      for (const key of Object.keys(change)) fields.add(`meta:${key}`);
+      setEdited((old) => new Set([...old, ...fields]));
+    }
     dirtyState(true);
     setConfirmed(false);
   }
@@ -311,6 +376,7 @@ export function LegalEditor({
     if (useMatch) {
       const idx = Number(useMatch[1]) - 1;
       const detail = useMatch[2]!;
+      if (!draft?.uses[idx]) return null;
       if (detail === "唯一用途编号") return { refKey: `use:${idx}:code`, useIndex: idx };
       if (detail === "在线和副本清理期限")
         return { refKey: `use:${idx}:onlineDays`, useIndex: idx };
@@ -318,9 +384,15 @@ export function LegalEditor({
       const procMatch = editor.editor.process.find(([, text]) => text === detail);
       if (procMatch) return { refKey: `use:${idx}:${procMatch[0]}`, useIndex: idx };
     }
+    if (label === "正文类型") return { refKey: "meta:mode" };
+    if (label.startsWith("处理清单"))
+      return draft?.uses.length && editor.editor.process[0]
+        ? { refKey: `use:0:${editor.editor.process[0][0]}`, useIndex: 0 }
+        : { refKey: "meta:uses" };
     if (label === "复核实际权限及数据流") return { refKey: "meta:reviewedFlows" };
     if (label === "语言") return { refKey: "meta:language" };
-    if (label === "正文及必填事实表") return { refKey: "meta:terms" };
+    if (label === "正文及必填事实表")
+      return { refKey: draft?.mode === "custom" ? "meta:terms" : "meta:mode" };
     return null;
   }
 
@@ -331,7 +403,6 @@ export function LegalEditor({
       const useKey = keys[resolved.useIndex];
       if (useKey) setOpenUses((prev) => ({ ...prev, [useKey]: true }));
     }
-    setFocusedField(resolved.refKey);
     const node = fieldRefs.current.get(resolved.refKey);
     if (node) {
       node.scrollIntoView?.({ behavior: "smooth", block: "center" });
@@ -344,7 +415,17 @@ export function LegalEditor({
   const title = dream ? "梦境条款管理" : "酒店条款管理";
   const showSetupBanner =
     setupOnly && !hideSetupBanner && activeNav !== "旅者档案" && !inProfileHeading;
-  const missingLabels = new Set(!dirty && preview && !ready ? preview.missing : []);
+  // A new editor pre-fills the default body and one use. It has no saved
+  // draft yet, so its server-side checklist is navigation, not an error list.
+  const checklist = (preview?.missing ?? []).filter((label) => {
+    const target = resolveMissingKey(label);
+    if (!target) return !dirty;
+    if (label.startsWith("处理清单") && edited.has("meta:uses")) return false;
+    if (label.endsWith("在线和副本清理期限") && edited.has(`use:${target.useIndex}:archiveDays`))
+      return false;
+    return !edited.has(target.refKey);
+  });
+  const missingLabels = new Set(editor?.draft && !ready ? checklist : []);
   const shortFacts = editor?.editor.fields.filter(([k]) => SHORT_FACT_KEYS.has(k)) ?? [];
   const longFacts = editor?.editor.fields.filter(([k]) => !SHORT_FACT_KEYS.has(k)) ?? [];
 
@@ -354,8 +435,13 @@ export function LegalEditor({
     if (next && !editor && !done) void send("open");
   }
 
+  if (setupOnly && done) {
+    return (
+      <output>酒店条款第 {done.revision} 版已生效。请退出并重新登录，再按新版条款确认。</output>
+    );
+  }
   return (
-    <section ref={rootRef} className={styles.card} aria-label={title}>
+    <section ref={rootRef} tabIndex={-1} className={styles.card} aria-label={title}>
       <div className={styles.header}>
         <div className={styles.headerTitle}>
           <h2>{title}</h2>
@@ -366,7 +452,7 @@ export function LegalEditor({
           )}
           {editor && (
             <FluentBadge appearance="outline" color="subtle">
-              第 {editor.base} 次草稿
+              {editor.base ? `第 ${editor.base} 次草稿` : "新草稿"}
             </FluentBadge>
           )}
         </div>
@@ -383,7 +469,13 @@ export function LegalEditor({
       {showSetupBanner && (
         <div className={styles.setupBanner} role="note" data-legal-setup-banner="true">
           <InfoRegular aria-hidden />
-          <span>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</span>
+          <span>
+            {current ? "更新酒店条款" : "首次开店"} ·{" "}
+            {ready && !dirty
+              ? "第 2 步，复核预览并发布。"
+              : "第 1 步，填写运营信息和处理用途，核对后保存草稿。"}
+            发布后请退出并重新登录，启用其他管理功能。
+          </span>
         </div>
       )}
 
@@ -413,6 +505,11 @@ export function LegalEditor({
                   {(["default", "custom"] as const).map((mode) => (
                     <Button
                       key={mode}
+                      ref={
+                        (draft.mode === "custom" ? "custom" : "default") === mode
+                          ? registerRef("meta:mode")
+                          : undefined
+                      }
                       className={styles.actionBtn}
                       disabled={busy}
                       appearance={draft.mode === mode ? "primary" : "secondary"}
@@ -425,6 +522,23 @@ export function LegalEditor({
                     </Button>
                   ))}
                 </div>
+                {draft.mode !== "custom" && (
+                  <Field
+                    label="语言标识"
+                    hint={
+                      draft.language === "zh-CN"
+                        ? "默认正文使用简体中文，选择自订正文可修改语言。"
+                        : "请选择使用默认正文以恢复简体中文，或选择自订正文修改语言。"
+                    }
+                    className={styles.singleField}
+                  >
+                    <Input
+                      ref={registerRef("meta:language")}
+                      readOnly
+                      value={draft.language ?? ""}
+                    />
+                  </Field>
+                )}
                 {draft.mode === "custom" && (
                   <div className={styles.longGrid}>
                     <p>保留所有事实表标记。只支持纯文本及加粗，不能加入活动链接、脚本或图片。</p>
@@ -432,11 +546,7 @@ export function LegalEditor({
                       className={styles.singleField}
                       label="语言标识"
                       required
-                      validationState={
-                        missingLabels.has("语言") || focusedField === "meta:language"
-                          ? "error"
-                          : "none"
-                      }
+                      validationState={missingLabels.has("语言") ? "error" : "none"}
                     >
                       <Input
                         ref={registerRef("meta:language")}
@@ -474,7 +584,7 @@ export function LegalEditor({
                 <div className={styles.shortGrid} data-legal-grid="short-facts">
                   {shortFacts.map(([key, label]) => {
                     const refKey = `fact:${key}`;
-                    const invalid = missingLabels.has(label) || focusedField === refKey;
+                    const invalid = missingLabels.has(label);
                     return (
                       <Field
                         key={key}
@@ -506,7 +616,7 @@ export function LegalEditor({
                   <div className={styles.longGrid}>
                     {longFacts.map(([key, label]) => {
                       const refKey = `fact:${key}`;
-                      const invalid = missingLabels.has(label) || focusedField === refKey;
+                      const invalid = missingLabels.has(label);
                       return (
                         <Field
                           key={key}
@@ -537,6 +647,7 @@ export function LegalEditor({
                   <h3>个人信息处理用途（{draft.uses.length} 项）</h3>
                   <Button
                     className={styles.actionBtn}
+                    ref={registerRef("meta:uses")}
                     icon={<AddRegular />}
                     disabled={busy || draft.uses.length >= 20}
                     onClick={() => {
@@ -601,8 +712,7 @@ export function LegalEditor({
                               const invalid =
                                 missingLabels.has(`用途 ${index + 1} · ${label}`) ||
                                 (key === "code" &&
-                                  missingLabels.has(`用途 ${index + 1} · 唯一用途编号`)) ||
-                                focusedField === refKey;
+                                  missingLabels.has(`用途 ${index + 1} · 唯一用途编号`));
                               return (
                                 <Field
                                   key={key}
@@ -621,9 +731,9 @@ export function LegalEditor({
                             })}
                             {(["onlineDays", "archiveDays"] as const).map((key) => {
                               const refKey = `use:${index}:${key}`;
-                              const invalid =
-                                missingLabels.has(`用途 ${index + 1} · 在线和副本清理期限`) ||
-                                focusedField === refKey;
+                              const invalid = missingLabels.has(
+                                `用途 ${index + 1} · 在线和副本清理期限`,
+                              );
                               return (
                                 <Field
                                   key={key}
@@ -656,9 +766,7 @@ export function LegalEditor({
                           <div className={styles.longGrid}>
                             {longProcess.map(([key, label]) => {
                               const refKey = `use:${index}:${key}`;
-                              const invalid =
-                                missingLabels.has(`用途 ${index + 1} · ${label}`) ||
-                                focusedField === refKey;
+                              const invalid = missingLabels.has(`用途 ${index + 1} · ${label}`);
                               return (
                                 <Field
                                   key={key}
@@ -696,7 +804,48 @@ export function LegalEditor({
 
               <div className={styles.sectionCard}>
                 <h3>实际权限与数据流核对</h3>
-                <div className={styles.flowsBox}>{context.flows}</div>
+                <p>
+                  以下为当前配置。请逐项核对所用权限、处理内容和接收方，未列明的情况请对照技术详情和实际业务确认。
+                </p>
+                <div className={styles.flowsBox}>{reviewFlows(context.flows)}</div>
+                {current?.context?.flows && current.context.flows !== context.flows && (
+                  <>
+                    <strong>与已发布配置的变化（＋新增，− 移除）</strong>
+                    <div className={styles.flowsBox}>
+                      {differences(
+                        reviewFlows(current.context.flows),
+                        reviewFlows(context.flows),
+                      ) || "技术配置有变动，请展开详情复核。"}
+                    </div>
+                  </>
+                )}
+                {draft.uses.map((use, i) => (
+                  <div key={keys[i]}>
+                    <strong>
+                      用途 {i + 1} · {use.purpose || "待填写"}
+                    </strong>
+                    <p>
+                      数据 · {use.fields || "待填写"}　接收方 · {use.recipient || "待填写"}
+                    </p>
+                    <p>
+                      权限 · {use.permissions || "待填写"}　拒绝影响 · {use.impact || "待填写"}
+                    </p>
+                    <p>留存起点与终止条件 · {use.start || "待填写"}</p>
+                    <p>
+                      清理上限 · 在线 {use.onlineDays || "待填写"} 天，副本{" "}
+                      {use.archiveDays || "待填写"} 天
+                    </p>
+                  </div>
+                ))}
+                <Button aria-expanded={showFacts} onClick={() => setShowFacts((v) => !v)}>
+                  {showFacts ? "收起技术详情" : "展开技术详情"}
+                </Button>
+                {showFacts && (
+                  <>
+                    <div className={styles.flowsBox}>{context.flows}</div>
+                    <code className={styles.flowsBox}>{context.flowsDigest}</code>
+                  </>
+                )}
                 <Checkbox
                   ref={registerRef("meta:reviewedFlows")}
                   disabled={busy}
@@ -718,22 +867,32 @@ export function LegalEditor({
                 </div>
               </div>
 
-              {!dirty && preview && !ready && preview.missing.length > 0 && (
-                <section className={styles.missingBar} aria-label="缺失必填项定位">
+              {!ready && checklist.length > 0 && (
+                <section
+                  className={editor.draft ? styles.missingBar : styles.sectionCard}
+                  aria-label="必填内容定位"
+                >
                   <output>
-                    尚有 {preview.missing.length} 项必填内容待补充或核对（点击可快速跳转定位）：
+                    {editor.draft
+                      ? `上次校验中仍有 ${checklist.length} 个位置待核对，保存后重新检查。`
+                      : "填写导航 · 已预选默认正文和简体中文。核对下列各项，保存后检查完整性。"}
                   </output>
                   <div className={styles.missingChips}>
-                    {preview.missing.map((item) => (
-                      <Button
-                        key={item}
-                        className={styles.actionBtn}
-                        appearance="secondary"
-                        onClick={() => jumpToMissing(item)}
-                      >
-                        定位：{item}
-                      </Button>
-                    ))}
+                    {checklist.map((item) =>
+                      resolveMissingKey(item) ? (
+                        <Button
+                          key={item}
+                          className={styles.actionBtn}
+                          disabled={busy}
+                          appearance="secondary"
+                          onClick={() => jumpToMissing(item)}
+                        >
+                          定位：{item}
+                        </Button>
+                      ) : (
+                        <span key={item}>{item}</span>
+                      ),
+                    )}
                   </div>
                 </section>
               )}

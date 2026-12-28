@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { rpc as sessionRpc, signedOut } from "../../../platform/sdk/src/client";
 import type {
   MlsCommitBundle,
   MlsGroupSummary,
   SealedCommand,
 } from "../../../platform/sdk/src/e2ee";
 import type { Program } from "../../../platform/sdk/src/program";
+import { endWebSession } from "./connection";
 import { disposeDeviceWorker, operation } from "./device-host";
 import { createMlsHostSession, groupIdUuidToB64 } from "./mls-host";
 import { programSessions } from "./secure-host";
@@ -16,6 +18,79 @@ const TREE_1 = "bb".repeat(32);
 const TREE_2 = "cc".repeat(32);
 
 describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
+  it("leaves unscoped history untouched until the current group status can be fetched", async () => {
+    let fetches = 0;
+    const restored: unknown[] = [];
+    const summary = { epoch: 2, treeHashHex: TREE_2 };
+    const session = createMlsHostSession({
+      controlCall: async <T>(command: SealedCommand, data: unknown) => {
+        expect(command).toBe("mlsGroupStatus");
+        expect(data).toEqual({ groupId: GROUP_ID });
+        fetches++;
+        if (fetches === 1) throw Error("OFFLINE");
+        return { groupId: GROUP_ID, epoch: 2, treeHash: TREE_2, revokedDeviceIds: [] } as T;
+      },
+      localOp: async <T>(op: string, args: unknown) => {
+        if (op === "mlsGroupSummary") {
+          if (!restored.length) throw Error("UNSCOPED");
+        } else if (op === "mlsRecoverScope") {
+          restored.push(args);
+        } else {
+          throw Error(op);
+        }
+        return summary as T;
+      },
+      trustedDevices: async () => [],
+    });
+
+    await expect(session.groupSummary(GROUP_ID)).rejects.toThrow("OFFLINE");
+    expect(restored).toEqual([]);
+    expect(await session.groupSummary(GROUP_ID)).toEqual(summary);
+    expect(await session.groupSummary(GROUP_ID)).toEqual(summary);
+    expect(restored).toEqual([{ groupIdB64: GROUP_B64, epoch: 2, treeHash: TREE_2 }]);
+    expect(fetches).toBe(2);
+  });
+
+  it("isolates invalid welcomes, coalesces readers and resumes after a lost acknowledgement", async () => {
+    const good = { groupId: GROUP_ID, epoch: 1, id: crypto.randomUUID(), welcomeB64: "YQ==" };
+    const bad = { ...good, groupId: crypto.randomUUID(), id: crypto.randomUUID() };
+    let joins = 0;
+    let acknowledgements = 0;
+    const session = createMlsHostSession({
+      controlCall: async <T>(command: SealedCommand) => {
+        if (command === "mlsFetchWelcomes") return { welcomes: [null, bad, good, good] } as T;
+        if (command === "mlsFetchCommits") return { commits: [], hasMore: false } as T;
+        if (command === "mlsAckWelcome") {
+          acknowledgements++;
+          if (acknowledgements === 1) throw Error("OFFLINE");
+          return { completed: true } as T;
+        }
+        if (command === "mlsPublishKeyPackages") return { inserted: 16, available: 16 } as T;
+        throw Error(command);
+      },
+      localOp: async <T>(op: string, args: unknown) => {
+        if (op === "mlsGenerateKeyPackages")
+          return { packages: Array.from({ length: 16 }, () => ({ packageB64: "YQ==" })) } as T;
+        if ((args as { groupIdB64: string }).groupIdB64 !== GROUP_B64)
+          throw Error("INVALID_RECORD");
+        if (op === "mlsJoinFromWelcome") joins++;
+        if (!joins) throw Error("MISSING");
+        return { epoch: 1, treeHashHex: TREE_1 } as T;
+      },
+      trustedDevices: async () => [],
+    });
+    const first = session.syncWelcomes();
+    expect(session.syncWelcomes()).toBe(first);
+    expect(await first).toMatchObject({ joined: [], pending: 1, quarantined: 2 });
+    expect(await session.syncWelcomes()).toMatchObject({
+      joined: [{ groupId: GROUP_ID, epoch: 1 }],
+      pending: 0,
+      quarantined: 2,
+    });
+    expect(joins).toBe(1);
+    expect(acknowledgements).toBe(2);
+  });
+
   it("auto-replenishes 16 KeyPackages in a single batch call when available drops below 8", async () => {
     const publishedBatches: string[][] = [];
     const localOps: { op: string; args: unknown }[] = [];
@@ -586,6 +661,8 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
 
   afterEach(() => {
     disposeDeviceWorker();
+    signedOut();
+    vi.unstubAllGlobals();
     globalThis.Worker = originalWorker;
     Object.defineProperty(window, "isSecureContext", {
       value: originalSecure,
@@ -606,6 +683,7 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
       }
       postMessage(msg: { id: number; op: string }) {
         this.messages.push(msg);
+        if (msg.op === "pending") return;
         queueMicrotask(() => {
           if (this.terminated) return;
           if (msg.op === "boom") {
@@ -622,8 +700,12 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
 
     Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
     globalThis.Worker = MockWorker as unknown as typeof Worker;
+    let generation = "web-session-A";
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ context: generation })));
+    await sessionRpc("me");
 
     const acc = {
+      context: generation,
       id: "22222222-2222-4222-8222-222222222222",
       name: "Alice",
       revision: 1,
@@ -653,5 +735,22 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
     await expect(operation(acc, "boom", "gen-1")).rejects.toThrow("DEVICE_UNAVAILABLE");
     expect(spawned).toHaveLength(2);
     expect(spawned[1]?.terminated).toBe(true);
+
+    const pending = operation(acc, "pending");
+    endWebSession(acc.context);
+    await expect(pending).rejects.toThrow("DEVICE_CHANGED");
+    expect(spawned[2]?.terminated).toBe(true);
+    expect(() => operation(acc, "status")).toThrow("DEVICE_CHANGED");
+    generation = "web-session-B";
+    await sessionRpc("me");
+    const next = { ...acc, context: generation };
+    await operation(next, "status");
+    endWebSession(acc.context);
+    expect(() => operation(acc, "status")).toThrow("DEVICE_CHANGED");
+    expect(spawned[3]?.terminated).toBe(false);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(spawned[3]?.terminated).toBe(true);
+    await operation(next, "status");
+    expect(spawned).toHaveLength(5);
   });
 });

@@ -20,6 +20,15 @@ import { join } from "node:path";
 
 import { components, identityFiles, verifyArchive, verifyBases } from "./image-plugins.mjs";
 import { checkNotices } from "./production.mjs";
+
+// This archived tool builds the 1.x compatibility fixture only. Refuse the
+// historical default before creating output or cleaning any build directories.
+if (process.argv.length !== 3 || process.argv[2] !== "--compatibility-only") {
+  console.error(
+    "Legacy packaging is disabled. For current platform candidates see platform/README.md.",
+  );
+  process.exit(1);
+}
 assert(
   !existsSync("miniapps") || !readdirSync("miniapps").length,
   "Release requires an empty plugin catalog",
@@ -32,7 +41,7 @@ for (const dir of [
   "apps/web/dist",
 ])
   rmSync(dir, { recursive: true, force: true });
-const output = "dist-release";
+const output = "dist-legacy-compatibility";
 const stage = join(output, `.tmp-${process.pid}`);
 const tag = process.env.IMAGE_TAG ?? "1.2.0";
 assert(/^[\w][\w.-]{0,127}$/.test(tag));

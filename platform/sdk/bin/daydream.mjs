@@ -66,6 +66,61 @@ function readProject(root, path) {
   demand(bytes.byteLength === meta.size, "SOURCE_CHANGED");
   return bytes;
 }
+// A policy is data. Local host services still check their own per-call grants.
+// Keep this canonical representation in sync with the isolated signing worker.
+const [policyPrefix, policySuffix] = readFileSync(
+  new URL("./local-policy.js.in", import.meta.url),
+  "utf8",
+)
+  .replaceAll("\r\n", "\n")
+  .trim()
+  .split("__POLICY__");
+function parsePolicy(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    demand(false, "INVALID_LOCAL_POLICY");
+  }
+}
+function policyBytes(policy, manifest) {
+  demand(policy && typeof policy === "object" && !Array.isArray(policy), "INVALID_LOCAL_POLICY");
+  const { operations, resources = [], ...rest } = policy;
+  const names = (items) =>
+    Array.isArray(items) &&
+    items.length <= 64 &&
+    new Set(items).size === items.length &&
+    items.every(
+      (name) =>
+        typeof name === "string" &&
+        name.length <= 64 &&
+        name
+          .split(".")
+          .every(
+            (part) =>
+              /^[A-Za-z][A-Za-z0-9_-]*$/.test(part) &&
+              part !== "constructor" &&
+              part !== "prototype",
+          ),
+    );
+  demand(
+    Object.keys(rest).length === 0 &&
+      names(operations) &&
+      operations.length > 0 &&
+      names(resources) &&
+      operations.includes("records.request") === resources.length > 0 &&
+      resources.every((id) => manifest.resources?.some((item) => item.id === id)),
+    "INVALID_LOCAL_POLICY",
+  );
+  return Buffer.from(policyPrefix + JSON.stringify([operations, resources]) + policySuffix);
+}
+function checkPolicy(bytes, manifest) {
+  const body = bytes.toString("utf8");
+  demand(body.startsWith(policyPrefix) && body.endsWith(policySuffix), "INVALID_LOCAL_POLICY");
+  const data = parsePolicy(body.slice(policyPrefix.length, -policySuffix.length));
+  demand(Array.isArray(data) && data.length === 2, "INVALID_LOCAL_POLICY");
+  const [operations, resources] = data;
+  demand(policyBytes({ operations, resources }, manifest).equals(bytes), "INVALID_LOCAL_POLICY");
+}
 function describe(pkg) {
   demand(
     pkg.format === "daydream.dream/1" &&
@@ -78,7 +133,8 @@ function describe(pkg) {
     Object.keys(pkg.layers).length >= 1 && Object.keys(pkg.layers).length <= 10,
     "INVALID_LAYERS",
   );
-  for (const layer of Object.values(pkg.layers)) {
+  let policySeen = false;
+  for (const [layerId, layer] of Object.entries(pkg.layers)) {
     demand(
       ["frontend", "local", "cloud"].includes(layer.role) && ["js", "wasm"].includes(layer.kind),
       "INVALID_LAYER",
@@ -89,6 +145,19 @@ function describe(pkg) {
       bytes.toString("base64url") === layer.body && digest(bytes) === layer.sha256,
       "LAYER_DIGEST_MISMATCH",
     );
+    if (layer.kind === "js" && layer.role !== "frontend") {
+      demand(layer.role === "local", "CLOUD_WASM_REQUIRED");
+      demand(
+        !policySeen &&
+          layer.interface === 1 &&
+          !layer.services?.length &&
+          !pkg.actions.some((a) => a.layer === layerId) &&
+          Object.values(pkg.layers).some((l) => l.role === "frontend" && l.requires[layerId] === 1),
+        "INVALID_LOCAL_POLICY",
+      );
+      policySeen = true;
+      checkPolicy(bytes, pkg);
+    }
     for (const [id, n] of Object.entries(layer.requires)) {
       const target = pkg.layers[id];
       demand(
@@ -263,7 +332,13 @@ export async function compileProject(project, compiler, rustInput) {
           types.get("ddh_invoke") === "function",
         "INVALID_MODULE",
       );
+    } else if (entry.endsWith(".policy.json") && meta.role === "local") {
+      bytes = policyBytes(parsePolicy(read(entry).toString("utf8")), manifest);
     } else {
+      demand(
+        meta.role === "frontend",
+        `INVALID_MODULE: ${id} (${meta.role}) requires Wasm or local .policy.json`,
+      );
       const output = await compiler.build({
         absWorkingDir: root,
         entryPoints: [entry],

@@ -1,0 +1,6 @@
+{
+  "operations": [
+    "capture.start",
+    "capture.stop"
+  ]
+}

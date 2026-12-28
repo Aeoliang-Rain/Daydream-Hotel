@@ -33,6 +33,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Invalid,
+    ResourceLimit,
     Random,
     Untrusted,
     Expired,

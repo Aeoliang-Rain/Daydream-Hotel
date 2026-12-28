@@ -544,6 +544,40 @@ body,
   z-index: 1;
 }
 
+/* The outlined area matches the indicator input and its associated label. */
+.sky [data-admin-root] .adminSwitch {
+  display: grid;
+  grid-template-columns: max-content fit-content(100%) 1fr;
+  grid-template-rows: minmax(44px, auto);
+  min-width: 0;
+  isolation: isolate;
+}
+.sky [data-admin-root] .adminSwitch::before,
+.sky [data-admin-root] .adminSwitch::after {
+  grid-area: 1 / 1 / 2 / 3;
+}
+.sky [data-admin-root] .adminSwitch::before {
+  content: "";
+  align-self: stretch;
+  z-index: -1;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background-color: var(--colorNeutralBackground2);
+  pointer-events: none;
+}
+.sky [data-admin-root] .adminSwitch .fui-Switch__indicator {
+  grid-area: 1 / 1;
+}
+.sky [data-admin-root] .adminSwitch .fui-Switch__label {
+  grid-area: 1 / 2;
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  margin-block: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .sky[data-type="touch"] button {
   min-height: 44px;
 }
@@ -695,6 +729,9 @@ body,
     max-width: min(22ch, 68%);
   }
 }
+.noticeHint {
+  display: none;
+}
 @media (max-width: 650px) {
   .arrival {
     align-items: flex-end;
@@ -711,6 +748,23 @@ body,
   .entry .brand img {
     width: 38px;
     height: 38px;
+  }
+}
+@media (max-width: 650px), (max-height: 720px) {
+  .arrival[data-onboarding="true"] {
+    padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom));
+  }
+  .arrival[data-onboarding="true"] .entry {
+    gap: 10px;
+    padding: 16px;
+    overflow-wrap: anywhere;
+  }
+  .arrival[data-onboarding="true"] .brand img {
+    width: 30px;
+    height: 30px;
+  }
+  .noticeHint {
+    display: block;
   }
 }
 @media (prefers-reduced-motion: reduce) {

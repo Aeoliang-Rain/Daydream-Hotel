@@ -1,0 +1,8 @@
+{
+  "operations": [
+    "notifications.status",
+    "notifications.send",
+    "notifications.schedule",
+    "notifications.listScheduled"
+  ]
+}

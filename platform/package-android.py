@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
-from subprocess import run
+from subprocess import PIPE, run
 from hashlib import sha256
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -143,6 +143,20 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     classes.mkdir()
     execute(executable(java, "javac"), "-encoding", "UTF-8", "--release", "17", "-classpath", os.pathsep.join(map(str,(sdk,adapter))), "-d", classes,
             tmp / "BuildConfig.java", *sorted(app_sources.glob("*.java")))
+    test_log = ""
+    if product == "traveler" and not emulator:
+        # Run against the actual application classes. Keep test classes out of D8.
+        tests = tmp / "test-classes"
+        tests.mkdir()
+        suite = "NativeAppSecurityAndUiTest"
+        test_source = source.parent / "test/java/org/daydream/nativeapp" / (suite + ".java")
+        classpath = os.pathsep.join(map(str, (classes, sdk, adapter)))
+        execute(executable(java, "javac"), "-encoding", "UTF-8", "--release", "17",
+                "-classpath", classpath, "-d", tests, test_source)
+        test_log = run([executable(java, "java"), "-ea", "-cp",
+                        str(tests) + os.pathsep + classpath, namespace + suite],
+                       check=True, stdout=PIPE, text=True).stdout
+        print(test_log, end="")
     for short in activities:
         if not (classes / "org/daydream/nativeapp" / (short + ".class")).is_file():
             raise ValueError("Activity was not compiled")
@@ -187,4 +201,6 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         assert libraries == [f"lib/{abi}/libdaydream_native.so"]
         elf = archive.read(libraries[0])[:20]
         assert elf[:6] == b"\x7fELF\x02\x01" and int.from_bytes(elf[18:20], "little") == (62 if emulator else 183)
+    run([sys.executable, "-I", "-B", Path(__file__).with_name("ci_evidence.py"),
+         "apk", output, product, version, abi], input=test_log, text=True, check=True)
     print(f"Verified {package} {version} {abi} {number}")

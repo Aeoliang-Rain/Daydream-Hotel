@@ -127,6 +127,11 @@ pub(super) async fn launch(
             return Err(blocked());
         }
         c.binding.community = Some(window.clone());
+        if browser.start().is_err() {
+            c.binding.community = None;
+            browser.close();
+            return Err(blocked());
+        }
     }
     let current = Arc::downgrade(&window);
     tokio::spawn(async move {

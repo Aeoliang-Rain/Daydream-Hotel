@@ -1,6 +1,6 @@
 import { Button, Field, ProgressBar, Select } from "@fluentui/react-components";
 import { AttachRegular } from "@fluentui/react-icons";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { type Attachment, type dream, transferQueue } from "../../../platform/sdk/src/index";
 import { bytes } from "./byteSize";
 import { rpc } from "./connection";
@@ -27,11 +27,14 @@ const message = (e: unknown) => {
 };
 function Photo({ id, files }: { id: string; files: Files }) {
   const [large, zoom] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
+  const previewId = useId();
   const [src, set] = useState("");
   const [error, fail] = useState(false);
   useEffect(() => {
     let active = true;
     let objectUrl = "";
+    set("");
     fail(false);
     files
       .image(id, large ? "preview" : "thumbnail")
@@ -52,17 +55,41 @@ function Photo({ id, files }: { id: string; files: Files }) {
     };
   }, [files, id, large]);
   return (
-    <>
-      {src && (
-        <img
-          className={large ? "filePreview" : "fileThumbnail"}
-          src={src}
-          alt={large ? "高清预览" : "基础缩略图"}
-        />
-      )}
-      {error && <div role="alert">暂时无法显示图片。</div>}
-      <Button onClick={() => zoom(!large)}>{large ? "收起预览" : "查看大图"}</Button>
-    </>
+    <div style={{ flexBasis: "100%", minWidth: 0 }}>
+      <Button
+        ref={toggle}
+        aria-expanded={large}
+        aria-controls={previewId}
+        onClick={() => {
+          // Don't relabel a previously decoded thumbnail while the preview loads.
+          set("");
+          fail(false);
+          zoom(!large);
+        }}
+      >
+        {large ? "收起预览" : "查看大图"}
+      </Button>
+      <div id={previewId}>
+        {src && (
+          <img
+            className={large ? "filePreview" : "fileThumbnail"}
+            key={src}
+            src={src}
+            onError={() => {
+              set("");
+              fail(true);
+            }}
+            onLoad={() => {
+              const button = toggle.current;
+              if (button && button.ownerDocument.activeElement === button)
+                button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+            }}
+            alt={large ? "高清预览" : "基础缩略图"}
+          />
+        )}
+        {error && <div role="alert">暂时无法显示图片。</div>}
+      </div>
+    </div>
   );
 }
 export function Attachments({ files, dreamId }: { files: Files; dreamId: string }) {
@@ -70,6 +97,7 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
   const [more, next] = useState(false);
   const [tasks, update] = useState<Item[]>([]);
   const [notice, tell] = useState("");
+  const selection = useRef(0);
   const [mode, choose] = useState("once");
   const [allowed, remember] = useState(false);
   const [pending, select] = useState<File[]>([]);
@@ -107,12 +135,15 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
   }, [refresh, dreamId]);
   function monitor(item: Item, promise: Promise<unknown>) {
     const signal = abort.current?.signal;
+    const batch = selection.current;
     promise.then(
       () => {
         if (signal?.aborted) return;
         update((prev) => prev.filter((x) => x.request !== item.request));
-        tell("已存入此梦境。");
-        void refresh().catch((e) => tell(message(e)));
+        if (batch === selection.current) tell(`已存入此梦境。文件名为 ${item.file.name}`);
+        void refresh().catch((e) => {
+          if (!signal?.aborted && batch === selection.current) tell(message(e));
+        });
       },
       (e) => {
         if (signal?.aborted) return;
@@ -176,7 +207,14 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
       <h3>我的附件</h3>
       <Button
         icon={<AttachRegular />}
-        onClick={(e) => e.currentTarget.parentElement?.querySelector("input")?.click()}
+        disabled={waiting}
+        onClick={(e) => {
+          selection.current++;
+          tell("");
+          e.currentTarget.parentElement
+            ?.querySelector<HTMLInputElement>('input[type="file"]')
+            ?.click();
+        }}
       >
         选择本地文件
       </Button>
@@ -187,6 +225,8 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
         aria-label="选择本地文件"
         type="file"
         onChange={(e) => {
+          selection.current++;
+          tell("");
           choose("once");
           select(Array.from(e.target.files ?? []));
           e.target.value = "";
@@ -228,7 +268,14 @@ export function Attachments({ files, dreamId }: { files: Files; dreamId: string 
             <Button appearance="primary" disabled={waiting} onClick={() => void submit()}>
               同意并上传
             </Button>
-            <Button disabled={waiting} onClick={() => select([])}>
+            <Button
+              disabled={waiting}
+              onClick={() => {
+                selection.current++;
+                tell("");
+                select([]);
+              }}
+            >
               取消
             </Button>
           </div>

@@ -4,7 +4,9 @@ x-logging: &logs
   options: { max-size: "10m", max-file: "3" }
 
 services:
+  # Historical integration fixtures only. No default service for platform 0.3.1.
   postgres:
+    profiles: [legacy-compatibility]
     image: postgres:17-alpine
     pull_policy: never
     mem_limit: 224m
@@ -22,6 +24,7 @@ services:
       timeout: 3s
       retries: 10
   api:
+    profiles: [legacy-compatibility]
     image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
     pull_policy: never
     mem_limit: 288m
@@ -83,6 +86,7 @@ services:
       MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-15}
 
   rauthy-db:
+    profiles: [legacy-compatibility]
     image: postgres:17-alpine
     pull_policy: never
     restart: unless-stopped
@@ -103,6 +107,7 @@ services:
       timeout: 3s
       retries: 30
   rauthy:
+    profiles: [legacy-compatibility]
     image: ghcr.io/sebadob/rauthy:0.38.3
     pull_policy: never
     restart: unless-stopped
@@ -125,6 +130,7 @@ services:
       TRUSTED_PROXIES: ${RAUTHY_TRUSTED_PROXY:?required}
       OPEN_USER_REG: ${RAUTHY_OPEN_REGISTRATION:-false}
   rauthy-password-guard:
+    profiles: [legacy-compatibility]
     image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}
     pull_policy: never
     entrypoint: ["node", "/app/apps/api/password-guard.mjs"]
@@ -147,6 +153,7 @@ services:
       - ./deploy/rauthy/icon.svg:/app/apps/api/icon.svg:ro
       - ./deploy/rauthy/sky.svg:/app/apps/api/sky.svg:ro
   rauthy-verifier-grants:
+    profiles: [legacy-compatibility]
     image: postgres:17-alpine
     pull_policy: never
     networks: [rauthy-store]
@@ -161,6 +168,7 @@ services:
       - ./deploy/rauthy/init-verifier.sql:/verifier.sql:ro
     command: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/verifier.sql"]
   rauthy-revocation-verifier:
+    profiles: [legacy-compatibility]
     cpus: "0.10"
     mem_limit: 64m
     image: daydream-hotel-api:${IMAGE_TAG:-1.2.0}

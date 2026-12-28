@@ -55,6 +55,8 @@ function fault(code: string): never {
 function reason(error: unknown) {
   if (error instanceof Error && /^[A-Z][A-Z_]+$/.test(error.message)) return error.message;
   switch ((error as Error)?.name) {
+    case "AbortError":
+      return "CAPTURE_DECLINED";
     case "NotAllowedError":
     case "SecurityError":
       return "DEVICE_PERMISSION_DENIED";
@@ -98,9 +100,11 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
     let deadline = 0;
     let review: Promise<void> | undefined;
     let background = false;
-    let reject: (e: Error) => void = () => {};
-    const cancelled = new Promise<never>((_, deny) => {
-      reject = deny;
+    // Cancellation is a completion value. Only the caller-facing invocation
+    // reports a failure, including when a system picker rejects later.
+    let cancel: (why: string) => void = () => {};
+    const cancelled = new Promise<string>((resolve) => {
+      cancel = resolve;
     });
     const timeout = setTimeout(() => stop("CAPTURE_EXPIRED"), 90000);
     const valid = () =>
@@ -123,7 +127,7 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
         } catch {}
       }
       close(stream);
-      if (!slot.started) reject(Error(why));
+      if (!slot.started) cancel(why);
       else if (connected())
         void driver
           .deliver(
@@ -240,7 +244,9 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
     }
     const timer = setInterval(refresh, 200);
     try {
-      return await Promise.race([begin(), cancelled]);
+      const result = await Promise.race([begin(), cancelled]);
+      if (typeof result === "string") fault(result);
+      return result;
     } catch (error) {
       stop(reason(error));
       throw Error(reason(error));

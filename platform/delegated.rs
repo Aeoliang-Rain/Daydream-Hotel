@@ -31,9 +31,12 @@ impl Sessions {
             .lock()
             .map_err(|_| CLOSED)?
             .get(&app)
-            .cloned()
+            .map(|r| r.run.clone())
             .ok_or(CLOSED)?;
         let r = run.lock().map_err(|_| CLOSED)?;
+        if !r.is_live() {
+            return Err(CLOSED);
+        }
         let actions: Vec<_> = r.delegated(audience).collect();
         Ok(
             json!({"dream":app,"session":r.session,"digest":r.hash,"version":r.package["version"],
@@ -56,7 +59,7 @@ impl Sessions {
             .lock()
             .map_err(|_| CLOSED)?
             .get(&app)
-            .cloned()
+            .map(|r| r.run.clone())
             .ok_or(CLOSED)?;
         let permit = self.budget()?.slot().await?;
         let runs = self.clone();
@@ -508,6 +511,105 @@ impl Sessions {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn releasing_and_reopening_retires_old_runs_and_broker_bindings() {
+        let runs = Sessions::default();
+        let dream = key();
+        let context = json!({"dream":dream,"digest":"bound","version":"1","hostSdkVersion":"0.5.1","epoch":3});
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let mut result = json!({"result":radio,"epoch":3});
+        runs.accepted("open", &context, &mut result).await.unwrap();
+        let old = runs.0.lock().unwrap()[&dream].run.clone();
+        let session = result["local"]["session"].clone();
+        let release = json!({"dream":dream,"session":session,"owner":result["local"]["owner"],"method":"release"});
+        runs.call(release.clone()).await.unwrap();
+        assert!(!old.lock().unwrap().is_live());
+        let work = json!({"dream":dream,"session":session,"digest":"bound","epoch":3,
+            "name":"music.pause","version":1,"input":{}});
+        assert_eq!(old.lock().unwrap().check(&work), Err(CLOSED));
+        assert_eq!(
+            runs.perform(dream.clone(), "ai", work.clone(), || true)
+                .await,
+            Err(CLOSED)
+        );
+        assert!(!runs.2.lock().unwrap().callers.contains_key(&dream));
+        assert_eq!(runs.exposed(&dream, "ai").unwrap_err(), CLOSED);
+        runs.accepted("open", &context, &mut result).await.unwrap();
+        assert!(runs.call(release).await.is_err());
+        assert_eq!(
+            runs.perform(dream.clone(), "ai", work, || true).await,
+            Err(CLOSED)
+        );
+        assert_ne!(runs.exposed(&dream, "ai").unwrap()["session"], session);
+        let replaced = runs.0.lock().unwrap()[&dream].run.clone();
+        runs.accepted("open", &context, &mut result).await.unwrap();
+        assert!(!replaced.lock().unwrap().is_live());
+        let mut changed = json!({"epoch":4});
+        assert_eq!(
+            runs.accepted("check", &context, &mut changed)
+                .await
+                .unwrap_err(),
+            "DATA_GENERATION_CHANGED"
+        );
+        assert!(!runs.2.lock().unwrap().callers.contains_key(&dream));
+    }
+
+    #[tokio::test]
+    async fn version_switch_discards_late_reply_without_stalling_other_runs() {
+        async fn open_radio(runs: &Sessions, id: &str, version: &str) -> Value {
+            let mut radio: Value =
+                serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            radio["version"] = json!(version);
+            let hash = digest(radio.to_string().as_bytes());
+            let ctx = json!({"dream":id,"digest":hash,"version":version,"epoch":3,"hostSdkVersion":"0.5.1"});
+            let mut result = json!({"result":radio,"epoch":3});
+            runs.accepted("open", &ctx, &mut result).await.unwrap();
+            assert_eq!(runs.exposed(id, "ai").unwrap()["version"], version);
+            json!({"dream":id,"session":result["local"]["session"],"digest":hash,"epoch":3,
+                "name":"music.pause","version":1,"input":{}})
+        }
+
+        let runs = Sessions::default();
+        let (dream, other) = (key(), key());
+        let old = open_radio(&runs, &dream, "0.1.0").await;
+        let other_work = open_radio(&runs, &other, "0.1.0").await;
+        let old_session = old["session"].clone();
+        let (ready, mut prepared) = tokio::sync::mpsc::channel(1);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (worker, id) = (runs.clone(), dream.clone());
+        const WAIT: Duration = Duration::from_secs(10);
+        let pending = tokio::spawn(async move {
+            let entered = std::cell::Cell::new(false);
+            worker
+                .perform(id, "ai", old, move || {
+                    // Allow admission. Pause at execute's post-Wasm check with the reply ready.
+                    if !entered.replace(true) {
+                        return true;
+                    }
+                    ready.try_send(()).unwrap();
+                    wait.recv_timeout(WAIT).is_ok()
+                })
+                .await
+        });
+        tokio::time::timeout(WAIT, async move {
+            prepared
+                .recv()
+                .await
+                .expect("old reply must reach the final check");
+            let current = open_radio(&runs, &dream, "0.1.1").await;
+            assert_ne!(current["session"], old_session);
+            for (id, request) in [(dream, current), (other, other_work)] {
+                let reply = runs.perform(id, "ai", request, || true).await.unwrap();
+                assert_eq!(reply["media"], "pause");
+            }
+            resume.send(()).unwrap();
+            assert_eq!(pending.await.unwrap(), Err(CLOSED));
+        })
+        .await
+        .expect("version switch and both live runs must make progress");
+    }
+
+    #[tokio::test]
     async fn separate_audiences_bind_live_actor_and_stop_on_revocation() {
         let runs = Sessions::default();
         let id = key();
@@ -678,7 +780,7 @@ mod tests {
         let actor_a = runs.exposed(&dream_a, "ai").unwrap();
         let actor_b = runs.exposed(&dream_b, "ai").unwrap();
         // Hold dream_a's per-dream mutex to simulate a long-running WASM execution on dream_a.
-        let run_a = runs.0.lock().unwrap().get(&dream_a).unwrap().clone();
+        let run_a = runs.0.lock().unwrap().get(&dream_a).unwrap().run.clone();
         let lock_a = run_a.lock().unwrap();
         let req_a = json!({"dream":dream_a,"digest":"bound","epoch":3,"session":actor_a["session"],"version":1,"name":"music.pause","input":{}});
         let runs_a = runs.clone();

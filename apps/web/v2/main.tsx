@@ -15,9 +15,10 @@ import {
   PersonRegular,
   SettingsRegular,
 } from "@fluentui/react-icons";
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { type Account, client } from "../../../platform/sdk/src/client";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
+import { useHotelBack } from "./HotelBack";
 import { LegalNotice, acknowledged } from "./LegalNotice";
 import type { Policy as PublishedPolicy } from "./LegalView";
 import theme from "./art/fluent-v9.json";
@@ -96,6 +97,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   OFFLINE_DISABLED: "当前酒店或梦境尚未开放离线使用。",
   STALE_OFFLINE_POLICY: "其他管理员已修改离线策略，请重新读取。",
   LOCAL_STORAGE_UNAVAILABLE: "无法访问本机数据，请检查账号的保留设置。",
+  LOCAL_QUOTA: "本机存储配额不足。请删除不再需要的本机数据，或改用较小的文件。",
+  LOCAL_DISK_SPACE: "本机剩余空间不足，请释放空间后重试。",
+  RECOVERY_RESOURCE_LIMIT:
+    "本次恢复所需的资源超出当前预算。请等其他恢复任务结束后重试，或使用资源充足的设备。",
   PROTOCOL_REVIEW_STALE: "影响范围或设置已变化，请重新读取协议并预览。",
   PROTOCOL_HELD: "酒店已安全停用此协议，请联系酒店管理员。",
   PROTOCOL_DISABLED: "酒店未开启此协议，请联系酒店管理员。",
@@ -320,8 +325,29 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   );
   useEffect(() => (seen ? syncAccount(me) : undefined), [me, seen]);
   const [page, go] = useState(0);
+  // The one-shot hand-off belongs to one signed-in account only.
+  const lobbySearch = useMemo(
+    () => ({
+      current: undefined as string | undefined,
+      context: me?.context,
+      account: me?.id,
+      hotel: me?.instance,
+    }),
+    [me?.context, me?.id, me?.instance],
+  );
+  useHotelBack("page", page ? () => go(0) : undefined);
   const [mini, shrink] = useState(false);
   const [msg, set] = useState("");
+  useEffect(() => {
+    const ended = () => {
+      if (native) set("上次登录已过期，请重新验证此账号。");
+      identify(null);
+      go(0);
+      setWebInfo({ loaded: false });
+    };
+    window.addEventListener("ddh-session-ended", ended);
+    return () => window.removeEventListener("ddh-session-ended", ended);
+  }, []);
   const [{ width, height }, resize] = useState({ width: innerWidth, height: innerHeight });
   useEffect(() => {
     let raf = 0;
@@ -470,6 +496,8 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     const effectiveWidth = paneWidth ?? width;
     const forcedCompact = layout !== "phone" && (effectiveWidth <= 720 || width < 760);
     const small = forcedCompact || mini;
+    const brand = isPreview ? `${title} Preview` : title;
+    const railAction = forcedCompact ? "当前宽度已自动收起侧栏" : small ? "展开侧栏" : "收起侧栏";
     return (
       <div className={`shell ${small ? "mini" : ""}`}>
         <nav aria-label="主导航" className="rail">
@@ -477,7 +505,8 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
             className="mark"
             type="button"
             disabled={forcedCompact}
-            aria-label={forcedCompact ? "星轨云鲸（当前宽度已自动收起侧栏）" : "星轨云鲸，收放侧栏"}
+            aria-label={`${brand}，${railAction}`}
+            title={`${brand}，${railAction}`}
             aria-expanded={!small}
             onClick={() => {
               if (!forcedCompact) shrink(!mini);
@@ -538,8 +567,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
               />
             ) : product === "admin" && me && "setupOnly" in me && me.setupOnly === true ? (
               <section className="stack">
-                <p>请先核对并发布酒店条款，然后退出并重新登录。发布前其他管理功能暂不可用。</p>
-                {LegalEditor && <LegalEditor />}
+                {LegalEditor && <LegalEditor setupOnly />}
                 <Button
                   onClick={() =>
                     run(async () => {
@@ -566,7 +594,11 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
                 onAccount={identify}
                 run={run}
                 lobby={page === 1}
-                visit={() => go(1)}
+                visit={(query) => {
+                  lobbySearch.current = query;
+                  go(1);
+                }}
+                lobbySearch={lobbySearch}
               />
             ) : null}
           </Suspense>
@@ -584,7 +616,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
       className="sky"
     >
       {!me ? (
-        <main className="arrival">
+        <main className="arrival" data-onboarding={!seen}>
           <Background night={night} motion={!seen ? "pause" : motion} />
           <div className="entry">
             <div className="brand">

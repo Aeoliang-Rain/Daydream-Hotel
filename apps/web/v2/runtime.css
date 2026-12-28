@@ -63,6 +63,22 @@
   max-width: 820px;
   margin: auto;
 }
+/* Let short screens scroll the reader instead of shrinking its controls. */
+.library.stack > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+/* The textarea's intrinsic width can pan the reader sideways on focus at large text sizes. */
+.library .fui-Textarea textarea {
+  min-width: 0;
+  width: 100%;
+}
+.library .fui-Button {
+  height: auto;
+  min-height: max(36px, 2.25em);
+  white-space: normal;
+  scroll-margin-block: 12px;
+}
 .library .bookLine {
   display: flex;
   align-items: center;
@@ -98,6 +114,11 @@
 .filePreview {
   max-width: 100%;
   border-radius: var(--borderRadiusLarge);
+}
+.filePreview {
+  max-height: min(60dvh, 640px);
+  object-fit: contain;
+  height: auto;
 }
 .fileThumbnail {
   width: 88px;

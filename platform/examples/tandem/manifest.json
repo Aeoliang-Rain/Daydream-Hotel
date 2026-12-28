@@ -28,7 +28,7 @@
       "requires": {
         "issuer": 1
       },
-      "entry": "local/bridge.js"
+      "entry": "local/bridge.policy.json"
     }
   },
   "actions": [

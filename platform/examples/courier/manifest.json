@@ -16,7 +16,7 @@
       "version": "0.1.0",
       "interface": 1,
       "requires": {},
-      "entry": "local/bridge.js",
+      "entry": "local/bridge.policy.json",
       "secure": [
         "send",
         "read",

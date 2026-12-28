@@ -183,9 +183,17 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
         }
         _ => return Err(Fault(400, "INVALID_COMMAND")),
     }
-    if v["action"] != "forget"
-        && let Some(prior) = prior
-    {
+    // Removing a parked account neither changes the current authority nor
+    // restarts its running programs. Other tabs may have unsaved work.
+    if v["action"] == "forget" {
+        let mut r = Json(b.describe()).into_response();
+        if b.active.is_none() && b.others.is_empty() {
+            lock.remove(&id);
+            s.set(&mut r, "session", "", 0);
+        }
+        return Ok(r);
+    }
+    if let Some(prior) = prior {
         prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
         let site = s.clone();
         tokio::spawn(async move {
@@ -601,7 +609,7 @@ pub async fn start(product: &'static str) {
     };
     let app=app
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
+ .layer(tower_http::set_header::SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'")))
  .with_state(state);
     serve(
         app,
@@ -1051,6 +1059,34 @@ struct Callback {
     code: Option<String>,
     iss: Option<String>,
 }
+fn denied_page(product: &str) -> Response {
+    let role = match product {
+        "admin" => "酒店管理权限",
+        "studio" => "创作者权限",
+        _ => "此产品的访问权限",
+    };
+    // Relative navigation preserves the configured product prefix. Never echo
+    // callback parameters or turn a rejected attempt into a session.
+    let page = format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>未能进入 · 白日梦酒店</title>
+<style>html{{color-scheme:light dark}}body{{font:1.125rem/1.65 system-ui;margin:12vh auto;padding:1.5rem;max-width:32rem}}h1{{font-size:1.6rem}}a{{display:inline-block;padding-block:.75rem}}</style>
+<main><p>白日梦酒店</p><h1>此账号未获准进入</h1>
+<p>本次登录未完成。请确认账号具有{role}，或返回登录页选择其他账号。</p>
+<a href="../" rel="noreferrer">返回登录页并切换账号</a></main></html>"#
+    );
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        axum::response::Html(page),
+    )
+        .into_response()
+}
+
 async fn callback(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -1188,6 +1224,19 @@ async fn callback(
     admission["legal"]=pending.legal;
     let check = s.send(&session, "me", admission, proof, true).await?;
     if !check.status().is_success() {
+        if pending.web
+            && check.status() == axum::http::StatusCode::FORBIDDEN
+            && h.get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|mime| mime.split(';').next().unwrap_or("").trim() == "text/html")
+                })
+        {
+            let mut response = denied_page(s.product);
+            s.set(&mut response, "pending", "", 0);
+            return Ok(response);
+        }
         return Err(Fault(403, "NOT_AUTHORIZED"));
     }
     let bytes = axum::body::to_bytes(check.into_body(), 128 * 1024)
@@ -1487,6 +1536,19 @@ fn clears_visit_operation(scope: Option<&str>) -> bool {
 #[cfg(test)]
 mod visit_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn role_rejection_retains_error_and_safe_navigation() {
+        for (product, role) in [("admin", "酒店管理权限"), ("studio", "创作者权限")] {
+            let r = denied_page(product);
+            assert_eq!(r.status(), 403);
+            assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert!(!r.headers().contains_key(header::SET_COOKIE));
+            let bytes = axum::body::to_bytes(r.into_body(), 8192).await.unwrap();
+            let html = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(html.contains(role) && html.contains("href=\"../\""));
+        }
+    }
     #[test]
     fn v2_preset_and_granular_capabilities_retain_visit_operation() {
         assert!(!has_active_visit(&json!({"cloudPrivacy": false, "localPrivacy": false, "device": false})));

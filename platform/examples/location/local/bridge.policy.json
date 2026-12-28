@@ -1,0 +1,7 @@
+{
+  "operations": [
+    "location.once",
+    "location.watch",
+    "location.stop"
+  ]
+}

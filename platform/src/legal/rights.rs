@@ -143,6 +143,7 @@ pub(crate) async fn handle(
     operator: bool,
     data: &Value,
     auth: Option<u64>,
+    limited_account: &mut Option<Uuid>,
 ) -> Res<Value> {
     let op = field(data, "op", 32)?;
     if op == "list" {
@@ -225,6 +226,7 @@ pub(crate) async fn handle(
                         &[&account, &request, &kind],
                     )
                     .await?;
+                    *limited_account = Some(account);
                     "limited"
                 } else {
                     "resolved"

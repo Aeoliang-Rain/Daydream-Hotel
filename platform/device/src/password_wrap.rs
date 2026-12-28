@@ -16,6 +16,7 @@ use aes_gcm::{
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroizing;
 
 pub const MIN_M_COST_KIB: u32 = 65_536; // 64 MiB
@@ -71,6 +72,10 @@ pub struct PasswordWrappedKey {
 }
 
 fn check_params(m_cost_kib: u32, t_cost: u32, p_cost: u32, enforce_prod_floor: bool) -> Result<Params> {
+    require(
+        m_cost_kib <= MAX_M_COST_KIB && t_cost <= MAX_T_COST && p_cost <= MAX_P_COST,
+        Error::ResourceLimit,
+    )?;
     if enforce_prod_floor {
         require(
             (MIN_M_COST_KIB..=MAX_M_COST_KIB).contains(&m_cost_kib)
@@ -89,13 +94,42 @@ fn check_params(m_cost_kib: u32, t_cost: u32, p_cost: u32, enforce_prod_floor: b
     Params::new(m_cost_kib, t_cost, p_cost, Some(32)).map_err(|_| Error::Invalid)
 }
 
+// Reuse the existing maximum allocation as an aggregate budget for this
+// process (or Wasm worker). A single supported record remains compatible.
+static IN_USE_KIB: AtomicU32 = AtomicU32::new(0);
+
+struct RecoveryReservation<'a> {
+    used: &'a AtomicU32,
+    kib: u32,
+}
+
+impl<'a> RecoveryReservation<'a> {
+    fn reserve(used: &'a AtomicU32, kib: u32) -> Result<Self> {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |prior| {
+            prior.checked_add(kib).filter(|n| *n <= MAX_M_COST_KIB)
+        })
+        .map_err(|_| Error::ResourceLimit)?;
+        Ok(Self { used, kib })
+    }
+}
+
+impl Drop for RecoveryReservation<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.kib, Ordering::Relaxed);
+    }
+}
+
 fn derive_kek(password: &[u8], salt: &[u8; 16], params: Params) -> Result<Zeroizing<[u8; 32]>> {
     require(!password.is_empty() && password.len() <= 1024, Error::Invalid)?;
+    let _reservation = RecoveryReservation::reserve(&IN_USE_KIB, params.m_cost())?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut kek = Zeroizing::new([0u8; 32]);
     argon
         .hash_password_into(password, salt, kek.as_mut())
-        .map_err(|_| Error::Invalid)?;
+        .map_err(|err| match err {
+            argon2::Error::OutOfMemory => Error::ResourceLimit,
+            _ => Error::Invalid,
+        })?;
     Ok(kek)
 }
 
@@ -201,7 +235,8 @@ fn unwrap_key_internal(
     )?;
     let salt = decode::<16>(&wrapped.salt_b64)?;
     let nonce_bytes = decode::<12>(&wrapped.nonce_b64)?;
-    let ciphertext = bounded(&wrapped.wrapped_key_b64, 64)?;
+    // The wrapped key has a fixed 32-byte body and a 16-byte tag.
+    let ciphertext = decode::<48>(&wrapped.wrapped_key_b64)?;
     let kek = derive_kek(password, &salt, params)?;
     let aad = build_aad(
         expected_scope,
@@ -311,9 +346,11 @@ pub fn open_payload_with_password(
     expected_scope: &PasswordWrapScope,
 ) -> Result<Zeroizing<Vec<u8>>> {
     require(sealed.format == "daydream.pwstorage/1", Error::Untrusted)?;
-    let data_key = unwrap_key_with_password(password, &sealed.wrapped_key, expected_scope)?;
+    // Validate the outer frame before requesting any password work.
     let nonce_bytes = decode::<12>(&sealed.nonce_b64)?;
-    let ciphertext = bounded(&sealed.ciphertext_b64, MAX_PASSWORD_PAYLOAD_BYTES + 64)?;
+    let ciphertext = bounded(&sealed.ciphertext_b64, MAX_PASSWORD_PAYLOAD_BYTES + 16)?;
+    require(ciphertext.len() >= 16, Error::Invalid)?;
+    let data_key = unwrap_key_with_password(password, &sealed.wrapped_key, expected_scope)?;
     let aad = input(PAYLOAD_AAD_DOMAIN, expected_scope)?;
     let cipher = Aes256Gcm::new_from_slice(data_key.as_ref()).map_err(|_| Error::Invalid)?;
     let plain = cipher
@@ -403,6 +440,59 @@ mod tests {
         assert_eq!(
             unwrap_key_with_password(b"pw", &weak, &scope).unwrap_err(),
             Error::Untrusted
+        );
+    }
+
+    #[test]
+    fn resource_budget_is_checked_and_released_without_allocating_a_large_fixture() {
+        let used = AtomicU32::default();
+        let one = RecoveryReservation::reserve(&used, MIN_M_COST_KIB).unwrap();
+        assert!(matches!(
+            RecoveryReservation::reserve(&used, MAX_M_COST_KIB),
+            Err(Error::ResourceLimit)
+        ));
+        assert_eq!(used.load(Ordering::Relaxed), MIN_M_COST_KIB);
+        drop(one);
+        drop(RecoveryReservation::reserve(&used, MAX_M_COST_KIB).unwrap());
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        let scope = sample_scope();
+        let wrapped = PasswordWrappedKey {
+            format: "daydream.pwdwrap/1".into(),
+            kdf: "argon2id-v19".into(),
+            m_cost_kib: MAX_M_COST_KIB + 1,
+            t_cost: MIN_T_COST,
+            p_cost: MIN_P_COST,
+            salt_b64: encode([1; 16]),
+            nonce_b64: encode([2; 12]),
+            wrapped_key_b64: encode([3; 48]),
+            scope: scope.clone(),
+        };
+        let mut sealed = PasswordSealedPayload {
+            format: "daydream.pwstorage/1".into(),
+            wrapped_key: wrapped,
+            nonce_b64: encode([4; 12]),
+            ciphertext_b64: encode([0; 16]),
+        };
+        assert_eq!(
+            open_payload_with_password(b"fixture", &sealed, &scope).unwrap_err(),
+            Error::ResourceLimit
+        );
+        // Invalid outer data fails before the inner work budget is touched.
+        sealed.ciphertext_b64 = encode([1; 15]);
+        assert_eq!(
+            open_payload_with_password(b"fixture", &sealed, &scope).unwrap_err(),
+            Error::Invalid
+        );
+        sealed.ciphertext_b64 = "A".repeat((MAX_PASSWORD_PAYLOAD_BYTES + 16).div_ceil(3) * 4 + 4);
+        assert_eq!(
+            open_payload_with_password(b"fixture", &sealed, &scope).unwrap_err(),
+            Error::Invalid
+        );
+        sealed.wrapped_key.m_cost_kib = MIN_M_COST_KIB;
+        sealed.wrapped_key.wrapped_key_b64 = encode([9; 47]);
+        assert_eq!(
+            unwrap_key_with_password(b"fixture", &sealed.wrapped_key, &scope).unwrap_err(),
+            Error::Invalid
         );
     }
 

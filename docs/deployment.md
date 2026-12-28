@@ -1,12 +1,14 @@
 # 自托管部署与恢复
 
+> **历史部署记录**　下文保留旧版 Web 宿主、API、镜像与恢复流程，不能作为 0.3.1 的安装或上线步骤。根目录 `pnpm build` 仅供兼容回归，旧版 Compose 的基础服务需要显式选择 `legacy-compatibility` 配置，Forge 组件保留各自开关。现行候选的隔离验证请读[平台说明](../platform/README.md)。
+
 ## 构建与来源
 
 使用 Node.js 24、Git SHA-256 工作树、pnpm 12.26.0 和经核验的 Linux amd64 基础镜像。构建前审查全部受控文件和暂存区，确保工作树干净。只从没有实例配置、私钥和运行数据的受审源码构建。模板可以留在 templates，正式发布时 miniapps 必须为空。插件开发和运行目录均独立于正式仓库。
 
 1. 在具有依赖缓存的构建机运行 `pnpm install --frozen-lockfile --offline` 和 `pnpm build`。按需在构建前设置 `VITE_ENABLE_PWA=true`。默认普通 Web 不安装 Service Worker。PWA 只预缓存静态资源，API 禁止导航回退。生产网站不启用原生桥。
 2. `apps/api/dist/source.json` 记录版本、许可、索引根树号与归档 SHA-256。归档位于 `corresponding-source/<rootTreeOid>.tar`，只包含受控文件，包含配置示例。用独立的源码目录保存当前版本和需要回滚的版本。任何本地修改都必须重新审查并重新构建。
-3. 在 Linux x64 glibc 构建机上使用项目指定的 pnpm 版本，提前备好冻结锁所需的本地 store。运行 `pnpm build:release`。常规路径用 Skopeo 按 `deploy/images.lock.json` 的平台清单摘要执行 `copy --preserve-digests`，然后由 Docker 构建 API、拉取固定摘要的 PostgreSQL 和 Rauthy 并保存归档。禁止在运行主机现场安装构建依赖。
+3. 在 Linux x64 glibc 构建机上使用项目指定的 pnpm 版本，提前备好冻结锁所需的本地 store。旧版发布命令 `pnpm build:release` 现已默认关闭。当时的常规路径用 Skopeo 按 `deploy/images.lock.json` 的平台清单摘要执行 `copy --preserve-digests`，然后由 Docker 构建 API、拉取固定摘要的 PostgreSQL 和 Rauthy 并保存归档。禁止在运行主机现场安装构建依赖。
    - 离线模式将 `RELEASE_IMAGE_DIR` 指向独立目录，包含同一候选生成的 `api.tar`、`postgres.tar` 和 `rauthy.tar`（Docker save 格式）以及 `node-dir/`、`postgres-dir/` 和 `rauthy-dir/` 三份原始 OCI 输入。每个子目录必须有 `manifest.json`、以摘要十六进制命名的原始 config 和每个 gzip 层 blob。联网备料时分别用 `skopeo --override-os linux --override-arch amd64 copy --preserve-digests docker://docker.io/library/镜像名@清单摘要 dir:子目录`，镜像名为 `node` 与 `postgres`。Rauthy 的输入使用 `docker://ghcr.io/sebadob/rauthy@清单摘要`。不能用重新序列化的 JSON 或从 Docker save 反推的清单。
    - 两条路径都先核摘要、描述符、平台和解压层。校验器在空目录用根锁和 API、contracts 包描述离线安装生产依赖，禁用脚本和硬链接导入，仅移除安装器的 `.modules.yaml` 和 `.pnpm-workspace-state-v1.json`。逐层检查路径、类型、链接目标和文件字节，最终以 `application-files.json` 记录预期集合。换版须同步调整 Dockerfile、平台锁和第三方清单。
    - `pnpm check:notices` 对账构建安装，制包同时对账生产安装。制包后在相同离线环境运行 `python3 scripts/test-images.py`，验证正常归档和损坏输入。
@@ -30,7 +32,7 @@ Nginx 模板默认要求请求 `Host` 端口与本地监听端口 `$server_port`
 
 反代覆盖客户端 IP、协议、主机和内部代理密钥，删除 Forwarded 与 Via，保留真实 Cookie 和 Origin。API 独立校验代理、来源、请求体和限流。除本机健康探针外，禁止直接连接容器端口。普通页面与 PWA 一律使用同源 Cookie。会话 Cookie 使用 Strict，限时 300 秒的授权事务 Cookie 使用 Lax。两者均带 HttpOnly、Secure、Path=/，不设 Domain。Web 写入要求精确来源和当前会话的 CSRF 校验。Windows 和 Android 在应用内的独立登录窗口完成授权码与 PKCE 流程。客户端只在登录期间监听本机随机端口，凭据由原生宿主保管。
 
-运行 `docker compose up -d --pull never`。三域部署通过浏览器验证顶层 OIDC 跳转、上传下载与注销。同域部署请在原生客户端验证登录、上传下载与注销。检查 `/api/v1/meta/source` 与其中的相对归档路径，确认匿名访问可以获取当前构建的对应源码。
+旧版启动记录中的命令为 `docker compose up -d --pull never`。三域部署通过浏览器验证顶层 OIDC 跳转、上传下载与注销。同域部署请在原生客户端验证登录、上传下载与注销。检查 `/api/v1/meta/source` 与其中的相对归档路径，确认匿名访问可以获取当前构建的对应源码。
 
 ## 插件与恢复
 

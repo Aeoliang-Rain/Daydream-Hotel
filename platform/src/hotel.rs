@@ -1,4 +1,6 @@
 use super::*;
+mod delivery;
+mod inspection;
 #[path = "peer.rs"]
 mod peer;
 #[path="edition_watch.rs"]
@@ -59,6 +61,7 @@ struct Hotel {
     protocols: Vec<i32>,
     volume: volume::Volume,
     pool: Pool,
+    verify_hint: tokio::sync::mpsc::Sender<Uuid>,
     trusted: Option<Vec<u8>>,
     instance: Uuid,
     keys: [String; 3],
@@ -175,6 +178,9 @@ pub async fn start() {
     }
     let push=Arc::new(push::Adapters::configure());
     push::start(pool.clone(),push.clone());
+    // The database is the durable queue. A hint only gives a compatibility
+    // caller's first batch a turn ahead of a long-running older checkpoint.
+    let (verify_hint, mut hints) = tokio::sync::mpsc::channel(8);
     let state = Arc::new(Hotel {
         enrollment: enrollment::Policy::configured(),
         origins: dream_identity::Origins::load(instance,trusted.as_deref()).expect("invalid HOTEL_IMPORT_ORIGINS"),
@@ -189,6 +195,7 @@ pub async fn start() {
         volume,
         trusted,
         pool,
+        verify_hint,
         instance,
         keys,
     });
@@ -205,20 +212,16 @@ pub async fn start() {
     });
     let verifier = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        // Wake during the startup grace period for a direct verification.
+        // Between hinted batches always give the oldest job a regular turn.
+        use std::time::Duration;
+        let mut hint = tokio::time::timeout(Duration::from_secs(6), hints.recv())
+            .await
+            .ok()
+            .flatten();
         loop {
-            match seals::step_verify_job(&verifier.pool, &verifier.volume, None, 64).await {
-                Ok(seals::StepResult::More) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await
-                }
-                Ok(seals::StepResult::Busy) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
-                }
-                Ok(seals::StepResult::Done) => {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await
-                }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
-            }
+            let step = seals::step_verify_job(&verifier.pool, &verifier.volume, hint, 64).await;
+            hint = next_verify_hint(step, hint.is_some(), &mut hints).await;
         }
     });
     let router = Router::new()
@@ -236,6 +239,62 @@ pub async fn start() {
         .with_state(state);
     serve(router, "127.0.0.1:4920").await;
 }
+
+// A finished job does not imply an empty queue. Only park after a database
+// check found no runnable or locked work. Never hold a connection here.
+async fn next_verify_hint(
+    step: Res<seals::StepResult>,
+    hinted: bool,
+    hints: &mut tokio::sync::mpsc::Receiver<Uuid>,
+) -> Option<Uuid> {
+    use seals::StepResult;
+    use std::time::Duration;
+    use tokio::time::{sleep, timeout};
+    match step {
+        Ok(StepResult::Idle) => {
+            return timeout(Duration::from_secs(2), hints.recv())
+                .await
+                .ok()
+                .flatten();
+        }
+        Ok(StepResult::Done) => {}
+        Ok(StepResult::More) => sleep(Duration::from_millis(10)).await,
+        Ok(StepResult::Busy) => sleep(Duration::from_millis(50)).await,
+        Err(_) => sleep(Duration::from_secs(5)).await,
+    }
+    if hinted { None } else { hints.try_recv().ok() }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn verification_completion_rechecks_the_queue_and_hints_yield_to_older_work() {
+    use seals::StepResult;
+    let (tx, mut hints) = tokio::sync::mpsc::channel(8);
+    // Keep the sender open. Completing an unhinted job with no new messages
+    // must recheck the database immediately, even if another job is pending.
+    tokio::select! {
+        biased;
+        next = next_verify_hint(Ok(StepResult::Done), false, &mut hints) => assert_eq!(next, None),
+        _ = std::future::ready(()) => panic!("completion parked an active queue"),
+    }
+    let first = Uuid::new_v4();
+    tx.try_send(first).unwrap();
+    let wake = next_verify_hint(Ok(StepResult::Idle), false, &mut hints).await;
+    assert_eq!(wake, Some(first));
+    let second = Uuid::new_v4();
+    tx.try_send(second).unwrap();
+    let oldest = next_verify_hint(Ok(StepResult::More), true, &mut hints).await;
+    assert_eq!(oldest, None);
+    let queued = next_verify_hint(Ok(StepResult::More), false, &mut hints).await;
+    assert_eq!(queued, Some(second));
+    // A renewed hint must still yield a normal batch, even for the same job.
+    tx.try_send(second).unwrap();
+    let oldest = next_verify_hint(Ok(StepResult::More), true, &mut hints).await;
+    assert_eq!(oldest, None);
+    let renewed = next_verify_hint(Ok(StepResult::More), false, &mut hints).await;
+    assert_eq!(renewed, Some(second));
+}
+
 async fn tick(s: &Hotel) -> Res<()> {
     let mut db = s.db().await?;
     let t = db.transaction().await?;
@@ -373,9 +432,49 @@ async fn privacy_approval(
     let mut db = s.db().await?;
     let t = db.transaction().await?;
     let result = privacy::gateway(&t, &body, signature, &s.visits, s.sync_key.as_ref()).await?;
+    // The owner of a managed revocation comes from the validated prompt.
+    let changed = if body["action"] == "manage_apply" && result["result"]["discardSyncKey"] == true
+    {
+        Some(
+            t.query_one(
+                "SELECT actor FROM cloud_manage_prompt WHERE id=$1",
+                &[&id(&body, "id")?],
+            )
+            .await?
+            .get::<_, Uuid>(0),
+        )
+    } else {
+        None
+    };
     t.commit().await?;
+    if let Some(actor) = changed {
+        delivery::cancel(Some(actor), None);
+    }
     Ok(Json(result))
 }
+pub(crate) async fn check_upload_context(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    envelope: &Value,
+    cmd: &str,
+) -> Res<()> {
+    legal::gate(t, uid, false, envelope, cmd).await?;
+    let package = field(&envelope["data"], "digest", 64)?;
+    legal::package(t, Some(uid), app, package).await?;
+    if t.query_opt(
+        "SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND NOT revoked
+         AND NOT operator_hold AND (until_time IS NULL OR until_time>clock_timestamp()) FOR SHARE",
+        &[&app, &package],
+    )
+    .await?
+    .is_none()
+    {
+        return Err(Fault(403, "DENIED"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn recheck_execution_legal(
     t: &Transaction<'_>,
     uid: Uuid,
@@ -460,6 +559,7 @@ async fn api(
     headers: HeaderMap,
     Json(v): Json<Value>,
 ) -> Res<axum::response::Response> {
+    let started = tokio::time::Instant::now();
     let product = field(&v, "product", 16)?;
     let key = APPS
         .iter()
@@ -474,6 +574,9 @@ async fn api(
     let subject = field(&v, "subject", 512)?;
     let cmd = field(&v, "command", 32)?;
     let data = &v["data"];
+    if cmd == "inspect" && matches!(product, "admin" | "studio") {
+        return Ok(Json(inspection::review(&s, subject, product, &v).await?).into_response());
+    }
     if cmd=="watchEditions" && product=="traveler" {
         return Ok(Json(edition_watch::listen(&s,subject,&v).await?).into_response());
     }
@@ -551,7 +654,23 @@ async fn api(
             | "setServiceKey"
             | "revokeServiceKey"
     );
-    control::lock(&t, editing || matches!(cmd,"legalDraft"|"legalPublish"|"legalWithdraw"|"legalRights") || cmd=="pushChannel" || cmd=="networkSettings"&&data["op"]=="save").await?;
+    let network_save = cmd == "networkSettings" && data["op"] == "save";
+    if network_save {
+        // Reject invalid roles/versions before asking for the global writer lock.
+        // configure repeats all checks with row and revision locks after admission.
+        crate::network::admit_save(&t, uid, product, data).await?;
+    }
+    control::lock(
+        &t,
+        editing
+            || matches!(
+                cmd,
+                "legalDraft" | "legalPublish" | "legalWithdraw" | "legalRights"
+            )
+            || cmd == "pushChannel"
+            || (network_save && product != "traveler"),
+    )
+    .await?;
     let setup_only=legal::gate(&t,uid,operator,&v,cmd).await?;
     if matches!(cmd, "favorites" | "review" | "create" | "queue" | "publish") {
         control::allowed(&t, uid, None, cmd).await?;
@@ -569,6 +688,7 @@ async fn api(
     let mut http_status = StatusCode::OK;
     let mut sync_plan: Option<privacy::SyncPullPlan> = None;
     let mut call_plan: Option<functions::CallPlan> = None;
+    let mut limited_account = None;
     let mut pending_fetch: Option<files::PendingFetch> = None;
     let mut wake_users: Vec<Uuid> = Vec::new();
     let push_wake_sub = if cmd == "pushInbox" && data["op"] == "wake" && data["waitMs"].is_u64() {
@@ -743,7 +863,7 @@ async fn api(
      }
      me_out
  },
- "legalRights"=>legal::rights::handle(&t,uid,operator,data,v["authenticated"].as_u64()).await?,
+ "legalRights"=>legal::rights::handle(&t,uid,operator,data,v["authenticated"].as_u64(),&mut limited_account).await?,
  "legalEditor"|"legalDraft"|"legalPublish"|"legalRead"|"legalAccept"|"legalChoice"|"legalWithdraw"=>{
    let out = legal::command(&s,&t,uid,operator,studio,cmd,data).await?;
    if cmd == "legalWithdraw" {
@@ -855,8 +975,8 @@ async fn api(
  "recoveryDelegates"|"setRecoveryDelegate"|"recoverableDreams" if studio=>{
  if cmd=="setRecoveryDelegate"&&v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  recovery::delegate(&t,uid,cmd,data).await?},
- "inspect"|"restore" if operator||studio=>{
- if cmd=="restore"&& v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
+ "restore" if operator||studio=>{
+ if v["authenticated"].as_u64().filter(|&a|a<=now()&&now()-a<=120).is_none(){return Err(Fault(403,"REAUTH_REQUIRED"))}
  history::restore(&s.volume,&t,uid,operator,cmd,data).await?},
  "consentUpload" if product=="traveler"=>{
  let app=id(data,"dream")?;
@@ -972,8 +1092,22 @@ async fn api(
         )
         .await?;
     }
+    let delivery = if sync_plan.is_some() || pending_fetch.is_some() {
+        Some(delivery::Pending::new(uid, id(data, "dream")?))
+    } else {
+        None
+    };
     t.commit().await?;
-    if matches!(cmd, "pushChannel" | "networkSettings" | "reviewConnector" | "legalPublish" | "publish") {
+    if let Some(account) = limited_account {
+        delivery::cancel(Some(account), None);
+    }
+    delivery::committed(cmd, data, uid);
+    if (network_save && product != "traveler")
+        || matches!(
+            cmd,
+            "pushChannel" | "reviewConnector" | "legalPublish" | "publish"
+        )
+    {
         legal::invalidate_receivers();
     }
     if !wake_users.is_empty() {
@@ -986,7 +1120,7 @@ async fn api(
         || cmd == "legalWithdraw"
     {
         push::wake_user(uid);
-    } else if matches!(cmd, "pushChannel" | "sealed") {
+    } else if cmd == "pushChannel" {
         push::wake_all();
     }
     if let Some(mut rx) = push_wake_sub {
@@ -1007,15 +1141,14 @@ async fn api(
         }
         return Ok(Json(result).into_response());
     }
-    if let Some(plan) = sync_plan {
+    if let Some(delivery) = delivery {
         drop(db);
-        return Ok(Json(privacy::sync_pull_finish(plan, &s.volume).await?).into_response());
-    }
-    if let Some(fetch) = pending_fetch {
-        drop(db);
-        return Ok(
-            Json(files::complete_fetch(&s.pool, &s.volume, fetch).await?).into_response(),
-        );
+        let value = match (sync_plan, pending_fetch) {
+            (Some(plan), None) => privacy::sync_pull_finish(plan, &s.volume).await?,
+            (None, Some(fetch)) => files::complete_fetch(&s.pool, &s.volume, fetch).await?,
+            _ => return Err(Fault(500, "INVALID_READ_PLAN")),
+        };
+        return delivery.deliver(Json(value).into_response());
     }
     if matches!(cmd,"publish"|"withdraw"|"restrictEdition"|"setProtocol"|"revoke"|"restore"|"setSdkPolicy"|"setMembership") {
         let dream_scope = if matches!(cmd, "publish" | "withdraw" | "restrictEdition" | "revoke") {
@@ -1052,17 +1185,17 @@ async fn api(
         };
         return Ok(Json(result).into_response());
     }
-    if cmd == "verifyPoint" {
-        if let Some(job_id) = result["jobId"].as_str().and_then(|x| Uuid::parse_str(x).ok()) {
-            let bounded = seals::advance_bounded(
-                &s.pool,
-                &s.volume,
-                job_id,
-                std::time::Duration::from_secs(12),
-            )
-            .await?;
-            return Ok(Json(bounded).into_response());
-        }
+    if cmd == "verifyPoint" && result["pending"] == true {
+        // Do not pin a request connection or run a competing repair in the HTTP task.
+        drop(db);
+        let job_id = id(&result, "jobId")?;
+        // A full hint channel must not delay or discard an already committed job.
+        let hint = || {
+            let _ = s.verify_hint.try_send(job_id);
+        };
+        hint();
+        let status = seals::wait_for_job(&s.pool, job_id, result, started, hint).await?;
+        return Ok(Json(status).into_response());
     }
     Ok((http_status, Json(result)).into_response())
 }
@@ -1409,7 +1542,7 @@ async fn run_with_sync(
     } else {
         control::allowed_many(t, uid, Some(app), &["open"]).await?;
     }
-    legal::package(t,Some(uid),app,h).await?;
+    let signed_issue = legal::package_issue(t,Some(uid),app,h).await?;
     let manifest = builder::verify(t, s.trusted.as_deref(), s.instance, app, h).await?;
     if manifest["dataMigrations"].is_array() && !studio_data::compatible(&manifest,studio_data::current_schema(t,app).await?){
         return Err(studio_data::INCOMPATIBLE)
@@ -1534,7 +1667,18 @@ async fn run_with_sync(
             }
             let mut inner_fetch = None;
             let mut export_audit = None;
-            let result=secure::run(t,(s.instance,&s.volume), (uid,app,h,epoch), &data["sealed"], Some((&manifest,field(data,"source",64)?)), file_stage, &mut inner_fetch, &mut export_audit).await?;
+            let result = secure::run(
+                t,
+                (s.instance, &s.volume),
+                (uid, app, h, epoch),
+                &data["sealed"],
+                Some((&manifest, field(data, "source", 64)?)),
+                file_stage,
+                &mut inner_fetch,
+                &mut export_audit,
+                wake_users,
+            )
+            .await?;
             let shell = json!({"state":state,"target":current,"deadline":row.get::<_,Option<i64>>(6),"epoch":epoch,"result":result});
             if let Some(plan) = inner_fetch {
                 *pending_fetch = Some(files::PendingFetch {
@@ -1556,6 +1700,7 @@ async fn run_with_sync(
                     &manifest,
                     data,
                     s.sync_key.as_ref(),
+                    envelope,
                 )
                 .await?,
             );
@@ -1632,7 +1777,10 @@ async fn run_with_sync(
             if let Some(until) = offline_until(mode, days, time, deadline) {
                 let mut offer =
                     json!({"verifiedAt":time,"validUntil":until,"revision":r.get::<_,i64>(1)});
+                offer["issue"] = json!(signed_issue);
                 if cmd == "open" && data["download"] == true {
+                    offer["agreement"] =
+                        legal::download_agreement(t, uid, app, h, &signed_issue).await?;
                     let release=t.query_one("SELECT e.revision, d.source, e.signature,d.title,d.slug,d.about,d.category,d.published FROM edition e JOIN dream d ON d.id=e.dream_id WHERE e.dream_id=$1 AND e.digest=$2",&[&app,&h]).await?;
                     offer["proof"] = json!({"revision":release.get::<_,String>(0),"source":release.get::<_,String>(1),
                       "signature":URL_SAFE_NO_PAD.encode(release.get::<_,Vec<u8>>(2)),
@@ -1675,6 +1823,7 @@ async fn run_with_sync(
                 file_stage,
                 &mut inner_fetch,
                 &mut export_audit,
+                wake_users,
             )
             .await?;
         } else if cmd.starts_with("file") {

@@ -4,7 +4,17 @@ import { createHash, randomUUID, sign } from "node:crypto";
 import { once } from "node:events";
 import { fixtureSource } from "./verify-source.mjs";
 
-export async function verifyEditions({ db, rpc, builder, instance, app, alice, session, send }) {
+export async function verifyEditions({
+  db,
+  rpc,
+  builder,
+  instance,
+  app,
+  alice,
+  session,
+  send,
+  slowSession,
+}) {
   const source = fixtureSource(db, "reading-room");
   const { id: dream } = await rpc(
     "create",
@@ -71,7 +81,22 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
   const timeout = () => ({ signal: AbortSignal.timeout(14000) });
   await once(open("https://other.invalid"), "error", timeout());
   await once(open(app, ""), "error", timeout());
+  // Four tabs on another account have connected but are still waiting to
+  // send their first message. One stays idle until the server reclaims it.
+  const slowTabs = async () => {
+    const tabs = Array.from({ length: 4 }, () => open(app, slowSession));
+    await Promise.all(tabs.map((ws) => once(ws, "open", timeout())));
+    return tabs;
+  };
+  const slow = await slowTabs();
+  const idle = once(slow[0], "close", timeout());
+  const started = performance.now();
   const socket = open(app);
+  let otherRejected = 0;
+  const rejection = () => {
+    otherRejected++;
+  };
+  socket.addEventListener("error", rejection);
   const state = async (expected) => {
     const [msg] = await once(socket, "message", timeout());
     const items = JSON.parse(msg.data);
@@ -86,6 +111,21 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
     await once(socket, "open", timeout());
     socket.send(ticket);
     assert.equal((await state("CURRENT")).target, first.digest);
+    socket.removeEventListener("error", rejection);
+    const firstMs = Math.round(performance.now() - started);
+    assert.equal(otherRejected, 0);
+    assert.ok(slow.every((ws) => ws.readyState === WebSocket.OPEN));
+    await Promise.all(
+      slow.slice(1).map(async (ws) => {
+        const closed = once(ws, "close", timeout());
+        ws.close();
+        await closed;
+      }),
+    );
+    await idle;
+    const reopened = await slowTabs();
+    for (const ws of reopened) ws.close();
+    console.log("Edition fairness", { firstMs, otherRejected, reclaimed: reopened.length });
     const replay = open(app);
     await once(replay, "open", timeout());
     replay.send(ticket);
@@ -150,6 +190,7 @@ export async function verifyEditions({ db, rpc, builder, instance, app, alice, s
       "Edition stream: single-use tickets, compatibility, shortened deadline, concurrent writes, emergency revocation and withdrawal OK",
     );
   } finally {
+    for (const ws of slow) ws.close();
     socket.close();
   }
 }

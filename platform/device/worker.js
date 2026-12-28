@@ -4,6 +4,7 @@ import init, { DeviceVault } from "./device.js";
 const ready = init();
 const failures = new Set([
   "INVALID_RECORD",
+  "RECOVERY_RESOURCE_LIMIT",
   "RANDOM_UNAVAILABLE",
   "UNTRUSTED_DEVICE",
   "PREKEY_EXPIRED",
@@ -25,6 +26,7 @@ const mlsOperations = new Set([
   "mlsGenerateKeyPackage",
   "mlsGenerateKeyPackages",
   "mlsCreateGroup",
+  "mlsRecoverScope",
   "mlsPrepareAddMember",
   "mlsPrepareRemoveMember",
   "mlsPrepareSelfUpdate",
@@ -153,7 +155,12 @@ async function sealGuards(root, scope, guards) {
 }
 
 function performSecureDeviceOperation(device, op, a) {
-  const gid = () => stringArg(a.groupIdB64, 172);
+  const gid = () => {
+    const value = stringArg(a.groupIdB64, 172);
+    if (op !== "mlsRecoverScope" && op !== "mlsCreateGroup" && op !== "mlsJoinFromWelcome")
+      device.mlsRequireDream(value, stringArg(a.dream, 36));
+    return value;
+  };
   const commit = () => stringArg(a.commitB64, 349528);
   const tree = () => {
     if (typeof a.treeHash !== "string" || !/^[a-fA-F0-9]{64}$/.test(a.treeHash))
@@ -166,8 +173,10 @@ function performSecureDeviceOperation(device, op, a) {
     case "mlsGenerateKeyPackages":
       if (!Number.isSafeInteger(a.count) || a.count < 1 || a.count > 64) throw "INVALID_RECORD";
       return JSON.parse(device.mlsGenerateKeyPackages(a.count));
+    case "mlsRecoverScope":
+      return JSON.parse(device.mlsRecoverScope(gid(), stringArg(a.dream, 36), epoch(a.epoch), tree()));
     case "mlsCreateGroup":
-      return JSON.parse(device.mlsCreateGroup(gid()));
+      return JSON.parse(device.mlsCreateScoped(gid(), stringArg(a.dream, 36)));
     case "mlsPrepareAddMember":
       return JSON.parse(device.mlsPrepareAddMember(gid(), stringArg(a.packageB64, 87384)));
     case "mlsPrepareRemoveMember":
@@ -180,7 +189,7 @@ function performSecureDeviceOperation(device, op, a) {
       return device.mlsDiscardPendingCommit(gid(), commit());
     case "mlsJoinFromWelcome":
       return JSON.parse(
-        device.mlsJoinFromWelcome(stringArg(a.welcomeB64, 349528), gid(), epoch(a.epoch)),
+        device.mlsJoinScoped(stringArg(a.welcomeB64, 349528), gid(), epoch(a.epoch), stringArg(a.dream, 36)),
       );
     case "mlsProcessCommit":
       return JSON.parse(device.mlsProcessCommit(gid(), commit(), tree()));
@@ -241,7 +250,12 @@ function performSecureDeviceOperation(device, op, a) {
         ),
       );
     case "syncOpenItem":
-      return device.syncOpenItem(bytes(a.keyBytes, 32, 32), JSON.stringify(a.packet));
+      if (!a.scope || typeof a.scope !== "object") throw "INVALID_RECORD";
+      return device.syncOpenItem(
+        bytes(a.keyBytes, 32, 32),
+        JSON.stringify(a.packet),
+        JSON.stringify(a.scope),
+      );
     default:
       throw "UNKNOWN_OPERATION";
   }
@@ -556,6 +570,7 @@ async function execute(db, { instance, user, generation, op, args = {} }) {
         try {
           result = performSecureDeviceOperation(vault, op, args);
         } catch (unlockError) {
+          if (unlockError === "RECOVERY_RESOURCE_LIMIT") throw unlockError;
           const postNow = Math.floor(Date.now() / 1000);
           if (!Object.hasOwn(guards, guardKey) && Object.keys(guards).length >= MAX_GUARD_ENTRIES) {
             for (const [k, g] of Object.entries(guards)) {

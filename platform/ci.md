@@ -27,6 +27,27 @@ foreach ($workflow in 'ci.yml', 'desktop-ci.yml') {
 
 若 dev 在排队期间前进，旧请求会被拒绝。按事件 `workflow_dispatch` 和指定 SHA 查询结果。首次引入手动入口时，GitHub 默认分支可能尚未展示新入口。若 API 尚未识别新触发器，使用下面的 PR 路径验证当前合并候选，记录真实的测试合并提交号。
 
+### CI08 取证和本地核对
+
+在候选提交的检出目录中执行 `python -I -B platform/ci_evidence.py discover` 枚举入口。`python -I -B platform/test_ci_evidence.py -v` 只跑临时夹具。两者都不能用于签收。Compatibility 的 development 构建使用现有两个 Node 入口。预设选择按 10 个完成阶段计，Web 外部选择按 1 套完整流程计。Android 旅者的稳定和预览 ARM64 候选分别执行同一组 11 个宿主方法，使用断言并要求完成标记。管理端和模拟器包只记录该宿主组的跳过原因，模拟器使用独立的测试取件。每份 APK 另查测试类隔离并记录文件摘要。`CI08` 日志行包含运行、尝试、提交、发现和执行结果。标为 `local-check` 的本地记录不能用于远端验收。
+
+从 Actions 的对应运行取得三组材料，放在仓库外的专用目录，按下表建子目录。使用同一仓库同一 dev SHA。保留运行页链接、作业记录和每份原始 ZIP。日志可能含私有路径，仅交付核对汇总。
+
+| 子目录 | 事件 | 作业日志文件 | 需要核对的取件 |
+| --- | --- | --- | --- |
+| dev | Development，push | dev.log | 无上传，仍保留空取件清单 |
+| ci | Compatibility，workflow_dispatch | milestone.log | platform-candidates |
+| desktop-ci | Desktop，workflow_dispatch | windows.log、android.log | platform-windows、platform-android、platform-emulator |
+
+在对应子目录中保存以下 GitHub API 的原始响应。可用已配置仓库访问权限的 `gh api` 只读取得。`<repo>` 为 `所有者/仓库`，`<run>` 和 `<attempt>` 取自选定运行。跳过的非目标作业不能代替表中的任一作业。
+
+- `repos/<repo>/actions/runs/<run>` 保存为 `run.json`。
+- `repos/<repo>/actions/runs/<run>/attempts/<attempt>/jobs?per_page=100` 保存为 `jobs.json`。再按作业 ID 将 `repos/<repo>/actions/jobs/<job>/logs` 的原始文本保存为表内文件名，保留原有时间戳与 JSON 行。
+- `repos/<repo>/actions/runs/<run>/artifacts?per_page=100` 保存为 `artifacts.json`。超过一页时合并同一响应字段下的数组并保留 `total_count`。
+- 从该次运行的 Artifacts 或 `repos/<repo>/actions/artifacts/<id>/zip` 获取上述四份原始压缩包，按 `<取件名>-<attempt>.zip` 保存。避免解压重打包或以文本方式重定向 ZIP。模拟器取件仅保留两天，如有旧工程预览包，仅登记其元数据。
+
+`python -I -B platform/ci_evidence.py audit <专用目录> <所有者/仓库> <完整候选SHA>` 只读导出材料，按运行与尝试编号对齐作业回执、测试、文件名、ZIP 摘要、包内 `SHA256SUMS` 和 APK 摘要。`complete` 仅表示离线材料一致。仍须核实来源可信、实际候选和正式分发清单。未触发、运行中、跳过必要作业、证据缺失或不一致均不得签收。仅有 Development 成功时保留其结论，另外两条仍待核实。该检查不签发制品，也不替代下述合入或正式发布审批。
+
 ## 合入前
 
 1. 保留工作中的 PR。日常推送产生的 `synchronize`、改标题和改描述均不会触发完整构建。

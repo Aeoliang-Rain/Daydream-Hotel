@@ -7,7 +7,7 @@ use tokio_postgres::Transaction;
 use uuid::Uuid;
 mod restore;
 mod storage;
-pub(crate) use restore::run;
+pub(crate) use restore::{Inspection, run};
 pub(crate) use storage::{configure, purge, refresh, report, tick};
 const DENIED: Fault = Fault(403, "DENIED");
 
@@ -138,34 +138,28 @@ pub async fn points(t: &Transaction<'_>, actor: Uuid, operator: bool, v: &Value)
         Some(hotel::id(v, "traveler")?)
     };
     let mut points = Vec::new();
-    for r in t.query("SELECT p.id,c.captured::text,c.locked,c.slot IS NOT NULL,h.checked::text,
-        coalesce(h.repaired,0),CASE WHEN c.id IS NULL THEN 'MISSING_DIRECTORY' ELSE h.problem END,
-        floor(extract(epoch from c.captured))::bigint,g.point IS NOT NULL,
-        CASE WHEN $1::uuid IS NOT NULL OR $2::uuid IS NOT NULL THEN
-           (SELECT count(*) FROM (SELECT DISTINCT ON(traveler_id,dream_id,k) digest
-              FROM journal WHERE change_id<=c.boundary AND ($1 IS NULL OR dream_id=$1)
-                AND ($2 IS NULL OR traveler_id=$2) ORDER BY traveler_id,dream_id,k,change_id DESC) x WHERE digest IS NOT NULL)
-        END
-        FROM (SELECT id FROM checkpoint UNION SELECT point FROM checkpoint_seal UNION SELECT point FROM checkpoint_mirror) p
-        LEFT JOIN checkpoint c ON p.id=c.id LEFT JOIN checkpoint_health h ON p.id=h.point
-        LEFT JOIN recovery_guard g ON g.point=p.id
-        WHERE ($3::bigint IS NULL OR c.captured>=to_timestamp($3::bigint))
-        AND ($4::bigint IS NULL OR c.captured<to_timestamp($4::bigint))
-        ORDER BY c.captured DESC NULLS FIRST,p.id LIMIT 500",
-        &[&app,&user,&stamp(v,"from")?,&stamp(v,"to")?]).await? {
-        let problem=r.get::<_,Option<&str>>(6);
-        let at=r.get::<_,Option<i64>>(7);
-        let mut entry=json!({"id":r.get::<_,Uuid>(0),"captured":r.get::<_,Option<&str>>(1),
+    for r in t
+        .query(
+            include_str!("points.sql"),
+            &[&app, &user, &stamp(v, "from")?, &stamp(v, "to")?],
+        )
+        .await?
+    {
+        let problem = r.get::<_, Option<&str>>(6);
+        let at = r.get::<_, Option<i64>>(7);
+        let mut entry = json!({"id":r.get::<_,Uuid>(0),"captured":r.get::<_,Option<&str>>(1),
             "tier":at.map(|n|history::bucket(n,now() as i64).0),
             "records":r.get::<_,Option<i64>>(9)});
         if operator {
-            entry["automatic"]=json!(r.get::<_,bool>(3));
-            entry["checked"]=json!(r.get::<_,Option<&str>>(4));
-            entry["locked"]=json!(r.get::<_,Option<bool>>(2));
-            entry["repaired"]=json!(r.get::<_,i64>(5));
-            entry["problem"]=json!(problem);
-            entry["guard"]=json!(r.get::<_,bool>(8));
-        } else if problem.is_some() || entry["records"]==0 {continue}
+            entry["automatic"] = json!(r.get::<_, bool>(3));
+            entry["checked"] = json!(r.get::<_, Option<&str>>(4));
+            entry["locked"] = json!(r.get::<_, Option<bool>>(2));
+            entry["repaired"] = json!(r.get::<_, i64>(5));
+            entry["problem"] = json!(problem);
+            entry["guard"] = json!(r.get::<_, bool>(8));
+        } else if problem.is_some() || entry["records"] == 0 {
+            continue;
+        }
         points.push(entry)
     }
     Ok(Value::Array(points))

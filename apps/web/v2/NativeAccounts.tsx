@@ -144,6 +144,10 @@ type Summary = {
 };
 export function profileError(e: unknown) {
   if (e instanceof Error) {
+    if (e.message === "OFFLINE_UNAVAILABLE")
+      return "酒店暂时无法连接，当前账号没有可用的离线梦境。请重试或改选其他酒店。";
+    if (e.message === "SIGNED_OUT" || e.message === "NATIVE_EXPIRED")
+      return "登录已过期。请在账号列表中重新打开原账号，或返回酒店入口重新登录。";
     if (e.message === "ACCOUNT_OPEN") return "这个账号已打开。请先在对应窗口退出登录。";
     if (e.message === "ACCOUNT_CHANGED") return "账号或酒店身份已变化。请重新选择。";
     if (e.message === "PROFILES_UNAVAILABLE")

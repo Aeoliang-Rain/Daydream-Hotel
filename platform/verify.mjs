@@ -283,7 +283,7 @@ async function runSuite() {
   await db.query(
     "insert into traveler(subject,name,operator,creator) values ('alice','旅者',true,true),('bob','Bob',false,false)",
   );
-  const legal = agreement(await verifyLegal({ db, rpc }));
+  let legal = agreement(await verifyLegal({ db, rpc }));
   await readyAccounts(db, false);
   await rpc("me", {}, "admin", 403, "bob");
   await rpc("me", {}, "admin", 403, "alice", keys.traveler);
@@ -778,6 +778,12 @@ async function runSuite() {
     const installed = await rpc("open", download);
     assert.equal(installed.offline.validUntil - installed.offline.verifiedAt, 604800);
     assert.equal(installed.offline.proof.revision, notes.revision);
+    const approved = installed.offline.agreement;
+    assert.equal(approved.account, (await rpc("me", {})).id);
+    assert.equal(approved.snapshot.scope, [identity.dream, identity.digest].join("@"));
+    assert.equal(approved.snapshot.instance, instance);
+    assert.equal(approved.snapshot.digest, installed.offline.issue);
+    assert.equal(approved.state.accepted, true);
     assert.equal(installed.result.requirements.localState, notes.pkg.requirements.localState);
     const periodic = await rpc("check", { ...identity, validationOnly: true });
     assert.equal(
@@ -785,6 +791,8 @@ async function runSuite() {
       0,
     );
     assert.equal(periodic.offline.proof, undefined);
+    assert.equal(periodic.offline.issue, installed.offline.issue);
+    assert.equal(periodic.offline.agreement, undefined);
     const disabled = await rpc(
       "setOfflinePolicy",
       { days: 0, revision: settings.revision },
@@ -914,6 +922,18 @@ async function runSuite() {
         body: JSON.stringify({ command: "me", subject: "bob", legal }),
       });
     assert.equal((await post("login", "", "https://other.invalid")).status, 403);
+    if (pushGateway) {
+      // The disposable fixture republishes hotel terms when a push provider
+      // is added. Require stale consent to fail before testing method policy.
+      const stale = await post("login");
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json()).error, "LEGAL_REVIEW_STALE");
+      const info = await fetch(`${app}/client/info`);
+      assert.equal(info.status, 200);
+      const current = agreement((await info.json()).legal);
+      assert.notEqual(current.issue, legal.issue);
+      legal = current;
+    }
     assert.equal((await post("login?mode=internal")).status, 403);
     await rpc("loginPolicy", {}, "traveler", 403);
     const policy = await rpc("loginPolicy", {}, "admin");
@@ -969,10 +989,34 @@ async function runSuite() {
       });
     }
     const { verifyEditions } = await import("./verify-editions.mjs");
-    await verifyEditions({ db, rpc, builder, instance, app, alice, session, send });
+    // Independent temporary browser for the slow version listener. Do not add
+    // this login to Alice's browser or reuse it in the account-switch tests.
+    const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
+    const parallelLogin = await post("login");
+    const previous = { auth, testSubject };
+    let slowSession;
+    try {
+      auth = new URL((await parallelLogin.json()).authorize).searchParams;
+      testSubject = "bob";
+      const callback = await fetch(
+        `${app}/client/callback?state=${auth.get("state")}&code=synthetic`,
+        { redirect: "manual", headers: { cookie: jar(parallelLogin) } },
+      );
+      assert.equal(callback.status, 303);
+      slowSession = jar(callback);
+    } finally {
+      ({ auth, testSubject } = previous);
+    }
+    const slowActor = await (await post("rpc", slowSession)).json();
+    assert.equal(slowActor.name, "Bob");
+    assert.notEqual(slowActor.id, alice.id);
+    try {
+      await verifyEditions({ db, rpc, builder, instance, app, alice, session, send, slowSession });
+    } finally {
+      assert.equal((await send("logout", slowSession, slowActor.context, {})).status, 200);
+    }
     const { verifyPushStream } = await import("./verify-push.mjs");
     await verifyPushStream({ db, alice, session, send });
-    const jar = (res) => res.headers.getSetCookie()[0].split(";")[0];
     const list = async (sid) => (await send("accounts", sid, "", { action: "list" })).json();
     const paused = await send("accounts", session, alice.context, { action: "add" });
     assert.equal(paused.status, 200);
@@ -1024,7 +1068,14 @@ async function runSuite() {
       target: bobAccount.id,
     });
     assert.equal(removed.status, 200);
-    const lastCookie = jar(removed);
+    assert.equal(removed.headers.get("set-cookie"), null);
+    assert.equal((await removed.json()).context, active.context);
+    const lastCookie = back;
+    assert.equal((await send("rpc", back, active.context, { command: "catalog" })).status, 200);
+    assert.equal((await send("accounts", back, active.context, {
+      action: "switch", target: bobAccount.id,
+    })).status, 409);
+    assert.equal((await list(back)).context, active.context);
     const alone = await list(lastCookie);
     assert.deepEqual(alone.others, []);
     assert.equal((await send("logout", lastCookie, alone.context, {})).status, 200);

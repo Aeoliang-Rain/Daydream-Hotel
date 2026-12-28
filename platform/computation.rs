@@ -481,13 +481,14 @@ impl Running {
     }
 }
 
+// Membership in the registry is also the running flag. Registration and
+// retirement use one critical section; no task lock is taken under it.
 struct RuntimeReaper {
     entries: Vec<std::sync::Weak<Mutex<Running>>>,
-    generation: u64,
-    active: bool,
+    owner: Arc<()>,
 }
 
-type ReaperMap = std::collections::HashMap<tokio::runtime::Id, Arc<Mutex<RuntimeReaper>>>;
+type ReaperMap = std::collections::HashMap<tokio::runtime::Id, RuntimeReaper>;
 
 fn reaper_registry() -> &'static Mutex<ReaperMap> {
     static REAPERS: OnceLock<Mutex<ReaperMap>> = OnceLock::new();
@@ -496,97 +497,86 @@ fn reaper_registry() -> &'static Mutex<ReaperMap> {
 
 struct ReaperGuard {
     runtime_id: tokio::runtime::Id,
-    state: Arc<Mutex<RuntimeReaper>>,
-    generation: u64,
+    owner: Arc<()>,
+}
+
+impl ReaperGuard {
+    fn register(lease: std::sync::Weak<Mutex<Running>>) -> Option<Self> {
+        if lease.strong_count() == 0 {
+            return None;
+        }
+        let runtime_id = tokio::runtime::Handle::current().id();
+        let mut map = reaper_registry().lock().ok()?;
+        if let Some(state) = map.get_mut(&runtime_id) {
+            state
+                .entries
+                .retain(|item| item.strong_count() > 0 && !item.ptr_eq(&lease));
+            state.entries.push(lease);
+            return None;
+        }
+        let owner = Arc::new(());
+        map.insert(
+            runtime_id,
+            RuntimeReaper {
+                owner: owner.clone(),
+                entries: vec![lease],
+            },
+        );
+        Some(Self { runtime_id, owner })
+    }
+
+    fn live(&self) -> Option<Vec<Arc<Mutex<Running>>>> {
+        let mut map = reaper_registry().lock().ok()?;
+        let state = map.get_mut(&self.runtime_id)?;
+        if !Arc::ptr_eq(&self.owner, &state.owner) {
+            return None;
+        }
+        let mut live = Vec::with_capacity(state.entries.len());
+        state.entries.retain(|entry| {
+            if let Some(run) = entry.upgrade() {
+                live.push(run);
+                true
+            } else {
+                false
+            }
+        });
+        if live.is_empty() {
+            map.remove(&self.runtime_id);
+            return None;
+        }
+        Some(live)
+    }
 }
 
 impl Drop for ReaperGuard {
     fn drop(&mut self) {
-        let should_remove = if let Ok(mut inner) = self.state.lock() {
-            if inner.generation == self.generation {
-                inner.active = false;
-            }
-            !inner.active && inner.entries.is_empty()
-        } else {
-            false
-        };
-        if should_remove && let Ok(mut map) = reaper_registry().lock() {
-            if map
+        // Runtime shutdown may drop an unpolled task. Never remove a newer
+        // registration installed since our last empty sweep.
+        if let Ok(mut map) = reaper_registry().lock()
+            && map
                 .get(&self.runtime_id)
-                .is_some_and(|existing| Arc::ptr_eq(existing, &self.state))
-            {
-                map.remove(&self.runtime_id);
-            }
+                .is_some_and(|state| Arc::ptr_eq(&self.owner, &state.owner))
+        {
+            map.remove(&self.runtime_id);
         }
     }
 }
 
 pub(super) fn collect_idle_with_interval(lease: std::sync::Weak<Mutex<Running>>, interval: Duration) {
-    let runtime_id = tokio::runtime::Handle::current().id();
-    let state = {
-        let Ok(mut map) = reaper_registry().lock() else {
-            return;
-        };
-        map.entry(runtime_id)
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(RuntimeReaper {
-                    entries: Vec::new(),
-                    generation: 0,
-                    active: false,
-                }))
-            })
-            .clone()
+    let Some(guard) = ReaperGuard::register(lease) else {
+        return;
     };
-    let spawn_gen = {
-        let Ok(mut inner) = state.lock() else {
-            return;
-        };
-        inner.entries.retain(|w| w.strong_count() > 0);
-        if lease.strong_count() > 0 {
-            inner.entries.push(lease);
-        }
-        if inner.active || inner.entries.is_empty() {
-            None
-        } else {
-            inner.active = true;
-            inner.generation = inner.generation.wrapping_add(1);
-            Some(inner.generation)
-        }
-    };
-    if let Some(generation) = spawn_gen {
-        tokio::spawn(async move {
-            let _guard = ReaperGuard {
-                runtime_id,
-                state: state.clone(),
-                generation,
-            };
-            loop {
-                tokio::time::sleep(interval).await;
-                let live: Vec<Arc<Mutex<Running>>> = {
-                    let Ok(mut inner) = state.lock() else {
-                        break;
-                    };
-                    let mut upgraded = Vec::with_capacity(inner.entries.len());
-                    inner.entries.retain(|w| match w.upgrade() {
-                        Some(run) => {
-                            upgraded.push(run);
-                            true
-                        }
-                        None => false,
-                    });
-                    if inner.entries.is_empty() {
-                        break;
-                    }
-                    upgraded
-                };
-                for run in live {
-                    if let Ok(mut guard) = run.try_lock() {
-                        guard.tasks.expire();
-                    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let Some(live) = guard.live() else { break };
+            for run in live {
+                if let Ok(mut active) = run.try_lock() {
+                    active.tasks.expire();
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 /// Registers a running dream with the per-runtime shared idle-task reaper.
@@ -598,17 +588,14 @@ pub(super) fn collect_idle(lease: std::sync::Weak<Mutex<Running>>) {
 #[cfg(test)]
 pub(super) fn current_runtime_reaper_stats() -> (bool, usize) {
     let runtime_id = tokio::runtime::Handle::current().id();
-    let state = reaper_registry()
+    reaper_registry()
         .lock()
         .ok()
-        .and_then(|map| map.get(&runtime_id).cloned());
-    match state {
-        Some(st) => st
-            .lock()
-            .map(|inner| (inner.active, inner.entries.len()))
-            .unwrap_or((false, 0)),
-        None => (false, 0),
-    }
+        .and_then(|map| {
+            map.get(&runtime_id)
+                .map(|state| (true, state.entries.len()))
+        })
+        .unwrap_or((false, 0))
 }
 
 #[cfg(windows)]
@@ -652,6 +639,37 @@ mod tests {
         assert!(probe.get("input").is_none() && probe.get("operation").is_none());
         runs.call(body).await
     }
+    #[tokio::test]
+    async fn registering_during_reaper_exit_preserves_exactly_one_successor() {
+        let radio: Value =
+            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+        let create = || {
+            let ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
+            Arc::new(Mutex::new(
+                Running::create(radio.clone(), &ctx, None).unwrap(),
+            ))
+        };
+        let first = create();
+        let guard = ReaperGuard::register(Arc::downgrade(&first)).unwrap();
+        let second = create();
+        drop(first);
+        // Registration wins the race with the final sweep.
+        assert!(ReaperGuard::register(Arc::downgrade(&second)).is_none());
+        assert_eq!(guard.live().unwrap().len(), 1);
+        drop(second);
+        assert!(guard.live().is_none());
+        // The empty sweep wins. A new owner registers before the old task drops.
+        let next = create();
+        let successor = ReaperGuard::register(Arc::downgrade(&next)).unwrap();
+        drop(guard);
+        assert!(ReaperGuard::register(Arc::downgrade(&next)).is_none());
+        assert_eq!(current_runtime_reaper_stats(), (true, 1));
+        assert!(Arc::ptr_eq(&successor.live().unwrap()[0], &next));
+        drop(next);
+        assert!(successor.live().is_none());
+        assert_eq!(current_runtime_reaper_stats(), (false, 0));
+    }
+
     #[tokio::test]
     async fn signed_service_reply_is_consumed_once_by_the_requesting_module() {
         let r = Sessions::default();

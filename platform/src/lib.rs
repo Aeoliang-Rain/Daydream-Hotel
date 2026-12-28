@@ -163,45 +163,87 @@ pub(crate) fn client_ip(peer: Option<PeerAddr>, h: &HeaderMap) -> IpAddr {
     peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
+const RATE_KEYS: usize = 4096;
+const RATE_FALLBACK: usize = 256;
+
+struct RateState {
+    exact: HashMap<u64, (Instant, u32)>,
+    // A full table must not close admission to every new caller. Share a fixed
+    // overflow budget, without evicting active counters or scanning per request.
+    overflow: Box<[(Instant, u32)]>,
+    total: (Instant, u32),
+    swept: Instant,
+}
+
 pub(crate) struct RateLimiter {
     limit: u32,
     window: Duration,
-    entries: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    state: Mutex<RateState>,
 }
 impl RateLimiter {
     pub(crate) fn new(limit: u32, window: Duration) -> Self {
+        let now = Instant::now();
         Self {
             limit,
             window,
-            entries: Mutex::default(),
+            state: Mutex::new(RateState {
+                exact: HashMap::new(),
+                overflow: vec![(now, 0); RATE_FALLBACK].into_boxed_slice(),
+                total: (now, 0),
+                swept: now,
+            }),
         }
     }
+
     pub(crate) fn allow(&self, ip: IpAddr) -> bool {
-        let Ok(mut map) = self.entries.lock() else {
+        self.admit((0u8, ip), Instant::now())
+    }
+
+    // Only for a server-resolved login owner, never a request-supplied name.
+    pub(crate) fn allow_owner(&self, account: &str) -> bool {
+        self.admit((1u8, account), Instant::now())
+    }
+
+    fn admit(&self, key: impl std::hash::Hash, now: Instant) -> bool {
+        use std::hash::BuildHasher;
+        let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        let now = Instant::now();
-        if map.len() >= 4096 {
-            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
-            if map.len() >= 4096 {
-                return false;
-            }
+        if now.duration_since(state.total.0) >= self.window {
+            state.total = (now, 0);
         }
-        let entry = map.entry(ip).or_insert((now, 0));
+        if state.total.1 >= self.limit.saturating_mul(RATE_KEYS as u32) {
+            return false;
+        }
+        if state.exact.len() >= RATE_KEYS && now.duration_since(state.swept) >= self.window / 8 {
+            state
+                .exact
+                .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            state.swept = now;
+        }
+        let hash = state.exact.hasher().hash_one(key);
+        let entry = if state.exact.len() < RATE_KEYS || state.exact.contains_key(&hash) {
+            state.exact.entry(hash).or_insert((now, 0))
+        } else {
+            &mut state.overflow[hash as usize % RATE_FALLBACK]
+        };
         if now.duration_since(entry.0) >= self.window {
-            *entry = (now, 1);
-            return true;
+            *entry = (now, 0);
         }
         if entry.1 >= self.limit {
             return false;
         }
         entry.1 += 1;
+        state.total.1 += 1;
         true
     }
     pub(crate) fn prune(&self) {
-        if let Ok(mut map) = self.entries.lock() {
+        if let Ok(mut state) = self.state.lock() {
             let now = Instant::now();
-            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            state
+                .exact
+                .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            state.swept = now;
         }
     }
 }
@@ -306,6 +348,77 @@ mod rate_limit_tests {
 
         let remote_peer = Some(PeerAddr("192.0.2.7:5000".parse().unwrap()));
         assert_eq!(client_ip(remote_peer, &h), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
+    #[test]
+    fn saturated_limits_keep_active_quotas_and_admit_new_callers() {
+        let limiter = RateLimiter::new(3, Duration::from_secs(60));
+        let start = Instant::now();
+        for key in 0..RATE_KEYS {
+            assert!(limiter.admit(key, start));
+        }
+        for key in [0usize, RATE_KEYS] {
+            let spent = usize::from(key == 0);
+            for _ in spent..3 {
+                assert!(limiter.admit(key, start));
+            }
+            assert!(!limiter.admit(key, start));
+        }
+        assert_eq!(limiter.state.lock().unwrap().exact.len(), RATE_KEYS);
+        assert!(limiter.admit(RATE_KEYS, start + Duration::from_secs(61)));
+        assert_eq!(limiter.state.lock().unwrap().exact.len(), 1);
+    }
+    #[test]
+    fn trusted_login_owners_have_independent_limits() {
+        let limiter = RateLimiter::new(1, Duration::from_secs(60));
+        assert!(limiter.allow_owner("one"));
+        assert!(!limiter.allow_owner("one"));
+        assert!(limiter.allow_owner("two"));
+        assert!(limiter.allow(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+    #[test]
+    fn shared_network_owners_enter_concurrently_and_recover_next_window() {
+        let owners = ["alice", "bob", "carol", "dave"];
+        let network: IpAddr = "192.0.2.8".parse().unwrap();
+        let window = Duration::from_secs(60);
+        let limiter = RateLimiter::new(owners.len() as u32, window);
+        let ready = std::sync::Barrier::new(owners.len());
+
+        let outcomes = std::thread::scope(|scope| {
+            let mut calls = Vec::new();
+            for owner in owners {
+                let ready = &ready;
+                let limiter = &limiter;
+                calls.push(scope.spawn(move || {
+                    ready.wait();
+                    let start = Instant::now();
+                    let allowed = limiter.allow(network) && limiter.allow_owner(owner);
+                    (allowed, start.elapsed())
+                }));
+            }
+            calls
+                .into_iter()
+                .map(|call| call.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let refused = outcomes.iter().filter(|(allowed, _)| !allowed).count();
+        let longest = outcomes.iter().map(|(_, elapsed)| elapsed).max().unwrap();
+        eprintln!(
+            "shared network: {} owners, {refused} refused, max local admission {longest:?}",
+            owners.len()
+        );
+        assert_eq!(refused, 0);
+        assert!(!limiter.allow(network));
+        assert!(limiter.allow_owner(owners[0]));
+
+        // Advance the test clock without holding a real connection open.
+        let next = Instant::now() + window;
+        for owner in owners {
+            assert!(limiter.admit((0u8, network), next));
+            assert!(limiter.admit((1u8, owner), next));
+        }
+        let state = limiter.state.lock().unwrap();
+        assert_eq!(state.exact.len(), owners.len() + 1);
+        assert_eq!(state.total.1, (owners.len() * 2) as u32);
     }
     #[test]
     fn rate_limiter_enforces_per_ip_window() {

@@ -22,6 +22,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
+import { verifyHealthyPoint } from "../check-files.mjs";
 import { readyAccounts } from "../verify-legal.mjs";
 import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
 import { testPort } from "./test-port.mjs";
@@ -161,15 +162,18 @@ const using = async (baseUrl, name, empty) => {
         "functions/schema.sql",
         "legal/schema.sql",
         "privacy/schema.sql",
+        "mls/schema.sql",
         "vault/schema.sql",
         "recovery/schema.sql",
         "studio_data/schema.sql",
       ]) {
         await db.query(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"));
       }
+      // Only the new isolated template is seed-free. Clear the epoch last:
+      // push_channel statement triggers advance it even on an empty DELETE.
       if (empty)
         await db.query(
-          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy; DELETE FROM push_channel",
+          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy; DELETE FROM push_channel; DELETE FROM legal_receiver_epoch",
         );
     } else if (services) {
       await tables(db, scope, empty);
@@ -206,6 +210,11 @@ function fixtures() {
   return builder;
 }
 const enrolled = uuid();
+const departed = uuid();
+const revokedAfterBackup = uuid();
+const group = uuid();
+const outstandingJob = uuid();
+const completedJob = uuid();
 async function addIdentity(db, id) {
   await db.query(
     "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'trusted')",
@@ -372,6 +381,29 @@ async function seed(db, store, builder) {
     "INSERT INTO cloud_object(dream,resource,kind,object_id,declaration,revision,encrypted) VALUES($1,'legacyDiary','database',$2,$3,1,false)",
     [dream, objectId, { purpose: "旅行回顾", contents: ["日记正文"], revision: 1 }],
   );
+  // Control records only. No production device material is needed for migration.
+  await db.query(
+    "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'revoked')",
+    [departed, actor, randomBytes(32), randomBytes(32)],
+  );
+  await db.query("INSERT INTO mls_group(id,dream_id,owner_id,epoch,tree_hash) VALUES($1,$2,$3,2,$4)",
+    [group, dream, actor, hash(group)]);
+  await db.query(
+    "INSERT INTO mls_group_member(group_id,traveler_id,device_id,joined_epoch,removed_epoch) VALUES($1,$2,$3,0,NULL),($1,$2,$4,0,2)",
+    [group, actor, enrolled, departed],
+  );
+  await db.query(
+    "INSERT INTO mls_key_package(instance_id,traveler_id,device_id,dream_id,ciphersuite,package_bytes,digest) VALUES($1,$2,$3,$4,1,$5,$6)",
+    [instance, actor, enrolled, dream, randomBytes(64), hash(uuid())],
+  );
+  await db.query(
+    "INSERT INTO sync_object_key(actor,object_id,key_version,nonce_b64,wrapped_b64) VALUES($1,$2,2,$3,$4)",
+    [actor, objectId, randomBytes(12).toString("base64"), randomBytes(48).toString("base64")],
+  );
+  await db.query(
+    "INSERT INTO verify_job(id,point,status) VALUES($1,gen_random_uuid(),'running'),($2,gen_random_uuid(),'completed')",
+    [outstandingJob, completedJob],
+  );
   await db.query(
     "INSERT INTO managed_subscription(actor,dream,scope,generation,known,private_run,private_object) VALUES($1,$2,$3,1,'{}',$4,$5)",
     [actor, dream, hash(uuid()), run, objectId],
@@ -468,6 +500,61 @@ async function seed(db, store, builder) {
     }
   }
   return [original, thumb];
+}
+
+// Capture the original trust roster before exercising the ordinary device
+// state transition. Only device_identity is changed in the guarded input;
+// the secure_revision update is performed by the real roster trigger.
+async function backupBeforeRevocation(src, backup) {
+  await addIdentity(src.hotel, revokedAfterBackup);
+  assert.equal(await trustCounter(src.hotel), "2");
+  const path = join(work, "before-revocation");
+  approve("backup");
+  save(config, { ...backup, package: path });
+  const saved = run("backup", src.env);
+  const changed = await src.hotel.query(
+    "UPDATE device_identity SET state='revoked',changed=now() WHERE traveler_id=$1 AND id=$2 AND state='trusted'",
+    [actor, revokedAfterBackup],
+  );
+  assert.equal(changed.rowCount, 1);
+  assert.equal(await trustCounter(src.hotel), "3");
+  return { path, id: saved.package };
+}
+
+function checkRestoreReceipt(generation, summary, error = null) {
+  const receipt = read(join(work, `${generation}.receipt`));
+  assert.equal(receipt.generation, generation);
+  assert.equal(receipt.operator, actor);
+  assert.equal(receipt.scope, "restore");
+  assert.equal(receipt.success, error === null);
+  assert.equal(receipt.error, error);
+  assert.deepEqual(receipt.summary, summary);
+}
+
+// Hash the small synthetic fixture once all standby writers have stopped.
+// Compare row contents as well as counts without printing application data.
+async function targetDigests(dest, marker, objects) {
+  const result = {};
+  for (const table of [
+    "hotel_instance", "traveler", "device_identity", "mls_group_member", "sync_object_key",
+    "checkpoint", "checkpoint_mirror", "verify_job", "journal", "attachment", "event_log",
+    "connector_charge", "function_receipt",
+  ]) {
+    const { rows } = await dest.hotel.query(
+      `SELECT row_to_json(t)::text AS item FROM ${table} t ORDER BY 1`,
+    );
+    result[table] = hash(JSON.stringify(rows));
+  }
+  const identity = services ? "users" : "people";
+  const { rows } = await dest.rauthy.query(
+    `SELECT row_to_json(t)::text AS item FROM ${identity} t ORDER BY 1`,
+  );
+  result.identity = hash(JSON.stringify(rows));
+  result.marker = hash(readFileSync(marker));
+  result.objects = objects.map((o) =>
+    hash(readFileSync(join(dest.env.FILE_ROOT, o.key.slice(0, 2), o.key))),
+  );
+  return result;
 }
 
 async function pressure(src, backup, blob) {
@@ -810,8 +897,9 @@ async function takeover(dest, builder, oldPoints) {
       BUILDER_PUBLIC_KEY: builder.export({ format: "jwk" }).x,
     },
   });
-  const call = async (command, data = {}) => {
+  const call = async (command, data = {}, signal = undefined) => {
     const r = await fetch(`http://${bind}/v2`, {
+      signal,
       method: "POST",
       headers: { "content-type": "application/json", "x-hotel-key": adminKey },
       body: JSON.stringify({
@@ -851,7 +939,7 @@ async function takeover(dest, builder, oldPoints) {
       device: false,
     });
     for (const point of oldPoints) {
-      const result = await call("verifyPoint", { point });
+      const result = await verifyHealthyPoint(call, point);
       assert.equal(result.valid, true);
       assert.equal(result.repairs, 0);
     }
@@ -882,7 +970,7 @@ async function takeover(dest, builder, oldPoints) {
         confirm: before.plan,
       });
       assert.equal(restored.count, 1);
-      assert.equal((await call("verifyPoint", { point: restored.guard })).valid, true);
+      assert.equal((await verifyHealthyPoint(call, restored.guard)).valid, true);
       assert.equal((await call("inspect", request)).changes, 0);
     }
     await verifyBilling(dest.hotel);
@@ -954,8 +1042,9 @@ try {
   run("backup", src.env, "TRANSFER_DISABLED");
   approve("backup", { actor: uuid() });
   run("backup", src.env, "OPERATOR_REQUIRED");
-  approve("backup");
+  const older = await backupBeforeRevocation(src, backup);
   const exported = await pressure(src, backup, thumb);
+  assert.notEqual(older.id, exported.package);
   assert.equal(exported.checkpoints, 5);
   assert(exported.freezeMs < 30000);
   console.log(
@@ -1061,6 +1150,15 @@ try {
   await src.hotel.query("UPDATE traveler SET trust_revision=trust_revision-1");
   approve("witness");
   const restriction = run("witness", src.env);
+  // Capture a newer membership witness after a normal departure. The earlier
+  // archive must be rejected even when the traveler itself is still enabled.
+  const membershipWitness = join(work, "membership-stale.json");
+  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=2 WHERE device_id=$1", [enrolled]);
+  approve("witness");
+  save(config, { ...read(config), package: membershipWitness });
+  const membershipApproval = run("witness", src.env);
+  // Restore the original isolated fixture for the remaining independent tests.
+  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=NULL WHERE device_id=$1", [enrolled]);
   const policyWitness = join(work, "policy-stale.json");
   await src.hotel.query("UPDATE function_policy SET revision=revision+1");
   approve("witness");
@@ -1092,11 +1190,24 @@ try {
     target,
     restrictionsHash: restriction.receiptSha256,
   };
+  const rejected = approve("restore", { ...approval, package: older.id });
+  save(config, { ...restore, package: older.path });
+  run("restore", dest.env, "RESTRICTIONS_CHANGED");
+  checkRestoreReceipt(rejected.generation, null, "RESTRICTIONS_CHANGED");
+  assert.equal((await dest.hotel.query("SELECT 1 FROM device_identity")).rowCount, 0);
+  assert.equal((await dest.hotel.query("SELECT 1 FROM hotel_instance")).rowCount, 0);
+  assert(!existsSync(quarantine));
+  console.log("Post-backup device revocation: stale roster refused, target empty, receipt matched");
   approve("restore", { ...approval, restrictionsHash: staleApproval.receiptSha256 });
   save(config, { ...restore, witness: stale });
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
   assert(!existsSync(quarantine));
   console.log("Valid but mismatched restriction proof blocked before any target file");
+  approve("restore", { ...approval, restrictionsHash: membershipApproval.receiptSha256 });
+  save(config, { ...restore, witness: membershipWitness });
+  run("restore", dest.env, "RESTRICTIONS_CHANGED");
+  assert(!existsSync(quarantine));
+  console.log("Membership departure alone blocks a stale transfer");
   approve("restore", { ...approval, restrictionsHash: policyApproval.receiptSha256 });
   save(config, { ...restore, witness: policyWitness });
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
@@ -1168,7 +1279,34 @@ try {
     package: join(work, "staged"),
   });
   assert.equal(restored.quarantined, true);
-  assert.equal(await trustCounter(dest.hotel), "1");
+  const marker = join(quarantine, "RESTORED-QUARANTINED.json");
+  assert.equal(restored.package, exported.package);
+  assert.equal(restored.target, target);
+  assert.equal(restored.instance, instance);
+  assert.deepEqual(read(marker), restored);
+  checkRestoreReceipt(restored.migration, restored);
+  assert.equal(await trustCounter(dest.hotel), "3");
+  assert.deepEqual(
+    (await dest.hotel.query(
+      "SELECT state FROM device_identity WHERE id=$1 AND traveler_id=$2",
+      [revokedAfterBackup, actor],
+    )).rows,
+    [{ state: "revoked" }],
+  );
+  console.log("Fresh roster, revoked device, package, quarantine and restore receipt matched");
+  assert.deepEqual(
+    (await dest.hotel.query(
+      "SELECT m.device_id FROM mls_group_member m JOIN mls_group g ON m.group_id=g.id JOIN device_identity d ON d.id=m.device_id CROSS JOIN hotel_instance h WHERE m.group_id=$1 AND g.data_epoch=h.epoch AND d.state='trusted' AND m.removed_epoch IS NULL",
+      [group],
+    )).rows,
+    [{ device_id: enrolled }],
+  );
+  assert.equal((await dest.hotel.query("SELECT 1 FROM device_identity WHERE id=$1 AND state='revoked'", [departed])).rowCount, 1);
+  assert.equal((await dest.hotel.query("SELECT 1 FROM mls_key_package")).rowCount, 0);
+  assert.deepEqual((await dest.hotel.query("SELECT key_version,revoked_at IS NOT NULL AS retired FROM sync_object_key")).rows, [{ key_version: "2", retired: true }]);
+  assert.equal((await dest.hotel.query("SELECT 1 FROM verify_job WHERE id=$1 AND status='cancelled' AND finished IS NOT NULL", [outstandingJob])).rowCount, 1);
+  assert.equal((await dest.hotel.query("SELECT 1 FROM verify_job WHERE id=$1 AND status='completed'", [completedJob])).rowCount, 1);
+  console.log("Current membership, retired sync key, cancelled work and one-shot exclusion OK");
   assert.equal(
     (
       await dest.hotel.query(
@@ -1181,7 +1319,7 @@ try {
   await dest.hotel.query("BEGIN");
   try {
     await addIdentity(dest.hotel, uuid());
-    assert.equal(await trustCounter(dest.hotel), "2");
+    assert.equal(await trustCounter(dest.hotel), "4");
     console.log("Trusted device imported once, new enrollment still advances membership");
   } finally {
     await dest.hotel.query("ROLLBACK");
@@ -1242,16 +1380,22 @@ try {
   assert.equal((await dest.rauthy.query("SELECT * FROM sessions")).rowCount, 0);
   if (services) await verifyProfiles(work, dest, quarantine);
   else assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);
-  assert(existsSync(join(quarantine, "RESTORED-QUARANTINED.json")));
+  assert(existsSync(marker));
   if (process.env.TRANSFER_TEST_HOTEL)
     await takeover(
       dest,
       builder,
       (await dest.hotel.query("SELECT id FROM checkpoint ORDER BY captured")).rows.map((r) => r.id),
     );
-  approve("restore", approval);
-  save(config, { ...restore, assets: join(work, "retry") });
+  const beforeRetry = await targetDigests(dest, marker, [original, thumb]);
+  const retry = join(work, "retry");
+  const denied = approve("restore", approval);
+  save(config, { ...restore, assets: retry });
   run("restore", dest.env, "TARGET_DATABASE_NOT_EMPTY");
+  checkRestoreReceipt(denied.generation, null, "TARGET_DATABASE_NOT_EMPTY");
+  assert(!existsSync(retry));
+  assert.deepEqual(await targetDigests(dest, marker, [original, thumb]), beforeRetry);
+  console.log("Nonempty rejection: tables, identity, files, quarantine unchanged, receipt matched");
   console.log(
     "Source disabled, isolated restore, payload, thumbnail, seals, ephemeral exclusion and nonempty refusal OK",
   );

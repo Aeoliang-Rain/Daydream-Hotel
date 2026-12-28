@@ -7,6 +7,7 @@ import { native, post, rpc, windowsClient } from "./connection";
 
 type Method = "internal" | "external";
 type Waiting = {
+  loginAttempt?: string;
   mode: Method;
   link?: string;
   startedAt: number;
@@ -75,6 +76,24 @@ export function LoginMethods({
   const [pairing, select] = useState<string>();
   const [error, fail] = useState("");
   const manualCheckRef = useRef<AbortController | null>(null);
+  const currentAttempt = useRef<string | undefined>(undefined);
+  const terminal = useCallback((e: unknown) => {
+    if (!(e instanceof Error)) return false;
+    const message =
+      e.message === "LOGIN_CANCELLED"
+        ? "已取消本次确认，可以重新登录。"
+        : e.message === "LOGIN_EXPIRED"
+          ? "本次认证已超时，请重新登录。"
+          : e.message === "LOGIN_SUPERSEDED"
+            ? "本次认证已结束，请核对当前账号。"
+            : "";
+    if (!message) return false;
+    set(undefined);
+    setRemainingSec(undefined);
+    setWaitNote("");
+    fail(message);
+    return true;
+  }, []);
   const mountedRef = useRef(true);
 
   const abortManualCheck = useCallback(() => {
@@ -107,7 +126,10 @@ export function LoginMethods({
       wait(true);
       try {
         if (native) {
-          const res = await post("logout", { cancelPending: true });
+          const res = await post("logout", {
+            cancelPending: true,
+            ...(currentAttempt.current && { loginAttempt: currentAttempt.current }),
+          });
           if (onCancelLogin && !res?.cancelled) await onCancelLogin();
         } else {
           await post("logout");
@@ -115,16 +137,41 @@ export function LoginMethods({
         }
         if (nextError) fail(nextError);
         return true;
-      } catch {
+      } catch (e) {
+        if (e instanceof Error && e.message === "LOGIN_COMPLETED") {
+          try {
+            const me = await rpc<Account>("me", { loginAttempt: currentAttempt.current });
+            if (mountedRef.current) onChange(me);
+          } catch {
+            fail("登录状态已变更，请返回账号列表核对。");
+          }
+          return false;
+        }
+        if (terminal(e)) return false;
         fail("暂时无法撤销本次请求或恢复酒店连接，请关闭认证窗口后点击重新连接。");
         return false;
       } finally {
         wait(false);
       }
     },
-    [onCancelLogin, abortManualCheck],
+    [onCancelLogin, abortManualCheck, terminal, onChange],
   );
 
+  const [closedAttempt, closed] = useState<string>();
+  useEffect(() => {
+    if (!native) return;
+    function onEnd(event: Event) {
+      if (event instanceof CustomEvent && typeof event.detail === "string") closed(event.detail);
+    }
+    window.addEventListener("hotel-login-ended", onEnd);
+    return () => window.removeEventListener("hotel-login-ended", onEnd);
+  }, []);
+  useEffect(() => {
+    if (closedAttempt && progress?.loginAttempt === closedAttempt) {
+      closed(undefined);
+      void cancelLogin("认证窗口已关闭，本次登录未完成。请核对连接后重试。");
+    }
+  }, [closedAttempt, progress, cancelLogin]);
   async function disconnect() {
     abortManualCheck();
     set(undefined);
@@ -147,13 +194,14 @@ export function LoginMethods({
     if (!progress) return;
     const active = new AbortController();
     const deadline = progress.loginExpiresAt;
+    const query = progress.loginAttempt ? { loginAttempt: progress.loginAttempt } : {};
     let timer: number;
     async function check() {
       try {
-        const a = await rpc<Account>("me", {}, active.signal);
+        const a = await rpc<Account>("me", query, active.signal);
         if (!active.signal.aborted) onChange(a);
       } catch (e) {
-        if (active.signal.aborted) return;
+        if (active.signal.aborted || terminal(e)) return;
         if (
           e instanceof Error &&
           ["ACCOUNT_CHANGED", "ACCOUNT_OPEN", "PROFILES_UNAVAILABLE", "PROFILE_LIMIT"].includes(
@@ -182,7 +230,7 @@ export function LoginMethods({
       active.abort();
       clearTimeout(timer);
     };
-  }, [progress, onChange, cancelLogin]);
+  }, [progress, onChange, cancelLogin, terminal]);
 
   useEffect(() => {
     if (!progress) {
@@ -216,12 +264,15 @@ export function LoginMethods({
     setLastMode(mode);
     wait(true);
     select(undefined);
+    currentAttempt.current = undefined;
     try {
       const response = await post(native ? "login" : `login?mode=${mode}`, {
         mode,
         pairing,
         legal,
       });
+      currentAttempt.current =
+        typeof response.loginAttempt === "string" ? response.loginAttempt : undefined;
       if (response.mode !== mode) throw Error("METHOD");
       const nowMs = Date.now();
       const ticketExpiresAt = parseDeadline(response.ticketExpiresAt, nowMs);
@@ -239,6 +290,7 @@ export function LoginMethods({
             typeof response.authorize === "string" && response.authorize.startsWith("https://")
               ? response.authorize
               : undefined,
+          loginAttempt: currentAttempt.current,
           startedAt: nowMs,
           ticketExpiresAt,
           loginExpiresAt,
@@ -258,13 +310,17 @@ export function LoginMethods({
       set({
         mode,
         link: url.href,
+        loginAttempt: currentAttempt.current,
         startedAt: nowMs,
         ticketExpiresAt,
         loginExpiresAt,
       });
     } catch (e) {
       if (native) {
-        const res = await post("logout", { cancelPending: true }).catch(() => null);
+        const res = await post("logout", {
+          cancelPending: true,
+          ...(currentAttempt.current && { loginAttempt: currentAttempt.current }),
+        }).catch(() => null);
         if (onCancelLogin && !res?.cancelled) await onCancelLogin().catch(() => {});
       } else {
         await post("logout").catch(() => {});
@@ -336,7 +392,11 @@ export function LoginMethods({
               setChecking(true);
               setWaitNote("");
               try {
-                const me = await rpc<Account>("me", {}, controller.signal);
+                const me = await rpc<Account>(
+                  "me",
+                  progress.loginAttempt ? { loginAttempt: progress.loginAttempt } : {},
+                  controller.signal,
+                );
                 if (controller.signal.aborted || !mountedRef.current) return;
                 if (me?.id) {
                   set(undefined);
@@ -344,8 +404,8 @@ export function LoginMethods({
                 } else {
                   setWaitNote("尚未收到登录结果，请先在认证窗口完成确认。");
                 }
-              } catch {
-                if (controller.signal.aborted || !mountedRef.current) return;
+              } catch (e) {
+                if (controller.signal.aborted || !mountedRef.current || terminal(e)) return;
                 setWaitNote("尚未完成认证或暂无法核验，请稍后重试。");
               } finally {
                 if (manualCheckRef.current === controller) {
@@ -398,8 +458,8 @@ export function LoginMethods({
         <output>酒店尚未发布条款，仅管理员可以登录配置。</output>
       ) : (
         <output className="stack panel legalPendingCard">
-          <strong>此酒店尚未完成条款初始化</strong>
-          <p>此酒店尚未完成条款初始化，请联系管理员先发布酒店条款后再试。</p>
+          <strong>酒店暂未开放</strong>
+          <p>请联系管理员发布酒店使用条款，然后重新连接。</p>
         </output>
       )}
       {!available.length && <p role="alert">酒店没有提供此设备可用的认证方式。</p>}

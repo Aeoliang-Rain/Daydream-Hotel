@@ -6,7 +6,10 @@ use ::windows::{
     },
     Win32::{
         Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_TIMEOUT, WPARAM},
-        Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        Graphics::Dwm::{
+            DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR,
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+        },
         System::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
@@ -105,6 +108,49 @@ pub(crate) fn system_prefers_dark() -> bool {
     status.is_ok() && value == 0
 }
 
+fn high_contrast() -> Option<bool> {
+    use ::windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    let mut state = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the system writes exactly one sized HIGHCONTRASTW to our stack.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            state.cbSize,
+            Some((&mut state as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+        )
+    }
+    .ok()?;
+    Some(state.dwFlags.contains(HCF_HIGHCONTRASTON))
+}
+
+fn caption_colors(dark: bool, contrast: Option<bool>) -> (u32, u32) {
+    // DWM uses COLORREF, in 0x00bbggrr order. Let Windows own both colors
+    // in contrast mode or when its accessibility settings are unavailable.
+    if contrast != Some(false) {
+        (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT)
+    } else if dark {
+        (0x00202020, 0x00ffffff)
+    } else {
+        (0x00f3f3f3, 0x001a1a1a)
+    }
+}
+
+#[test]
+fn caption_pair_follows_tone_without_overriding_system_contrast() {
+    let system = (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT);
+    for dark in [false, true] {
+        assert_eq!(caption_colors(dark, Some(true)), system);
+        assert_eq!(caption_colors(dark, None), system);
+        let (background, text) = caption_colors(dark, Some(false));
+        assert_eq!(background < text, dark);
+        assert!((background & 255).abs_diff(text & 255) > 200);
+    }
+}
+
 pub(crate) fn apply_titlebar_theme(port: u16, dark: bool) -> bool {
     let Some(owner) = registered(port) else {
         return false;
@@ -119,6 +165,7 @@ pub(crate) fn apply_titlebar_theme(port: u16, dark: bool) -> bool {
     struct Ctx {
         pid: u32,
         dark: BOOL,
+        colors: (u32, u32),
         applied: bool,
     }
     unsafe extern "system" fn visit(h: HWND, param: LPARAM) -> BOOL {
@@ -130,20 +177,39 @@ pub(crate) fn apply_titlebar_theme(port: u16, dark: bool) -> bool {
                 && owner_pid == ctx.pid
                 && IsWindowVisible(h).as_bool()
             {
-                let _ = DwmSetWindowAttribute(
+                let immersive = DwmSetWindowAttribute(
                     h,
                     DWMWA_USE_IMMERSIVE_DARK_MODE,
                     (&ctx.dark as *const BOOL).cast(),
                     size_of::<BOOL>() as u32,
-                );
-                ctx.applied = true;
+                )
+                .is_ok();
+                let set = |attribute, color: u32| {
+                    DwmSetWindowAttribute(
+                        h,
+                        attribute,
+                        (&color as *const u32).cast(),
+                        size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                };
+                let caption = set(DWMWA_CAPTION_COLOR, ctx.colors.0);
+                let text = set(DWMWA_TEXT_COLOR, ctx.colors.1);
+                if caption != text {
+                    // A partially supported pair must not reduce contrast.
+                    set(DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT);
+                    set(DWMWA_TEXT_COLOR, DWMWA_COLOR_DEFAULT);
+                }
+                ctx.applied |= immersive || (caption && text);
             }
         }
         BOOL(1)
     }
+    let contrast = high_contrast();
     let mut ctx = Ctx {
         pid: owner.pid,
-        dark: BOOL::from(dark),
+        dark: BOOL::from(dark && contrast == Some(false)),
+        colors: caption_colors(dark, contrast),
         applied: false,
     };
     // SAFETY: `ctx` outlives synchronous `EnumWindows`.

@@ -45,12 +45,19 @@ export function NativeEntry({
   useEffect(() => {
     let live = true;
     const resume = async () => {
-      const target = await initialAccount();
+      let target = await initialAccount();
       if (!live || target === "new") return;
       if (target === "live") {
-        const me = await rpc<Account>("me");
-        if (live) onChange(me);
-        return;
+        try {
+          const me = await rpc<Account>("me");
+          if (live) onChange(me);
+          return;
+        } catch (error) {
+          if (!(error instanceof Error && error.message === "SIGNED_OUT")) throw error;
+          target = await initialAccount();
+          if (!live || target === "new" || target === "live") throw error;
+          fail("上次登录已过期，请重新验证此账号。");
+        }
       }
       if (target === "manager") {
         show(true);
@@ -59,7 +66,12 @@ export function NativeEntry({
       const action = target === "restore" ? "restore" : "select";
       const r = await post("accounts", { action, target });
       if (!live || !r.entry) return;
-      savedTarget.current = { kind: "account", action, target };
+      // The default can change while we are checking the restored profile.
+      const chosen =
+        typeof r.profile === "string" && r.profile
+          ? { action: "select" as const, target: r.profile }
+          : ({ action, target } as const);
+      savedTarget.current = { kind: "account", ...chosen };
       edit(r.entry);
       if (r.signed) {
         try {
@@ -68,7 +80,7 @@ export function NativeEntry({
           return;
         } catch (e) {
           if (!(e instanceof Error) || e.message !== "SIGNED_OUT") throw e;
-          const again = await post("accounts", { action, target });
+          const again = await post("accounts", chosen);
           if (!live || !again.entry) return;
           fail("上次登录已过期，请重新验证。");
           receive(again.legal);

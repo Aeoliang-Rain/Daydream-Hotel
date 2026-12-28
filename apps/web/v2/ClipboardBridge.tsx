@@ -121,7 +121,8 @@ export function useClipboard(title: string) {
                     onPaste={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (!e.nativeEvent.isTrusted || !pending.active()) return;
+                      if (!e.nativeEvent.isTrusted || !pending.active() || ref.current !== pending)
+                        return;
                       try {
                         finish(pending, pasted(e.clipboardData, pending.format, pending.maximum));
                       } catch (err) {
@@ -228,6 +229,7 @@ export function clipboardBridge(
   foreground: () => boolean,
   data: { read: (input: Record<string, unknown>) => Promise<unknown> },
   probe: Probe = rpc,
+  installed = false,
 ) {
   const references = new References();
   let revision: string | undefined;
@@ -260,7 +262,8 @@ export function clipboardBridge(
         throw Error("UNDECLARED_OPERATION");
       if (!gesture) throw Error("FOREGROUND_REQUIRED");
       let pinned: string | undefined;
-      let automaticWrite = false;
+      // Each step can withdraw a device preset, never opt this request into it.
+      let automaticWrite = installed && direction === "write";
       async function check(bytes: number) {
         guard();
         const info = await probe("check", {
@@ -271,7 +274,7 @@ export function clipboardBridge(
         guard();
         if (!info.result?.allowed || !/^\d+$/.test(info.result.revision))
           throw Error("CLIPBOARD_DENIED");
-        automaticWrite = direction === "write" && info.result.automaticDevice === true;
+        automaticWrite &&= info.result.automaticDevice === true;
         // A temporary grant must not survive a revoke followed by a new grant.
         if (revision !== info.result.revision) {
           references.clear();
@@ -313,9 +316,9 @@ export function clipboardBridge(
           await check(bytes);
           if (typeof content !== "string") references.require(input.handle, format);
         };
+        if (automaticWrite) await recheck();
+        guard();
         if (automaticWrite) {
-          await recheck();
-          guard();
           await write({ kind: "write", format, content, maximum, active });
         } else {
           await ask({ kind: "write", format, content, maximum, active, recheck });

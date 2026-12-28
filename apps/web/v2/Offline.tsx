@@ -38,12 +38,23 @@ export function OfflineDownload({
   }, [run, dream, busy]);
   if (!status) return null;
   if (status.reason === "CACHE_DISABLED")
-    return <p>请在账号管理中开启保持登录和保留本机数据，然后重新登录。</p>;
+    return (
+      <div className="stack">
+        <h3>离线使用</h3>
+        <p>
+          当前无法下载离线包。更改本机保留设置无需撤销已有的梦境授权。如果尚未开启离线所需的保留选项，请先保存未提交的内容，退出登录后重新登录。
+        </p>
+        <small>
+          在「本次登录的本机权限确认」窗口找到「账号保留方式」，先确认已勾选「记住账号」，再启用保留本地数据和保持登录。请仅在可信设备上保留这些数据。
+        </small>
+      </div>
+    );
   const same = status.installed && status.digest === identity.digest;
   const remove =
     status.installed ||
     status.reason === "OFFLINE_EXPIRED" ||
-    status.reason === "OFFLINE_INTEGRITY";
+    status.reason === "OFFLINE_INTEGRITY" ||
+    status.reason === "DREAM_TERMS_REQUIRED";
   function change(command: "open" | "removeDownload" | "clearCloudSnapshot") {
     wait(true);
     run(async () => {
@@ -67,17 +78,17 @@ export function OfflineDownload({
             (status.validUntil == null
               ? "，没有固定复验期限。"
               : `，请在 ${new Date(status.validUntil * 1000).toLocaleString("zh-CN", { hour12: false })} 前联网复验。`)
-          : status.reason === "OFFLINE_EXPIRED"
-            ? "离线授权已过期，请联网复验。"
-            : status.reason === "OFFLINE_INTEGRITY"
-              ? "离线包校验失败，请重新下载。"
-              : authorized
-                ? "下载后可在本机运行，云端功能需要联网。"
-                : "请先授权并打开一次，再下载离线包。"}
+          : status.reason === "DREAM_TERMS_REQUIRED"
+            ? "未能核对下载时的协议，请联网确认后重新下载。"
+            : status.reason === "OFFLINE_EXPIRED"
+              ? "离线授权已过期，请联网复验。"
+              : status.reason === "OFFLINE_INTEGRITY"
+                ? "离线包校验失败，请重新下载。"
+                : authorized
+                  ? "下载后可在本机运行，云端功能需要联网。"
+                  : "请先授权并打开一次，再下载离线包。"}
       </output>
-      <small>
-        如需断网重启，请在账号管理中开启保持登录。移除离线包会停止离线访问，保留本机记录。
-      </small>
+      <small>离线重启需要保持登录并保留本机数据。移除离线包会停止离线访问，保留本机记录。</small>
       {status.hasSnapshot && (
         <small>
           云端缓存只保留至授权到期，最长一小时。清除后须联网重新读取，本机笔记和未上传的修改会保留。

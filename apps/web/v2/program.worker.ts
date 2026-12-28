@@ -10,6 +10,8 @@ import {
 
 const ALLOWED_METHODS = ["view", "interact", "invoke", "snapshot", "connect", "receive", "visit"];
 
+const HEAP_BYTES = 8 * 1024 * 1024;
+const STACK_BYTES = 256 * 1024;
 let enginePromise: Promise<QuickJSWASMModule> | undefined;
 
 function getEngine(): Promise<QuickJSWASMModule> {
@@ -23,8 +25,8 @@ function getEngine(): Promise<QuickJSWASMModule> {
 
 function buildRunner(engine: QuickJSWASMModule, source: string) {
   const runtime = engine.newRuntime();
-  runtime.setMemoryLimit(8 * 1024 * 1024);
-  runtime.setMaxStackSize(256 * 1024);
+  runtime.setMemoryLimit(HEAP_BYTES);
+  runtime.setMaxStackSize(STACK_BYTES);
   let deadline = 0;
   runtime.setInterruptHandler(() => performance.now() > deadline);
   const context = runtime.newContext();
@@ -67,6 +69,25 @@ function buildRunner(engine: QuickJSWASMModule, source: string) {
 
 async function create(source: string) {
   const engine = await getEngine();
+  // Warm the common bundle syntax (export getters, iteration, object spread
+  // and a parsed view pattern) before lazy WASM compilation can consume a
+  // guest's first interrupt budget. Only this fixed module runs in the
+  // disposable VM. buildRunner still starts a fresh, timed runtime.
+  const probe = `var Dream = (() => {
+  const api = {
+    view: id => /^item-[0-9]+$/.test(id) ? id : "",
+    connect: row => ({ ...row }),
+  };
+  const out = {};
+  for (const key of Object.keys(api)) Object.defineProperty(out, key, { get: () => api[key] });
+  return out;
+})();
+JSON.stringify(Dream.connect({ value: 1 }))`;
+  const ready = engine.evalCode(probe, {
+    memoryLimitBytes: HEAP_BYTES,
+    maxStackSizeBytes: STACK_BYTES,
+  });
+  if (ready !== '{"value":1}') throw Error("ENGINE_ERROR");
   return buildRunner(engine, source).invoke;
 }
 

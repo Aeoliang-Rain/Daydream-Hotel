@@ -204,7 +204,7 @@ async fn https_then_secure_socket() {
         &route("https", "request"),
         String::new(),
         0,
-        "https://hotel.test",
+        "https://192.0.2.1",
         http,
         None,
     )
@@ -222,7 +222,7 @@ async fn https_then_secure_socket() {
         &route("wss", "socket"),
         String::new(),
         0,
-        "https://hotel.test",
+        "https://192.0.2.1",
         Client::builder(),
         Some(connector),
     )

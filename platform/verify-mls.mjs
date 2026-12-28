@@ -157,7 +157,7 @@ try {
   // Seed admin/studio/travelers and courier protocol-5 dream (local layer "bridge" has secure flags)
   await registry.setup();
   await db.query(
-    "insert into traveler(subject,name,operator,creator) values('alice','alice',true,true),('bob','bob',false,false),('outsider','outsider',false,false)",
+    "insert into traveler(subject,name,operator,creator) values('alice','alice',true,true),('bob','bob',false,false),('outsider','outsider',false,false),('reviewer','reviewer',true,false)",
   );
   await readyAccounts(db, true);
   const pkg = JSON.parse(
@@ -281,8 +281,34 @@ try {
   const pubBob = await mlsCall("mlsPublishKeyPackages", bob, { packagesB64: [bobKp1.packageB64] });
   assert.equal(pubBob.result.inserted, 1);
   assert.equal(pubBob.result.available, 1);
+  // Only a live member of this dream can receive or request a one-use item.
+  // Exercise ordinary permission transitions before the successful claim.
+  const forBob = { targetDevice: bob.device };
+  const pendingForBob = async () =>
+    (await db.query(
+      "SELECT id FROM mls_key_package WHERE device_id=$1 AND dream_id=$2 AND consumed_at IS NULL",
+      [bob.device, dream],
+    )).rows;
+  const pendingBefore = await pendingForBob();
+  assert.equal(pendingBefore.length, 1);
+  await mlsCall("mlsClaimKeyPackage", alice, { ...forBob, dreamId: uuid() }, 403);
+  await db.query("UPDATE traveler SET enabled=false WHERE id=$1", [bob.user]);
+  await mlsCall("mlsClaimKeyPackage", alice, forBob, 403);
+  await db.query("UPDATE traveler SET enabled=true WHERE id=$1", [bob.user]);
+  await rpc("revoke", { dream, cap: "open" }, "traveler", 200, "bob");
+  await mlsCall("mlsClaimKeyPackage", alice, forBob, 403);
+  await rpc("allowProgram", { dream, digest, allow: ["localCompute"] }, "traveler", 200, "bob");
+  await rpc("open", { ...baseCtx, source: "main" }, "traveler", 200, "bob");
+  await rpc("revoke", { dream, cap: "localCompute" });
+  await mlsCall("mlsClaimKeyPackage", alice, forBob, 403);
+  await rpc("allowProgram", { dream, digest, allow: ["localCompute"] });
+  assert.deepEqual(await pendingForBob(), pendingBefore);
   const claimed = (await mlsCall("mlsClaimKeyPackage", alice, { targetDevice: bob.device })).result;
   assert.equal(claimed.deviceId, bob.device);
+  assert.equal(claimed.id, pendingBefore[0].id);
+  const duplicate = await mlsCall("mlsPublishKeyPackages", bob, { packagesB64: [bobKp1.packageB64] });
+  assert.equal(duplicate.result.inserted, 0);
+  assert.deepEqual(await pendingForBob(), []);
   const exhausted = await mlsCall("mlsClaimKeyPackage", alice, { targetDevice: bob.device }, 409);
   assert.equal(exhausted.error, "MLS_KEY_PACKAGE_EXHAUSTED");
 
@@ -636,49 +662,53 @@ try {
     accepted: readyInfo.legal.agreementDigest,
     informed: readyInfo.legal.privacyDigest,
   };
-  const visitOp = randomBytes(32).toString("hex");
-  const issuedSec = Math.floor(Date.now() / 1000);
-  const issuedMs = Date.now();
-  const origin = "https://identity.example.test";
-  const privacyProof = createHmac("sha256", visitKeyRaw)
-    .update(
-      JSON.stringify([
-        "ddh-cloud-privacy-v1",
-        "login",
-        [instance, "traveler", visitOp, "external", origin, false, issuedSec, "test-host"],
-      ]),
-    )
-    .digest("base64url");
-  const perms = "cloudPrivacyRead";
-  const permsB64 = Buffer.from(perms, "utf8").toString("base64url");
-  const v2Mac = createHmac("sha256", visitKeyRaw)
-    .update(`ddh.visit/2.${issuedMs}.${visitOp}..custom.${perms}`)
-    .digest("base64url");
-  const visitReceipt = `v2.${issuedMs}.custom.${permsB64}.${v2Mac}`;
-  const visitExpires = issuedSec + 3600;
-  const privacySession = {
-    issued: issuedSec,
-    expires: visitExpires,
-    mode: "external",
-    operation: visitOp,
-    proof: privacyProof,
-    web: false,
-    client: "test-host",
-    revision: readyInfo.loginRevision,
-    origin,
-    transport: "direct",
+  const syncLogin = async () => {
+    const visitOp = randomBytes(32).toString("hex");
+    const issuedSec = Math.floor(Date.now() / 1000);
+    const issuedMs = Date.now();
+    const origin = "https://identity.example.test";
+    const privacyProof = createHmac("sha256", visitKeyRaw)
+      .update(
+        JSON.stringify([
+          "ddh-cloud-privacy-v1",
+          "login",
+          [instance, "traveler", visitOp, "external", origin, false, issuedSec, "test-host"],
+        ]),
+      )
+      .digest("base64url");
+    const perms = "cloudPrivacyRead";
+    const permsB64 = Buffer.from(perms, "utf8").toString("base64url");
+    const v2Mac = createHmac("sha256", visitKeyRaw)
+      .update(`ddh.visit/2.${issuedMs}.${visitOp}..custom.${perms}`)
+      .digest("base64url");
+    const visitReceipt = `v2.${issuedMs}.custom.${permsB64}.${v2Mac}`;
+    const visitExpires = issuedSec + 3600;
+    const privacySession = {
+      issued: issuedSec,
+      expires: visitExpires,
+      mode: "external",
+      operation: visitOp,
+      proof: privacyProof,
+      web: false,
+      client: "test-host",
+      revision: readyInfo.loginRevision,
+      origin,
+      transport: "direct",
+    };
+    const visitExtra = {
+      interactive: true,
+      visit: visitOp,
+      visitReceipt,
+      visitExpires,
+      privacySession,
+    };
+    const meWithV2 = await rpc("me", { legal }, "traveler", 200, "alice", visitExtra);
+    assert.equal(meWithV2.loginChoices.preset, "custom");
+    assert.equal(meWithV2.loginChoices.cloudPrivacy, true);
+    assert.deepEqual(meWithV2.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
+    return { visit: visitOp, privacySession };
   };
-  const visitExtra = {
-    interactive: true,
-    visit: visitOp,
-    visitReceipt,
-    visitExpires,
-    privacySession,
-  };
-  const meWithV2 = await rpc("me", { legal }, "traveler", 200, "alice", visitExtra);
-  assert.equal(meWithV2.loginChoices.preset, "custom");
-  assert.equal(meWithV2.loginChoices.cloudPrivacy, true);
-  assert.deepEqual(meWithV2.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
+  const { visit: visitOp, privacySession } = await syncLogin();
 
   const runRes = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", {
     visit: visitOp,
@@ -722,8 +752,11 @@ try {
     { visit: visitOp, privacySession },
   );
 
-  // Client B pulls auto-sync encrypted items WITHOUT any privacy session / prompt!
-  const pulledV1 = await rpc("syncPull", syncCtx, "traveler", 200, "alice");
+  // A live signed login is needed even for a silent ciphertext-only sync.
+  await rpc("syncPull", syncCtx, "traveler", 403, "alice");
+  const pulledV1 = await rpc("syncPull", syncCtx, "traveler", 200, "alice", {
+    visit: visitOp, privacySession,
+  });
   const pulledJsonV1 = JSON.stringify(pulledV1);
   assert(
     !pulledJsonV1.includes("sunny-diary-secret"),
@@ -786,25 +819,43 @@ try {
 
   const diaryKeyV1 = new Uint8Array(Buffer.from(readDiary.syncKey.keyB64, "base64"));
   const healthKeyV1 = new Uint8Array(Buffer.from(readHealth.syncKey.keyB64, "base64"));
+  // Expected identity comes from the authenticated actor, approved access and
+  // the committed fixture revision. Do not read it out of the incoming packet.
+  const expectedDiary = async (itemId, keyVersion) => {
+    const { rows } = await db.query(
+      `SELECT j.change_id FROM managed_item m JOIN journal j
+       ON j.k=m.ledger AND j.traveler_id=m.owner AND j.dream_id=m.dream
+       WHERE m.owner=$1 AND m.dream=$2 AND m.resource='diary' AND m.alias=$3
+       ORDER BY j.change_id DESC LIMIT 1`,
+      [alice.user, syncDream, itemId],
+    );
+    assert.equal(rows.length, 1);
+    return JSON.stringify({
+      instanceId: instance, userId: alice.user, dreamId: syncDream,
+      objectId: readDiary.syncKey.objectId, keyVersion, itemId,
+      revision: Number(rows[0].change_id),
+    });
+  };
+  const day1Scope = await expectedDiary("day1", readDiary.syncKey.version);
   // Decrypt SERVER-SEALED syncPull ciphertext for diary using diary's syncKey!
   const openedDiaryV1 = JSON.parse(
     new TextDecoder().decode(
-      alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledDiaryV1.items[0])),
+      alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledDiaryV1.items[0]), day1Scope),
     ),
   );
   assert.equal(openedDiaryV1.value, "sunny-diary-secret");
   // Object B key must NEVER decrypt Object A's server-sealed ciphertext!
   assert.throws(() =>
-    alice.vault.syncOpenItem(healthKeyV1, JSON.stringify(pulledDiaryV1.items[0])),
+    alice.vault.syncOpenItem(healthKeyV1, JSON.stringify(pulledDiaryV1.items[0]), day1Scope),
   );
   // Object A key must NEVER decrypt Object B's server-sealed ciphertext!
   assert.throws(() =>
-    alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledHealthV1.items[0])),
+    alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(pulledHealthV1.items[0]), day1Scope),
   );
   // Tampered server-sealed ciphertext must fail authentication!
   const tamperedPkt = structuredClone(pulledDiaryV1.items[0]);
   tamperedPkt.ciphertextB64 = Buffer.from("tampered-ciphertext-bytes").toString("base64");
-  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(tamperedPkt)));
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(tamperedPkt), day1Scope));
 
   // forgetPrivacy rotates sync key version to v2 and signals discardSyncKey: true
   const forgot = await rpc("forgetPrivacy", { object: diaryObjId }, "traveler", 200, "alice");
@@ -838,12 +889,14 @@ try {
     "traveler",
     200,
     "alice",
+    { visit: visitOp, privacySession },
   );
   assert.equal(pulledV2.objects.length, 1);
   assert.equal(pulledV2.objects[0].keyVersion, 2);
   const v2Day2Pkt = pulledV2.objects[0].items.find((p) => p.scope.itemId === "day2");
   assert(v2Day2Pkt, "day2 must be sealed under v2");
-  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(v2Day2Pkt)));
+  const day2Scope = await expectedDiary("day2", forgot.syncKeyVersion);
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV1, JSON.stringify(v2Day2Pkt), day2Scope));
 
   // Fresh consent releases v2 key which decrypts v2 server-sealed ciphertext!
   const readDiaryV2 = await rpc(
@@ -864,8 +917,9 @@ try {
   assert.equal(readDiaryV2.syncKey?.version, 2);
   assert.notEqual(readDiaryV2.syncKey.keyB64, readDiary.syncKey.keyB64);
   const diaryKeyV2 = new Uint8Array(Buffer.from(readDiaryV2.syncKey.keyB64, "base64"));
+  assert.throws(() => alice.vault.syncOpenItem(diaryKeyV2, JSON.stringify(v2Day2Pkt), day1Scope));
   const openedDiaryV2 = JSON.parse(
-    new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV2, JSON.stringify(v2Day2Pkt))),
+    new TextDecoder().decode(alice.vault.syncOpenItem(diaryKeyV2, JSON.stringify(v2Day2Pkt), day2Scope)),
   );
   assert.equal(openedDiaryV2.value, "after-rotate-secret");
 
@@ -994,12 +1048,85 @@ try {
   );
   assert.equal(recoveredInner.secret, "v44-real-cloud-vault-body");
 
+  // Ordinary package consent is reversible. An isolated read after restoring
+  // the approved package must still honor the requested object scope.
+  const syncAuth = { visit: visitOp, privacySession };
+  const syncRequest = { ...syncCtx, resource: "diary" };
+  const readDay = (auth, run, status) => rpc("privacyRead", {
+    ...syncRequest, run, request: uuid(), operation: { kind: "kvGet", key: "day2" },
+  }, "traveler", status, "alice", auth);
+  const expectDenied = async (auth, run, reason) => {
+    const pull = await rpc("syncPull", syncRequest, "traveler", 403, "alice", auth);
+    const read = await readDay(auth, run, 403);
+    for (const reply of [pull, read]) {
+      assert.equal(reply.error, reason);
+      assert(!("objects" in reply || "value" in reply || "syncKey" in reply));
+    }
+  };
+  assert.equal(readDiaryV2.value.value, openedDiaryV2.value);
+  // Expire only a separate disposable login, leaving the main session live
+  // for the independent grant withdrawal and processing restriction checks.
+  const shortVisit = await syncLogin();
+  const shortRun = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", shortVisit);
+  assert.equal((await readDay(shortVisit, shortRun.run, 200)).value.value, openedDiaryV2.value);
+  assert.equal((await db.query(
+    "UPDATE cloud_login SET expires=clock_timestamp()-interval '1 second' WHERE actor=$1 AND operation=$2",
+    [alice.user, shortVisit.visit],
+  )).rowCount, 1);
+  await expectDenied(shortVisit, shortRun.run, "PRIVACY_LOGIN_REQUIRED");
+  await rpc("revoke", { dream: syncDream, cap: "read" });
+  await expectDenied(syncAuth, runRes.run, "CONSENT_REQUIRED");
+  await rpc("allowProgram", {
+    dream: syncDream,
+    digest: syncDigest,
+    allow: ["localCompute", "read", "write"],
+  });
+  const resumed = await rpc("syncPull", syncRequest, "traveler", 200, "alice", syncAuth);
+  assert.deepEqual(resumed.objects.map((item) => item.resource), ["diary"]);
+  assert(!resumed.objects.some((item) => "keyB64" in item));
+  assert(resumed.objects[0].items.some((item) => item.scope.itemId === "day2"));
+  const freshRun = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "alice", syncAuth);
+  const freshRead = await readDay(syncAuth, freshRun.run, 200);
+  assert.equal(freshRead.state, "approved");
+  assert.equal(freshRead.value.value, openedDiaryV2.value);
+  assert.equal(freshRead.syncKey.objectId, resumed.objects[0].objectId);
+  assert.equal(freshRead.syncKey.version, resumed.objects[0].keyVersion);
+
   // Per-capability v2 revocation
   await rpc("closeLoginChoice", { scope: "cloudPrivacyRead" }, "traveler", 200, "alice", {
     visit: visitOp,
   });
   const meAfterRevoke = await rpc("me", {}, "traveler", 200, "alice", { visit: visitOp });
   assert.equal(meAfterRevoke.loginChoices.cloudPrivacy, false);
+
+  // A processing restriction is a separate append-only rights decision.
+  // Do not manufacture a release by deleting or modifying the history.
+  const rightsReview = (body) => rpc("legalRights", body, "admin", 200, "reviewer");
+  const { id: restriction } = await rpc("legalRights", {
+    op: "request", kind: "restrict", confirm: "restrict", reason: "Synthetic request",
+  });
+  await rightsReview({ op: "verify", id: restriction, revision: 1, response: "Checked" });
+  const liveAccess = async () =>
+    (await db.query(
+      "SELECT EXISTS(SELECT FROM cloud_login WHERE actor=$1 AND operation=$2 AND NOT ended) AS active, " +
+      "EXISTS(SELECT FROM program_grant WHERE traveler_id=$1 AND dream_id=$3 AND cap='read') AS approved",
+      [alice.user, visitOp, syncDream],
+    )).rows[0];
+  assert.deepEqual(await liveAccess(), { active: true, approved: true });
+  await rightsReview({
+    op: "complete", confirm: "restrict", id: restriction, revision: 2, response: "Limited",
+  });
+  assert.deepEqual(await liveAccess(), { active: false, approved: false });
+  await expectDenied(syncAuth, freshRun.run, "PROCESSING_LIMITED");
+  const regrant = await rpc("allowProgram", {
+    dream: syncDream, digest: syncDigest, allow: ["localCompute", "read", "write"],
+  }, "traveler", 403, "alice");
+  assert.equal(regrant.error, "PROCESSING_LIMITED");
+  assert.deepEqual(await liveAccess(), { active: false, approved: false });
+  assert.ok((await rpc("legalRights", { op: "list" })).some((row) =>
+    row.id === restriction && row.status === "limited"));
+  console.log("PASS live recipient, scoped regrant and processing restriction");
+  console.log("PASS same-object ordinary read and sync on grant, expiry, revocation, regrant and restriction");
 
   alice.vault.free();
   bob.vault.free();

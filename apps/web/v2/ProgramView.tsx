@@ -1,5 +1,5 @@
 import { Button, Field, Select, Spinner } from "@fluentui/react-components";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
 import {
@@ -31,6 +31,7 @@ import { processorHost } from "./CaptureProcessor";
 import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt";
 import { clipboardBridge, useClipboard } from "./ClipboardBridge";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
+import { useDecision } from "./Decision";
 import { watchEdition } from "./EditionStream";
 import { findRequiredLocalLayers, resolveLocalProxyCall } from "./LocalProxy";
 import { type LocationDriver, locationBridge } from "./LocationBridge";
@@ -42,6 +43,7 @@ import { useModuleApproval } from "./ModulePrompt";
 import { useNativePlayback } from "./NativePlayback";
 import { networkBridge } from "./NetworkIO";
 import { NetworkPanel, useNetworkPrompt } from "./NetworkPanel";
+import { NoteCloseGuard, type NoteClosers } from "./NoteCloseGuard";
 import { type Target, peerBridge, receiveVisits } from "./PeerBridge";
 import { PeerPanel, usePeerFile } from "./PeerPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
@@ -60,6 +62,38 @@ import { storageBridge } from "./private-storage";
 import { programSessions } from "./secure-host";
 import { startVisiblePoll } from "./useVisiblePoll";
 
+class ModuleTimeout extends Error {
+  constructor(
+    readonly method: string,
+    readonly source: "script" | "wait",
+  ) {
+    super("EXECUTION_TIMEOUT");
+  }
+}
+
+const timeoutPhases = new Map([
+  ["init", "打开梦境"],
+  ["connect", "打开梦境"],
+  ["view", "显示内容"],
+  ["receive", "处理返回结果"],
+  ["interact", "处理操作"],
+]);
+
+function timeoutNotice(error: Error, retry: number) {
+  const stopped = "梦境响应超时，已停止当前界面。";
+  if (!(error instanceof ModuleTimeout)) return stopped;
+  const opening = error.method === "init" || error.method === "connect";
+  const phase = timeoutPhases.get(error.method);
+  if (!phase) return stopped;
+  const reason = error.source === "script" ? "脚本执行超过时限" : "未及时收到回复";
+  const advice = opening
+    ? retry
+      ? `本窗口已重试 ${retry} 次，可关闭梦境后重新打开。`
+      : "请稍后重试。"
+    : "如果刚提交过操作，请先核对结果，避免重复提交。";
+  return `${stopped}${phase}时${reason}。${advice}`;
+}
+
 export class ModuleChannel {
   private worker = new Worker(new URL("./program.worker.ts", import.meta.url), { type: "module" });
   private closed = false;
@@ -67,6 +101,7 @@ export class ModuleChannel {
   private sequence = 0;
   private pending?: {
     id: number;
+    method: string;
     timeout: number;
     resolve: (v: unknown) => void;
     reject: (e: Error) => void;
@@ -76,7 +111,8 @@ export class ModuleChannel {
       const p = this.pending;
       if (!p || p.id !== data.id || this.closed) return;
       if (data.error) {
-        this.close(data.error);
+        if (data.error === "EXECUTION_TIMEOUT") this.stop(new ModuleTimeout(p.method, "script"));
+        else this.close(data.error);
         return;
       }
       window.clearTimeout(p.timeout);
@@ -113,9 +149,10 @@ export class ModuleChannel {
     return new Promise<unknown>((resolve, reject) => {
       this.pending = {
         id,
+        method,
         resolve,
         reject,
-        timeout: window.setTimeout(() => this.close("EXECUTION_TIMEOUT"), timeout),
+        timeout: window.setTimeout(() => this.stop(new ModuleTimeout(method, "wait")), timeout),
       };
       try {
         this.worker.postMessage({ id, method, args });
@@ -125,12 +162,15 @@ export class ModuleChannel {
     });
   }
   close(error = "CLOSED") {
+    this.stop(Error(error));
+  }
+  private stop(error: Error) {
     if (this.closed) return;
     this.closed = true;
     this.worker.terminate();
     if (this.pending) {
       window.clearTimeout(this.pending.timeout);
-      this.pending.reject(Error(error));
+      this.pending.reject(error);
       this.pending = undefined;
     }
   }
@@ -168,10 +208,13 @@ export function view(v: unknown): ViewModel {
     throw Error("INVALID_OUTPUT");
   return m;
 }
+type DrawPhase = "working" | "environment";
 type Props = {
   account: Account;
   entry: Listing;
   program: Program;
+  backHandlers: Map<string, () => boolean>;
+  closers: NoteClosers;
   peerOpen: (item: Target) => Promise<void>;
   local?: LocalBinding;
   identity: RecordContext & Record<string, unknown>;
@@ -187,6 +230,8 @@ export function ProgramView({
   renew,
   local,
   peerOpen,
+  backHandlers,
+  closers,
 }: Props) {
   const {
     ask: approveModule,
@@ -216,21 +261,43 @@ export function ProgramView({
     prepare: preparePCM,
     transfer: deliverPCM,
     controls: playback,
+    active: nativePlaying,
   } = useNativePlayback(entry.id, media);
+  // The local module can request playback. Only the output device knows
+  // whether it actually started. Never expose a track name or media bytes.
+  const observed = useRef({ playing: false, plays: 0 });
+  const refreshPlayback = useRef<(() => void) | undefined>(undefined);
+  const observePlayback = useCallback((playing: boolean) => {
+    if (playing === observed.current.playing) return;
+    observed.current = { playing, plays: observed.current.plays + Number(playing) };
+    refreshPlayback.current?.();
+  }, []);
+  useEffect(() => {
+    if (nativePlaying || !audio.current || audio.current.paused) observePlayback(nativePlaying);
+  }, [nativePlaying, observePlayback]);
   useEffect(() => {
     if (!source) return;
     const player = new Audio(source);
     player.loop = true;
     player.preload = "metadata";
     audio.current = player;
+    const stopped = () => observePlayback(sound.current.playing);
+    player.onplaying = () => observePlayback(true);
+    player.onended = player.onpause = stopped;
+    player.onerror = () => {
+      stopped();
+      notify("无法播放，请重新选择可用的音频。");
+    };
+    stopped();
     return () => {
+      player.onplaying = player.onended = player.onpause = player.onerror = null;
       player.pause();
       player.removeAttribute("src");
       player.load();
       URL.revokeObjectURL(source);
       audio.current = undefined;
     };
-  }, [source]);
+  }, [source, sound, observePlayback]);
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
   const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
@@ -253,9 +320,16 @@ export function ProgramView({
   const [cloudNote, say] = useState("");
   const [checked, stamp] = useState(0);
   const [screen, show] = useState<ViewModel>();
+  const { ask: discard, dialog: discardDialog } = useDecision();
+  const [edited, markEdited] = useState<number>();
+  // The program owns the meaning of its actions. Never guess which action
+  // saves a draft. Its input is replaced when a new revision is committed.
+  const unsaved = edited !== undefined && screen?.input?.revision === edited;
   const [error, report] = useState("");
   const [incompatible, explain] = useState("");
-  const [busy, wait] = useState(true);
+  const [phase, wait] = useState<DrawPhase | "idle">("working");
+  const [environmentFits, setEnvironmentFits] = useState(false);
+  const busy = phase !== "idle";
   const [update, offer] = useState("");
   const restart = useRef<() => void>(() => {});
   const [retry, reset] = useState(0);
@@ -318,7 +392,7 @@ export function ProgramView({
     let live = true;
     const node = surface.current;
     const layer = selected && program.layers[selected];
-    wait(true);
+    wait("working");
     show(undefined);
     report("");
     offer("");
@@ -330,7 +404,6 @@ export function ProgramView({
     say("");
     const eligible = cloudActions(program, selected);
     const remote = cloudFunctions(rpc, actions.current.identity, selected);
-    void retry;
     function fits() {
       const env = info.current().effectiveEnvironment;
       if (!env.visible) return false;
@@ -432,6 +505,8 @@ export function ProgramView({
         node.ownerDocument.hasFocus() &&
         info.current().actualEnvironment.visible,
       data,
+      rpc,
+      native,
     );
     const owner = actions.current.account;
     const positionHost = locationDriver(
@@ -497,10 +572,13 @@ export function ProgramView({
       selectFile,
       () => live && !blocked,
     );
+    let stopEnvironment: (() => void) | undefined;
     let disposed = false;
     function dispose(notify = false) {
       if (disposed) return;
       disposed = true;
+      stopEnvironment?.();
+      stopEnvironment = undefined;
       stopVisits?.();
       visitWorker?.close();
       visitWorker = undefined;
@@ -540,7 +618,9 @@ export function ProgramView({
           .catch(() => {})
           .finally(() => frontend.close());
       } else frontend.close();
-      audio.current?.pause();
+      // A frontend change only disposes its handlers. The audio element
+      // belongs to this open program and is released with its source above.
+      if (!notify) audio.current?.pause();
     }
     let link: { channel: string; actions: Action[] } | undefined;
     function detach() {
@@ -552,9 +632,16 @@ export function ProgramView({
       );
     }
     let state: unknown = {};
+    // Only the most recent view of a display-only program can be restored.
+    // A system Back must never invoke a program action or replay a write.
+    const displayOnly =
+      !local &&
+      !program.actions.length &&
+      Object.values(program.layers).every((part) => part.role === "frontend");
+    let previous: { state: unknown } | undefined;
     let blocked = false;
     let running = false;
-    let dirty = false;
+    let dirty: DrawPhase | undefined;
     let forced: number | undefined;
     let subscribed = false;
     const background = backgroundBridge(program, selected, {
@@ -657,7 +744,7 @@ export function ProgramView({
         if (live) restart.current();
       }, 30000);
       offer("需要更新，30 秒后重新打开");
-      wait(false);
+      wait("idle");
       // No new business commands. Give a subscribed idle frontend a
       // bounded opportunity to return plain text to the host, never a call.
       finishing =
@@ -687,7 +774,7 @@ export function ProgramView({
       else dispose();
     }
     function fail(e: unknown) {
-      if (!live || blocked) return;
+      if (!live || blocked || disposed) return;
       if (e instanceof Error && e.message === "UPDATE_REQUIRED") {
         requireUpdate();
         return;
@@ -699,12 +786,12 @@ export function ProgramView({
       dispose();
       report(
         e instanceof Error && e.message === "EXECUTION_TIMEOUT"
-          ? "梦境响应超时，已停止当前界面。"
+          ? timeoutNotice(e, retry)
           : e instanceof Error && e.message === "LOCAL_PRIVACY_CANCELLED"
             ? "已取消本次读取，没有返回内容。"
             : "无法运行这个界面，请检查版本或联系造梦者。",
       );
-      wait(false);
+      wait("idle");
     }
     let checkingUpdate = false;
     async function check() {
@@ -1215,9 +1302,12 @@ export function ProgramView({
         if (result.media === "play") {
           try {
             await player.play();
-            notify("");
+            if (audio.current === player && live && !blocked) notify("");
           } catch {
-            notify("无法播放，请重新选择可用的音频。");
+            if (audio.current === player && live && !blocked) {
+              observePlayback(sound.current.playing);
+              notify("无法播放，请重新选择可用的音频。");
+            }
           }
         } else player.pause();
       }
@@ -1230,38 +1320,73 @@ export function ProgramView({
       if (!received || received.call) throw Error("INVALID_OUTPUT");
       if (received.state !== undefined) state = received.state;
     }
-    async function draw(id?: string, gesture = false) {
-      if (!live || blocked) return;
+    const back = () => {
+      if (!previous || !live || blocked || disposed) return false;
+      if (!running) {
+        state = previous.state;
+        previous = undefined;
+        void draw();
+      }
+      return true;
+    };
+    const reportsPlayback =
+      media &&
+      program.actions.some(
+        (a) =>
+          a.permission === "media.control" && program.layers[selected]?.allow?.includes(a.name),
+      );
+    function viewEnvironment(env: ReturnType<typeof info.current>) {
+      return reportsPlayback ? { ...env, playback: observed.current } : env;
+    }
+    function flushDraw() {
+      if (!live || !dirty) return;
+      const queued = dirty;
+      dirty = undefined;
+      void draw(undefined, false, queued);
+    }
+    async function draw(id?: string, gesture = false, nextPhase: DrawPhase = "working") {
+      // listen() publishes its initial snapshot synchronously. The first awaited
+      // draw below also consumes any notification queued while the module loaded.
+      if (!live || blocked || disposed || !stopEnvironment) return;
       if (id && !fits()) return;
       if (running) {
-        if (!id) dirty = true;
+        if (!id && dirty !== "working") dirty = nextPhase;
         return;
       }
       const trigger = id ? node?.ownerDocument.activeElement : null;
       running = true;
-      wait(true);
+      wait(nextPhase);
       try {
         if (id) {
-          await transition(
-            await frontend.run("interact", [id, state, info.current(), input.current?.value ?? ""]),
-            false,
-            gesture,
-          );
+          const before = state;
+          const reply = await frontend.run("interact", [
+            id,
+            state,
+            info.current(),
+            input.current?.value ?? "",
+          ]);
+          await transition(reply, false, gesture);
+          if (displayOnly && !(reply as Transition).call && !input.current) {
+            previous =
+              previous && JSON.stringify(state) === JSON.stringify(previous.state)
+                ? undefined
+                : { state: before };
+          }
           if (!live || blocked) return;
         }
         const model = view(
           await frontend.run("view", [
             state,
-            info.current(),
+            viewEnvironment(info.current()),
             route(actions.current.account, context, program.notifications),
           ]),
         );
-        if (live && !blocked) show(model);
+        if (live && !blocked && !disposed) show(model);
       } catch (e) {
         fail(e);
       } finally {
         running = false;
-        if (live) wait(false);
+        if (live) wait("idle");
         if (live && trigger && node?.contains(trigger)) {
           const doc = node.ownerDocument;
           doc.defaultView?.requestAnimationFrame(() => {
@@ -1278,23 +1403,19 @@ export function ProgramView({
             }
           });
         }
-        if (live && dirty) {
-          dirty = false;
-          void draw();
-        }
+        flushDraw();
       }
     }
-    let stop: (() => void) | undefined;
     const start = async () => {
       await frontend.load(layer);
-      if (!live) return;
+      if (!live || blocked || disposed) return;
       if (jsLocalEntry && localBridge) {
         await localBridge.load(jsLocalEntry[1]);
-        if (!live) return;
+        if (!live || blocked || disposed) return;
       }
       if (local) {
         link = await rpc("local", { ...context, ...local, method: "attach", frontend: selected });
-        if (!live) {
+        if (!live || blocked || disposed) {
           detach();
           return;
         }
@@ -1321,7 +1442,7 @@ export function ProgramView({
           await frontend.run("connect", [[...(link?.actions ?? []), ...eligible], info.current()]),
           true,
         );
-        if (!live) return;
+        if (!live || blocked || disposed) return;
       }
       // Automation has no bridge to the normal transition dispatcher. Only a
       // strictly local view-state replacement can commit, after revalidation.
@@ -1366,7 +1487,7 @@ export function ProgramView({
               );
             }
             const draft = next === undefined ? state : next;
-            const output = view(await frontend.run("view", [draft, env]));
+            const output = view(await frontend.run("view", [draft, viewEnvironment(env)]));
             await revalidate();
             ensure(
               live &&
@@ -1380,23 +1501,24 @@ export function ProgramView({
             show(output);
           } finally {
             running = false;
-            if (live && dirty) {
-              dirty = false;
-              void draw();
-            }
+            flushDraw();
           }
         };
       active.current = draw;
-      stop = info.listen(() => {
+      backHandlers.set(entry.id, back);
+      stopEnvironment = info.listen(() => {
         lifecycle();
         geo.tick();
-        fits();
-        void draw();
+        // Keyboard resizes can arrive between keystrokes. Queue the source,
+        // not stale visibility or size, and keep actions serialized.
+        setEnvironmentFits(fits());
+        void draw(undefined, false, "environment");
       });
       await draw();
       if (
         live &&
         !blocked &&
+        !disposed &&
         program.actions.some(
           (a) =>
             a.permission === "navigate" && a.layer === selected && a.audience.includes("dream"),
@@ -1437,7 +1559,7 @@ export function ProgramView({
             // Evaluate a clean QuickJS runtime/context with no running state,
             // control channel or ambient credentials. Only the validated typed result leaves it.
             running = true;
-            wait(true);
+            wait("working");
             try {
               const out = (await runIsolatedVisit(
                 [request],
@@ -1457,7 +1579,7 @@ export function ProgramView({
               state = out.state;
             } finally {
               running = false;
-              if (live) wait(false);
+              if (live) wait("idle");
             }
             await draw();
           },
@@ -1496,16 +1618,18 @@ export function ProgramView({
     void start().catch(fail);
     const poller = startVisiblePoll(() => check(), { intervalMs: 30000, immediate: false });
     const redraw = () => void draw();
+    refreshPlayback.current = redraw;
     window.addEventListener("hotel-notification", redraw);
     window.addEventListener("hotel-connection", check);
     return () => {
       live = false;
       display.current = undefined;
       active.current = undefined;
-      stop?.();
+      if (backHandlers.get(entry.id) === back) backHandlers.delete(entry.id);
       dispose(true);
       unwatch();
       poller.stop();
+      refreshPlayback.current = undefined;
       window.removeEventListener("hotel-notification", redraw);
       window.removeEventListener("hotel-connection", check);
       window.clearTimeout(forced);
@@ -1513,9 +1637,12 @@ export function ProgramView({
   }, [
     program,
     selected,
+    backHandlers,
     retry,
     local,
     sound,
+    media,
+    observePlayback,
     preparePCM,
     deliverPCM,
     chargeOnce,
@@ -1538,12 +1665,21 @@ export function ProgramView({
     entry.id,
   ]);
   return (
-    <article tabIndex={-1} className="library stack" ref={surface}>
+    <article tabIndex={-1} className="library stack" aria-label={entry.title} ref={surface}>
       <small>
         {entry.title} · {entry.version}
       </small>
       {incompatible && <output className="windowNotice">{incompatible}</output>}
       {dialog}
+      {discardDialog}
+      <NoteCloseGuard
+        id={entry.id}
+        closers={closers}
+        dirty={unsaved}
+        busy={unsaved && busy}
+        readonly
+        quit={quit}
+      />
       {selected && program.layers[selected]?.imports?.length ? (
         <PeerPanel
           key={selected}
@@ -1557,7 +1693,12 @@ export function ProgramView({
           <Select
             disabled={busy || update.startsWith("需要")}
             value={selected}
-            onChange={(e) => select(e.target.value)}
+            onChange={async (e) => {
+              const next = e.target.value;
+              if (unsaved && !(await discard("切换界面将放弃尚未提交的输入，继续吗？"))) return;
+              markEdited(undefined);
+              select(next);
+            }}
           >
             {choices.map(([id, option]) => (
               <option key={id} value={id}>
@@ -1646,10 +1787,14 @@ export function ProgramView({
           selected={selected ?? ""}
           input={input}
           disabled={!!incompatible}
-          readOnly={busy || update.startsWith("需要")}
+          readOnly={
+            (busy && !(phase === "environment" && environmentFits)) || update.startsWith("需要")
+          }
+          actionsDisabled={busy}
           onPrivateInput={() => {
             privateSession.current = true;
           }}
+          onDraftChange={(dirty) => markEdited(dirty ? screen.input?.revision : undefined)}
           onAction={(id, trusted) => void active.current?.(id, trusted)}
         />
       ) : (

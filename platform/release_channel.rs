@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 type Query = Box<dyn Fn(Value) -> Pin<Box<dyn Future<Output = Option<Value>> + Send>> + Send>;
@@ -66,7 +66,7 @@ pub fn upgrade_with_guard(
     origin: String,
     h: HeaderMap,
     ws: WebSocketUpgrade,
-    session_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 ) -> Response {
     if h.get("origin").and_then(|v| v.to_str().ok()) != Some(origin.as_str()) {
         return StatusCode::FORBIDDEN.into_response();
@@ -77,15 +77,15 @@ pub fn upgrade_with_guard(
     ws.max_message_size(128)
         .max_frame_size(128)
         .on_upgrade(move |socket| async move {
-            let _session = session_permit;
-            let _ = deliver(socket, origin, handshake).await;
+            let (_session, pending) = permits.unzip();
+            let _ = deliver(socket, origin, (handshake, pending)).await;
         })
 }
 
 async fn deliver(
     mut socket: WebSocket,
     origin: String,
-    handshake: tokio::sync::OwnedSemaphorePermit,
+    handshake: (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
 ) -> Option<()> {
     let first = tokio::time::timeout(Duration::from_secs(4), socket.recv())
         .await

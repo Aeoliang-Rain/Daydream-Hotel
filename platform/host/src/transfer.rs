@@ -71,6 +71,7 @@ struct Selection {
     ticket: Option<Arc<Ticket>>,
     folder: Option<PathBuf>,
     archive: Option<PathBuf>,
+    archive_digest: Option<String>,
     authority: Vec<u8>,
     instance: String,
 }
@@ -142,6 +143,7 @@ impl Panel {
                 s.authority = t.authority()?;
                 s.instance = t.instance.clone();
                 s.archive = None;
+                s.archive_digest = None;
                 s.ticket = Some(Arc::new(t));
                 self.progress(json!({"phase":"ready"}));
                 Ok(summary)
@@ -155,13 +157,16 @@ impl Panel {
             "import" => {
                 let folder = choose("选择要导入或恢复的整包目录", true)?;
                 let mut s = self.selection()?;
-                if s.ticket.is_none() {
+                let authority = if s.ticket.is_none() {
                     let key = choose("选择独立保管的源签名公钥 source.pub", false)?;
                     ensure(!key.starts_with(&folder), INVALID)?;
-                    s.authority = read(&key, 32)?;
-                    ensure(s.authority.len() == 32, INVALID)?;
-                }
-                let (i, _) = catalog(&folder, &s.authority)?;
+                    let raw = read(&key, 32)?;
+                    ensure(raw.len() == 32, INVALID)?;
+                    raw
+                } else {
+                    s.authority.clone()
+                };
+                let (i, raw) = catalog(&folder, &authority)?;
                 if let Some(t) = &s.ticket {
                     ensure(
                         t.instance == i.instance
@@ -169,9 +174,13 @@ impl Panel {
                         BAD,
                     )?;
                 }
+                let digest = hash(&raw);
                 s.instance = i.instance.clone();
                 s.archive = Some(folder.clone());
-                Ok(json!({"archive":folder,"summary":i.summary()}))
+                s.archive_digest = Some(digest.clone());
+                s.authority = authority;
+                self.progress(json!({"phase":"selected"}));
+                Ok(json!({"archive":folder,"summary":i.summary(),"digest":digest}))
             }
             "history" => {
                 let s = self.selection()?;
@@ -219,10 +228,17 @@ async fn dispatch(p: Arc<Panel>, input: Value) -> Result<Value> {
     if matches!(action.as_str(), "start" | "cancel" | "verify") {
         let proof = input["fingerprint"].as_str().unwrap_or("").to_owned();
         let package = input["package"].as_str().map(str::to_owned);
+        let expected = input["digest"].as_str().map(str::to_owned);
         let prep_panel = p.clone();
         let prep_action = action.clone();
         let job = tokio::task::spawn_blocking(move || {
-            job::Job::prepare(&prep_panel, &prep_action, &proof, package.as_deref())
+            job::Job::prepare(
+                &prep_panel,
+                &prep_action,
+                &proof,
+                package.as_deref(),
+                expected,
+            )
         })
         .await
         .map_err(|_| IO)??;

@@ -109,6 +109,7 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground1,
   },
   dl: {
+    minWidth: 0,
     display: "grid",
     gridTemplateColumns: "minmax(88px, 128px) minmax(0, 1fr)",
     rowGap: "8px",
@@ -119,11 +120,11 @@ const useStyles = makeStyles({
     backgroundColor: tokens.colorNeutralBackground1,
     border: `1px solid ${tokens.colorNeutralStroke2}`,
     "@container (max-width: 380px)": {
-      gridTemplateColumns: "1fr",
+      gridTemplateColumns: "minmax(0, 1fr)",
       rowGap: "4px",
     },
     "@media (max-width: 480px)": {
-      gridTemplateColumns: "1fr",
+      gridTemplateColumns: "minmax(0, 1fr)",
       rowGap: "4px",
     },
   },
@@ -139,7 +140,8 @@ const useStyles = makeStyles({
     color: tokens.colorNeutralForeground1,
     fontSize: tokens.fontSizeBase300,
     lineHeight: tokens.lineHeightBase400,
-    overflowWrap: "break-word",
+    minWidth: 0,
+    overflowWrap: "anywhere",
     whiteSpace: "pre-line",
   },
   list: {
@@ -196,6 +198,7 @@ export type Policy = {
 export type Receipt = { accepted: string; informed: string; issue: string };
 type State = { accepted: boolean; choices: Record<string, boolean> };
 type Published = {
+  readOnly?: boolean;
   state: State;
   snapshot: Policy;
   history: Pick<Policy, "revision" | "date" | "digest">[];
@@ -631,10 +634,11 @@ export function AgreementPanel({
   const [busy, wait] = useState(false);
   const [confirm, toggle] = useState(false);
   const [retry, again] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: manual retry must restart the same request and cancel its predecessor.
   useEffect(() => {
     const controller = new AbortController();
     show(undefined);
-    if (retry > 0) warn("");
+    warn("");
     toggle(false);
     void rpc<Published>("legalRead", { dream, digest }, controller.signal).then(
       (value) => {
@@ -660,7 +664,7 @@ export function AgreementPanel({
     );
   const { state, snapshot: policy } = page;
   async function reply(operation: string, fields: object) {
-    if (!page || busy) return;
+    if (!page || page.readOnly || busy) return;
     wait(true);
     warn("");
     try {
@@ -689,13 +693,17 @@ export function AgreementPanel({
         review={(v) => void reply("legalAccept", v)}
         busy={busy}
       />
-      <SavedEditions key={policy.digest} page={page} dream={dream} digest={digest} />
+      {page.readOnly ? (
+        <p>当前显示下载时确认的协议。查看历史版本、更改选择或撤回授权需要联网。</p>
+      ) : (
+        <SavedEditions key={policy.digest} page={page} dream={dream} digest={digest} />
+      )}
       {state.accepted &&
         policy.optional.map((item) => (
           <div key={item.code}>
             <Checkbox
               checked={state.choices[item.code] === true}
-              disabled={busy}
+              disabled={busy || page.readOnly}
               label={item.purpose}
               onChange={(_, e) =>
                 void reply("legalChoice", { purpose: item.code, allow: e.checked === true })
@@ -711,6 +719,7 @@ export function AgreementPanel({
           </div>
         ))}
       {state.accepted &&
+        !page.readOnly &&
         (confirm ? (
           <div className="stack">
             <p>

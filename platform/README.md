@@ -1,5 +1,7 @@
 # Daydream Hotel 0.3.1 · integration candidates
 
+See the [teaching examples](examples/README.md) for the package matrix, declarative local policies and end-to-end verification.
+
 These binaries are for isolated testing. Both channels are built and tested from one revision. Neither channel is approved for a production installation. No automatic deployment or migration of an existing hotel is performed.
 
 See the [feature map, trust boundaries and acceptance budgets](acceptance.md), [version history and protocol support](versions.md) and [attachment storage setup](storage.md).
@@ -73,6 +75,8 @@ Run bash platform/ci.sh via Compatibility for the pinned GitHub revision. It tes
 A restore review expires after two minutes. A new review supersedes the previous review by that operator. The server checks scope, record revisions, operator and generation under the restore lock. An empty change set is rejected. Checkpoints cover dream records and their journaled file references. Save both the database and its volume. They do not back up all hotel data. Revisions share two checked copies of each payload within one database. This does not protect against loss of the database. Explicit record erasure prevents restoration of older values. Removing a file reference can be reversed at an authorized checkpoint. Test data only. General executable packages, independent worker isolation, native isolation, all SDK capabilities, instance migration and independent production qualification remain outstanding.
 
 ## 独立构建云海随身听
+
+播放器随打开的梦境存在。切换界面不更换音频元素，也不恢复已暂停的音频。只有在当前前端获准控制媒体时，宿主才在视图环境提供可选的 `playback`，其中 `playing` 表示设备实际播放状态，`plays` 记录本次打开后的播放开始次数。解码失败不计次，界面不获取文件名、路径或文件内容。示例在没有此字段的旧宿主上仍可使用模块状态。
 
 云端计算模块可使用 `wasm32-wasip1` 编译为无导入的反应器，按同一接口导出内存、`ddh_input` 和 `ddh_invoke`。运行环境不会提供 WASI 的系统时钟、文件描述符或网络访问。兼容性检查在实际引擎中执行 `platform/fixtures/wasi_reactor.rs` 的两个构建，验证结果格式并拒绝包含 `clock_res_get` 导入的模块。
 

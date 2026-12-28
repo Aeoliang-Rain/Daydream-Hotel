@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
 import { NativeAccounts } from "./NativeAccounts";
-import { native, post } from "./connection";
+import { endWebSession, native, post } from "./connection";
 type List = { current: string | null; context: string; others: { name: string; id: string }[] };
 const notify = () => {
   const channel = new BroadcastChannel("ddh-session");
@@ -15,8 +15,13 @@ export function syncAccount(me: Account | null) {
   const active = me?.context;
   const channel = new BroadcastChannel("ddh-session");
   let live = true;
+  function changed() {
+    if (!live) return;
+    if (active) endWebSession(active);
+    location.reload();
+  }
   async function check() {
-    if (!live || document.hidden) return;
+    if (!live) return;
     try {
       if (!active) {
         const res = await fetch("./client/info", {
@@ -35,9 +40,10 @@ export function syncAccount(me: Account | null) {
         }
       }
       const state: List = await post("accounts", { action: "list" });
-      if (live && (active ? active !== state.context : state.current !== null)) location.reload();
+      if (live && (active ? active !== state.context : state.current !== null)) changed();
+      else if (live) window.dispatchEvent(new CustomEvent("ddh-accounts", { detail: state }));
     } catch (e) {
-      if (live && active && e instanceof Error && e.message === "SIGNED_OUT") location.reload();
+      if (live && active && e instanceof Error && e.message === "SIGNED_OUT") changed();
     }
   }
   channel.onmessage = check;
@@ -80,8 +86,15 @@ export function Accounts({
         if (live && v.current === (me?.id ?? null)) set(v);
       })
       .catch(() => {});
+    function refresh(event: Event) {
+      const state: List = (event as CustomEvent).detail;
+      if (live && state.current === (me?.id ?? null) && (!me || me.context === state.context))
+        set(state);
+    }
+    window.addEventListener("ddh-accounts", refresh);
     return () => {
       live = false;
+      window.removeEventListener("ddh-accounts", refresh);
     };
   }, [me, hasAccounts, infoLoaded]);
   if (native) return <NativeAccounts signed={Boolean(me)} me={me} />;
@@ -100,9 +113,13 @@ export function Accounts({
       return;
     wait(true);
     try {
-      await post("accounts", { action, target }, undefined, list.context);
+      const state = await post("accounts", { action, target }, undefined, list.context);
       notify();
-      location.reload();
+      if (action === "forget" && state.context === list.context) {
+        set(state);
+        fail("");
+        wait(false);
+      } else location.reload();
     } catch {
       fail("账号状态已变化或连接中断，请刷新后重试。");
       wait(false);

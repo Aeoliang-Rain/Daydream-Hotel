@@ -22,6 +22,99 @@ pub async fn generation(t: &Transaction<'_>, base: &str) -> Res<String> {
     })
 }
 
+/// Persist the recovery record before releasing the database for an object write.
+pub(super) async fn reserve_part(
+    t: &Transaction<'_>,
+    disk: &Volume,
+    file: Uuid,
+    part: i32,
+    base: &str,
+    hash: &str,
+    bytes: i32,
+) -> Res<String> {
+    t.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1,4))",
+        &[&base],
+    )
+    .await?;
+    let object = generation(t, base).await?;
+    let target = disk.target()?;
+    let changed = t
+        .execute(
+            "INSERT INTO chunk_staging(file_id,part,base_key,object_key,hash,bytes,target,expires)
+         VALUES($1,$2,$3,$4,$5,$6,$7,clock_timestamp()+interval '2 minutes')
+         ON CONFLICT(file_id,part) DO UPDATE SET expires=excluded.expires
+         WHERE chunk_staging.object_key=excluded.object_key AND chunk_staging.hash=excluded.hash
+           AND chunk_staging.target=excluded.target AND chunk_staging.bytes=excluded.bytes",
+            &[&file, &part, &base, &object, &hash, &bytes, &target],
+        )
+        .await?;
+    if changed != 1 {
+        return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
+    }
+    Ok(object)
+}
+
+/// Reconcile a bounded set after a rejected, interrupted or abandoned upload.
+/// Rotate the generation before queueing deletion so a retry cannot reuse it.
+async fn expire_staging(t: &Transaction<'_>, target: &str) -> Res<()> {
+    for row in t
+        .query(
+            "SELECT file_id,part,base_key,object_key,hash,bytes FROM chunk_staging
+         WHERE target=$1 AND expires <= clock_timestamp() ORDER BY expires LIMIT 32",
+            &[&target],
+        )
+        .await?
+    {
+        let base: &str = row.get(2);
+        let key: &str = row.get(3);
+        if !t
+            .query_one(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,4))",
+                &[&base],
+            )
+            .await?
+            .get::<_, bool>(0)
+        {
+            continue;
+        }
+        let removed = t
+            .execute(
+                "DELETE FROM chunk_staging WHERE file_id=$1 AND part=$2 AND object_key=$3
+               AND target=$4 AND expires<=clock_timestamp()",
+                &[&row.get::<_, Uuid>(0), &row.get::<_, i32>(1), &key, &target],
+            )
+            .await?;
+        if removed == 0
+            || t.query_opt(
+                "SELECT 1 WHERE EXISTS(SELECT 1 FROM attachment_chunk WHERE object_key=$1)
+                         OR EXISTS(SELECT 1 FROM chunk_staging WHERE object_key=$1)
+                         OR EXISTS(SELECT 1 FROM quarantine WHERE old_object=$1)",
+                &[&key],
+            )
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        if generation(t, base).await? == key {
+            t.execute(
+                "INSERT INTO chunk_generation VALUES($1,gen_random_uuid())
+                       ON CONFLICT(base_key) DO UPDATE SET nonce=excluded.nonce",
+                &[&base],
+            )
+            .await?;
+        }
+        t.execute(
+            "INSERT INTO chunk_retirement(object_key,hash,bytes,target,batch)
+                   VALUES($1,$2,$3,$4,gen_random_uuid()) ON CONFLICT(object_key) DO NOTHING",
+            &[&key, &row.get::<_, &str>(4), &row.get::<_, i32>(5), &target],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 const BATCH: &str = "
 WITH candidates AS (
  SELECT p.id,c.part,c.object_key,c.hash,c.bytes,p.reason,a.traveler_id,a.dream_id
@@ -156,6 +249,21 @@ async fn batch(
         if left != 0 {
             continue;
         }
+        t.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,4))",
+            &[&base],
+        )
+        .await?;
+        if t.query_opt(
+            "SELECT 1 FROM chunk_staging WHERE object_key=$1 LIMIT 1",
+            &[&key],
+        )
+        .await?
+        .is_some()
+        {
+            // The staging sweep owns the last reference and will rotate the key.
+            continue;
+        }
         if t.query_opt(
             "SELECT 1 FROM attachment_chunk WHERE object_key=$1 LIMIT 1",
             &[&key],
@@ -181,6 +289,15 @@ async fn batch(
 // quarantined in the queue and never recycle the retired generation.
 pub async fn drain(db: &mut deadpool_postgres::Object, disk: &Volume, limit: usize) -> Res<Value> {
     let target = disk.target()?;
+    let sweep = db.transaction().await?;
+    if sweep
+        .query_one("SELECT pg_try_advisory_xact_lock(208040)", &[])
+        .await?
+        .get::<_, bool>(0)
+    {
+        expire_staging(&sweep, &target).await?;
+    }
+    sweep.commit().await?;
     let mut retired = 0i64;
     let mut failed = 0;
     let before = disk.status().await?.map(|p| p.0);

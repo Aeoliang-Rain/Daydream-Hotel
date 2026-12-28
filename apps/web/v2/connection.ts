@@ -1,4 +1,10 @@
 import { context, signedOut, rpc as web } from "../../../platform/sdk/src/client";
+// End one generation synchronously, before navigation or another tab's notification.
+export function endWebSession(expected = context()) {
+  if (native || !expected || expected !== context()) return;
+  signedOut();
+  window.dispatchEvent(new Event("ddh-session-ended"));
+}
 const boot =
   location.hostname === "127.0.0.1"
     ? /^#native=([a-zA-Z0-9_-]{43})(?:&open=([0-9a-f-]{36}\.[0-9a-f]{64}))?$/.exec(location.hash)
@@ -44,8 +50,13 @@ function connectivity(next: boolean) {
 }
 let nativeContext: string | undefined;
 let usedInitial = false;
+let reauthProfile: string | undefined;
 export async function initialAccount() {
-  if (usedInitial) return "new";
+  if (usedInitial) {
+    const target = reauthProfile;
+    reauthProfile = undefined;
+    return target ?? "new";
+  }
   usedInitial = true;
   const start = await session;
   if (start?.initial === "live") nativeContext = start.context;
@@ -153,7 +164,15 @@ export async function post(
           : response.status === 502 || response.status === 503
             ? "UPSTREAM_UNAVAILABLE"
             : "REQUEST_FAILED";
-    if (native && code === "SIGNED_OUT" && expected === nativeContext) nativeContext = undefined;
+    if (native && code === "SIGNED_OUT" && expected === nativeContext) {
+      if (windowsClient && typeof errObj.reauthProfile === "string" && errObj.reauthProfile) {
+        reauthProfile = errObj.reauthProfile;
+        if (expected) window.dispatchEvent(new Event("ddh-session-ended"));
+      }
+      nativeContext = undefined;
+    }
+    if (!native && (code === "SIGNED_OUT" || (path !== "accounts" && code === "ACCOUNT_CHANGED")))
+      endWebSession(expected);
     const err = Error(code);
     if (response.status === 409 && code === "MLS_EPOCH_CONFLICT") {
       Object.assign(err, {
@@ -173,28 +192,38 @@ export async function post(
       (expected && expected !== v.context)
     )
       throw Error("ACCOUNT_CHANGED");
+    reauthProfile = undefined;
     nativeContext = v.context;
     connectivity(!v.disconnected);
   }
   if (native && (path === "logout" || path === "accounts") && v && typeof v === "object" && v.boot)
     restart(v.boot);
-  if (!native && path === "logout") signedOut();
+  if (
+    !native &&
+    (path === "logout" ||
+      (path === "accounts" &&
+        ["add", "clear", "switch"].includes((data as { action: string })?.action)))
+  )
+    endWebSession(expected);
   return v;
 }
 export const rpc: typeof web = async <T>(
   command: string,
   data?: unknown,
   signal?: AbortSignal,
-): Promise<T> =>
-  native
-    ? post("rpc", { command, data }, signal)
-    : web<T>(command, data, signal).then(
-        (result) => {
-          connectivity(true);
-          return result;
-        },
-        (e) => {
-          if (!signal?.aborted && e instanceof TypeError) connectivity(false);
-          throw e;
-        },
-      );
+): Promise<T> => {
+  if (native) return post("rpc", { command, data }, signal);
+  const expected = context();
+  return web<T>(command, data, signal).then(
+    (result) => {
+      connectivity(true);
+      return result;
+    },
+    (e) => {
+      if (e instanceof Error && (e.message === "ACCOUNT_CHANGED" || e.message === "SIGNED_OUT"))
+        endWebSession(expected);
+      if (!signal?.aborted && e instanceof TypeError) connectivity(false);
+      throw e;
+    },
+  );
+};

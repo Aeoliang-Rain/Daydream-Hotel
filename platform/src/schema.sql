@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS journal(
  request_id uuid NOT NULL, UNIQUE(traveler_id,dream_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS journal_history ON journal(traveler_id,dream_id,k,change_id DESC);
+CREATE INDEX IF NOT EXISTS journal_dream_change ON journal(dream_id,change_id DESC);
 CREATE TABLE IF NOT EXISTS checkpoint(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), boundary bigint NOT NULL, captured timestamptz NOT NULL DEFAULT now(),
  slot bigint UNIQUE, locked boolean NOT NULL DEFAULT false
@@ -128,7 +129,23 @@ CREATE TABLE IF NOT EXISTS live_record_size(
  traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
  k text NOT NULL, bytes int NOT NULL, PRIMARY KEY(traveler_id,dream_id,k)
 );
-CREATE INDEX IF NOT EXISTS size_by_dream ON live_record_size(dream_id,traveler_id) INCLUDE(bytes);
+-- Keep the dream quota scan narrow. The unfiltered index can turn each
+-- three-key removal into a scan of every live record for one traveler.
+DO $upgrade$
+DECLARE ns name := current_schema();
+BEGIN
+ IF EXISTS (
+   SELECT FROM pg_index WHERE indrelid='live_record_size'::regclass
+    AND indexrelid=to_regclass(format('%I.size_by_dream',ns))
+    AND NOT indisunique AND NOT indisclustered
+    AND pg_get_indexdef(indexrelid)=format(
+      'CREATE INDEX size_by_dream ON %I.live_record_size USING btree (dream_id, traveler_id) INCLUDE (bytes)',ns)
+ ) THEN
+   EXECUTE format('DROP INDEX %I.size_by_dream',ns);
+ END IF;
+END $upgrade$;
+CREATE INDEX IF NOT EXISTS size_by_dream ON live_record_size(dream_id,traveler_id)
+ INCLUDE(bytes) WHERE k NOT LIKE '@file/%';
 CREATE OR REPLACE FUNCTION update_live_record_size() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  IF NEW.digest IS NULL THEN
@@ -203,6 +220,16 @@ CREATE TABLE IF NOT EXISTS removal_review(
  actor uuid PRIMARY KEY REFERENCES traveler, token_hash text NOT NULL, plan_hash text NOT NULL,
  expires timestamptz NOT NULL
 );
+-- Durable intent for I/O performed between authorization and publication.
+-- One bounded reservation per upload part, including the generated thumbnail.
+CREATE TABLE IF NOT EXISTS chunk_staging(
+ file_id uuid NOT NULL, part int NOT NULL, base_key text NOT NULL,
+ object_key text NOT NULL, hash text NOT NULL, bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 524288),
+ target text NOT NULL, expires timestamptz NOT NULL,
+ PRIMARY KEY(file_id,part)
+);
+CREATE INDEX IF NOT EXISTS chunk_staging_expiry ON chunk_staging(target,expires);
+CREATE INDEX IF NOT EXISTS chunk_staging_object ON chunk_staging(object_key);
 CREATE TABLE IF NOT EXISTS chunk_retirement(
  object_key text PRIMARY KEY, hash text NOT NULL, bytes int NOT NULL,
  target text NOT NULL, batch uuid NOT NULL, actor uuid REFERENCES traveler,

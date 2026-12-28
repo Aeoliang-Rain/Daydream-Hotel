@@ -309,6 +309,64 @@ test("reject undeclared imports, indirect role crossing, opaque privacy and inco
   assert.throws(() => verifyProject(root), /PACKAGE_DIGEST_MISMATCH/);
 });
 
+test("radio reports observed playback in both layouts, including a rejected start", async () => {
+  const standard = await import("../examples/radio/frontend/regular.ts");
+  const large = await import("../examples/radio/frontend/large.ts");
+  const requested = { playing: true, plays: 1 };
+  const failed = { playback: { playing: false, plays: 0 } };
+  assert.equal(standard.view(requested, failed).actions[0].id, "play");
+  assert.match(standard.view(requested, failed).text, /已暂停.*0/);
+  assert.equal(large.view(requested, failed).title, "已暂停");
+  const actual = { playback: { playing: true, plays: 2 } };
+  assert.equal(large.view(failed.playback, actual).title, "正在播放");
+  assert.match(standard.view(failed.playback, actual).text, /正在播放.*2/);
+  assert.equal(standard.view(requested).actions[0].id, "pause");
+});
+
+test("local forwarding policies accept declared data only and never become executable modules", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "daydream-policy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const src = new URL("../examples/clipboard/", import.meta.url);
+  for (const dir of ["frontend", "local"]) mkdirSync(join(root, dir));
+  const put = (name, bytes) => writeFileSync(join(root, name), bytes);
+  const read = (name) => readFileSync(new URL(name, src), "utf8");
+  const m = JSON.parse(read("manifest.json"));
+  put("manifest.json", JSON.stringify(m));
+  put("frontend/main.ts", read("frontend/main.ts"));
+  const entry = m.entries.bridge.entry;
+  put(entry, read(entry));
+  const build = () => compileProject(root, web("esbuild"));
+  const { pkg } = await build();
+  assert.deepEqual(pkg, JSON.parse(read("dream.json")));
+  for (const data of [
+    null,
+    [],
+    {},
+    { operations: [] },
+    { operations: ["A", "A"] },
+    { operations: ["A".repeat(65)] },
+    { operations: ["bad name"] },
+    { operations: ["records.request"] },
+    { operations: ["records.request"], resources: ["unknown"] },
+    { operations: ["clipboard.read"], source: "extra" },
+  ]) {
+    put(entry, JSON.stringify(data));
+    await assert.rejects(build(), /INVALID_LOCAL_POLICY/);
+  }
+  put(entry, "{");
+  await assert.rejects(build(), /INVALID_LOCAL_POLICY/);
+  put(entry, read(entry));
+  m.entries.bridge.interface = 2;
+  m.entries.main.requires.bridge = 2;
+  put("manifest.json", JSON.stringify(m));
+  await assert.rejects(build(), /INVALID_LOCAL_POLICY/);
+  m.entries.bridge.interface = m.entries.main.requires.bridge = 1;
+  m.entries.bridge.entry = "local/bridge.js";
+  put("local/bridge.js", "export function connect() {return {ready:true}}");
+  put("manifest.json", JSON.stringify(m));
+  await assert.rejects(build(), /INVALID_MODULE/);
+});
+
 test("private databases and folders require a local backend layer", async () => {
   const dir = fileURLToPath(new URL("../examples/keepsake/", import.meta.url));
   const { pkg, report } = await compileProject(dir, web("esbuild"));
@@ -373,7 +431,7 @@ test("privacy declarations checked during both compilation and verification of i
   const put = (name, value) =>
     writeFileSync(join(root, name), typeof value === "string" ? value : JSON.stringify(value));
   put("frontend/main.ts", "export function view(){return {title:'test',text:'',actions:[]}}");
-  put("local/bridge.js", "export function handle(){return {ok:true}}");
+  put("local/bridge.policy.json", { operations: ["records.request"], resources: ["diary"] });
   const m = read("manifest.json");
   m.entries.main.entry = "frontend/main.ts";
   m.entries.main.requires = { bridge: 1 };
@@ -382,7 +440,7 @@ test("privacy declarations checked during both compilation and verification of i
     version: "0.1.0",
     interface: 1,
     requires: {},
-    entry: "local/bridge.js",
+    entry: "local/bridge.policy.json",
   };
   const purpose = "查阅独立日记";
   const valid = { revision: 1, purpose, contents: ["日记正文", "填写日期"] };

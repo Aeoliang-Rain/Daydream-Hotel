@@ -202,8 +202,13 @@ fn decisions(
     Ok(out)
 }
 
-async fn preferences(t: &Transaction<'_>, point: Uuid, user: Option<Uuid>) -> Res<Vec<Row>> {
-    Ok(t.query("WITH bound AS (
+async fn preferences(
+    t: &Transaction<'_>,
+    point: Uuid,
+    user: Option<Uuid>,
+    writing: bool,
+) -> Res<Vec<Row>> {
+    let select = "WITH bound AS (
         SELECT (document->'profiles'->>'through')::bigint n FROM checkpoint_seal WHERE point=$1
       ), historical AS (
         SELECT DISTINCT ON(p.traveler) p.traveler,p.digest FROM recovery_profile p,bound
@@ -211,17 +216,34 @@ async fn preferences(t: &Transaction<'_>, point: Uuid, user: Option<Uuid>) -> Re
       )
       SELECT t.id,t.revision,p.digest FROM historical p JOIN traveler t ON t.id=p.traveler
       WHERE t.enabled AND NOT EXISTS (SELECT FROM legal_restriction r WHERE r.account=t.id) AND encode(sha256(convert_to(jsonb_build_object('name',t.name,'favorites',t.favorites)::text,'UTF8')),'hex')<>p.digest
-      ORDER BY t.id FOR UPDATE OF t",&[&point,&user]).await?)
+      ORDER BY t.id";
+    let locking;
+    let query = if writing {
+        locking = format!("{select} FOR UPDATE OF t");
+        locking.as_str()
+    } else {
+        select
+    };
+    Ok(t.query(query, &[&point, &user]).await?)
 }
 
-pub(crate) async fn run(
-    volume: &volume::Volume,
+#[derive(Clone, Copy, PartialEq)]
+struct Scope {
+    point: Uuid,
+    actor: Uuid,
+    operator: bool,
+    user: Option<Uuid>,
+    app: Option<Uuid>,
+    delegation: Option<Uuid>,
+}
+
+async fn admit(
     t: &Transaction<'_>,
     actor: Uuid,
     operator: bool,
-    cmd: &str,
     v: &Value,
-) -> Res<Value> {
+    writing: bool,
+) -> Res<Scope> {
     let point = hotel::id(v, "point")?;
     let (user, app) = match v["scope"].as_str() {
         Some("hotel") if operator => (None, None),
@@ -232,29 +254,125 @@ pub(crate) async fn run(
     if !v["traveler"].is_null() && user.is_none() || !v["dream"].is_null() && app.is_none() {
         return Err(DENIED);
     }
-    t.batch_execute("SET LOCAL lock_timeout='5s'; SELECT pg_advisory_xact_lock(208001)")
-        .await?;
+    if writing {
+        t.batch_execute("SET LOCAL lock_timeout='5s'; SELECT pg_advisory_xact_lock(208001)")
+            .await?;
+    } else {
+        t.batch_execute("SET LOCAL lock_timeout='5s'; SELECT pg_advisory_xact_lock_shared(208001)")
+            .await?;
+    }
     let delegation = if let Some(id) = app {
         authorize(t, actor, id, operator).await?
     } else {
         None
     };
-    if let Some(id) = user
-        && t.query_opt(
-            "SELECT 1 FROM traveler WHERE id=$1 AND enabled AND NOT EXISTS (SELECT FROM legal_restriction WHERE account=$1) FOR UPDATE",
-            &[&id],
-        )
-        .await?
-        .is_none()
-    {
-        return Err(DENIED);
+    if let Some(id) = user {
+        let check = "SELECT 1 FROM traveler WHERE id=$1 AND enabled AND NOT EXISTS (SELECT FROM legal_restriction WHERE account=$1)";
+        let locked;
+        let statement = if writing {
+            locked = format!("{check} FOR UPDATE");
+            locked.as_str()
+        } else {
+            check
+        };
+        if t.query_opt(statement, &[&id]).await?.is_none() {
+            return Err(DENIED);
+        }
     }
+    Ok(Scope {
+        point,
+        actor,
+        operator,
+        user,
+        app,
+        delegation,
+    })
+}
+
+// Kept only by the in-flight HTTP request. Never issue a confirmation token
+// until the entire selected scope has been checked and projected.
+#[derive(Default)]
+pub(crate) struct Inspection {
+    previous: Option<(Scope, i64, String, i64)>,
+    cursor: seals::InspectionCursor,
+}
+impl Inspection {
+    pub(crate) async fn step(
+        &mut self,
+        volume: &volume::Volume,
+        t: &Transaction<'_>,
+        actor: Uuid,
+        operator: bool,
+        v: &Value,
+    ) -> Res<Option<Value>> {
+        let scope = admit(t, actor, operator, v, false).await?;
+        if self.previous.is_none() {
+            seals::validate(t, scope.point).await?;
+        }
+        let row = t
+            .query_opt(
+                "SELECT c.boundary,s.checksum,h.epoch FROM checkpoint c
+             JOIN checkpoint_seal s ON s.point=c.id CROSS JOIN hotel_instance h WHERE c.id=$1",
+                &[&scope.point],
+            )
+            .await?
+            .ok_or(REVIEW)?;
+        let cutoff: i64 = row.get(0);
+        let identity = (scope, cutoff, row.get::<_, String>(1), row.get::<_, i64>(2));
+        if let Some(prior) = &self.previous {
+            if prior.0 != scope {
+                return Err(DENIED);
+            }
+            if prior != &identity {
+                return Err(REVIEW);
+            }
+        } else {
+            self.previous = Some(identity);
+        }
+        let (done, _) = self
+            .cursor
+            .advance(t, volume, cutoff, scope.user, scope.app, true)
+            .await?;
+        if !done {
+            return Ok(None);
+        }
+        project(t, scope, cutoff, "inspect", v).await.map(Some)
+    }
+}
+
+pub(crate) async fn run(
+    volume: &volume::Volume,
+    t: &Transaction<'_>,
+    actor: Uuid,
+    operator: bool,
+    cmd: &str,
+    v: &Value,
+) -> Res<Value> {
+    let scope = admit(t, actor, operator, v, cmd == "restore").await?;
     if cmd == "restore" {
         t.batch_execute("LOCK TABLE encrypted_recipient,encrypted_edition,encrypted_release,managed_item,secure_room,secure_member,secure_message,secure_media,device_identity IN SHARE MODE").await?;
     }
-    let (cutoff, _) = seals::inspect(t, volume, point, user, app).await?;
+    let (cutoff, _) = seals::inspect(t, volume, scope.point, scope.user, scope.app).await?;
+    project(t, scope, cutoff, cmd, v).await
+}
+
+async fn project(
+    t: &Transaction<'_>,
+    scope: Scope,
+    cutoff: i64,
+    cmd: &str,
+    v: &Value,
+) -> Res<Value> {
+    let Scope {
+        point,
+        actor,
+        operator,
+        user,
+        app,
+        delegation,
+    } = scope;
     let profiles = if app.is_none() {
-        preferences(t, point, user).await?
+        preferences(t, point, user, cmd == "restore").await?
     } else {
         vec![]
     };
@@ -288,6 +406,12 @@ pub(crate) async fn run(
     let changes = profiles.len() + total - protected;
     let plan = format!("{:x}", h.finalize());
     if cmd == "inspect" {
+        // Long scans must not extend a delegated lease beyond its deadline.
+        if let Some(id) = app
+            && authorize(t, actor, id, operator).await? != delegation
+        {
+            return Err(DENIED);
+        }
         let mut result = json!({"changes":changes,"protected":protected,"profiles":profiles.len(),"conflictCount":conflicts.len(),
             "files":files,
             "conflicts":[],"requiresAdmin":!operator && !conflicts.is_empty()});

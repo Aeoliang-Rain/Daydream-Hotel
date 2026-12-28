@@ -157,6 +157,7 @@ pub(super) async fn handle(
     if tone_changed {
         let dark = effective_dark_mode(&s.product);
         let _ = crate::system_verification::apply_titlebar_theme(s.port, dark);
+        crate::desktop::theme_changed();
     }
     Ok(result)
 }

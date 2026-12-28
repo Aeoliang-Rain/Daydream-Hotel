@@ -1133,11 +1133,30 @@ pub(crate) async fn sync_pull_prepare(
     m: &Value,
     data: &Value,
     sync_key: Option<&[u8; 32]>,
+    auth: &Value,
 ) -> Res<SyncPullPlan> {
     let (instance, uid, app, epoch) = scope;
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
     }
+    // A silent pull carries ciphertext only. It never creates a login or grants
+    // read access. Require the same live traveler session as an interactive run.
+    let live = session(t, instance, auth).await?;
+    if auth["visit"] != live.operation
+        || auth["ordinaryRestore"] == true
+        || data.get("pairedReader").is_some()
+        || data.get("delegation").is_some()
+    {
+        return Err(SESSION);
+    }
+    t.query_opt(
+        "SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3
+                 AND expires>clock_timestamp() AND NOT ended FOR SHARE",
+        &[&live.operation, &uid, &fingerprint(&auth["privacySession"])],
+    )
+    .await?
+    .ok_or(SESSION)?;
+    let package = text(data, "digest")?;
     let master_key = sync_key.ok_or(Fault(409, "SYNC_KEY_UNAVAILABLE"))?;
     let local_digest = m["layers"]
         .as_object()
@@ -1184,6 +1203,27 @@ pub(crate) async fn sync_pull_prepare(
         }
         let cap = if kind == "folder" { "fileRead" } else { "read" };
         control::allowed(t, uid, Some(app), cap).await?;
+        let granted = if kind == "folder" {
+            t.query_opt(
+                "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2
+                         AND cap='fileRead' FOR SHARE",
+                &[&uid, &app],
+            )
+            .await?
+        } else {
+            t.query_opt(
+                "SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2
+                         AND package=$3 AND cap='read' FOR SHARE",
+                &[&uid, &app, &package],
+            )
+            .await?
+        };
+        if granted.is_none() {
+            if filter_resource.is_some() {
+                return Err(DENIED);
+            }
+            continue;
+        }
 
         let Some(obj_row) = t
             .query_opt(

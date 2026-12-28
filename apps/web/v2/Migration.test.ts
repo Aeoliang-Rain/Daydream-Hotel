@@ -87,6 +87,20 @@ describe("creator data operations", () => {
       expect(validSource(source)).toBe(false);
     }
   });
+  it("bounds JSONL before parsing an excess line and honours cancellation", async () => {
+    const input = Array.from({ length: 5000 }, (_, i) =>
+      JSON.stringify({ id: `row-${i}`, data: { title: "样本" } }),
+    ).join("\n");
+    const file = textFile(input, "records.jsonl");
+    expect((await prepareImport(file, 1, mapping)).records).toBe(5000);
+    const excess = textFile(`${input}\n  \nnot-json`, "excess.jsonl");
+    await expect(prepareImport(excess, 1, mapping)).rejects.toThrow("DATA_PACKAGE_TOO_LARGE");
+    const controller = new AbortController();
+    const checking = prepareImport(file, 1, mapping, controller.signal);
+    controller.abort();
+    await expect(checking).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   it("retains JSONL scalar types and rejects credentials and attachments on member rows", async () => {
     const member = crypto.randomUUID();
     const row = { id: "book", data: { read: false, year: 2025, note: null }, member };
@@ -160,6 +174,36 @@ describe("creator data operations", () => {
     await expect(
       upload(api, t, { ...data, sha256: "bad" }, new AbortController().signal, () => {}),
     ).rejects.toThrow("BATCH_CONFLICT");
+  });
+  it("reads a partial final chunk and reports a structured error for surplus bytes", async () => {
+    const size = 256 * 1024;
+    const data = new Uint8Array(size + 17);
+    data.set(new TextEncoder().encode("DDHDATA1"));
+    const pkg = await prepareImport(new File([data], "tail.ddh"), 1, mapping);
+    const t = task(pkg);
+    t.kind = "export";
+    t.state = "ready";
+    let surplus = false;
+    const api = {
+      ...studioData(async <T>() => ({}) as T, "books"),
+      download: async (_id: string, offset: number) => {
+        const chunk = offset && surplus ? new Uint8Array(18) : data.slice(offset, offset + size);
+        return {
+          offset,
+          total: t.total,
+          chunk: Buffer.from(chunk).toString("base64"),
+          sha256: await fingerprint(chunk),
+        };
+      },
+    };
+    const progress: number[] = [];
+    const go = () => download(api, t, new AbortController().signal, (n) => progress.push(n));
+    expect(await go()).toEqual(data);
+    expect(progress).toEqual([size, data.length]);
+    surplus = true;
+    progress.length = 0;
+    await expect(go()).rejects.toThrow("CORRUPT_DOWNLOAD");
+    expect(progress).toEqual([size]);
   });
   it("accepts only ciphertext with valid chunk and complete digest", async () => {
     const bytes = new TextEncoder().encode("DDHDATA1encrypted-fixture");

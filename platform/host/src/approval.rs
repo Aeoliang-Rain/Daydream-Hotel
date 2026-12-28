@@ -117,6 +117,22 @@ impl Session {
             task.close();
         }
     }
+    // Browser exit, timeout and RPC completion may race a later launch.
+    // Only full logout/window teardown is allowed to clear unrelated reservations.
+    fn finish_task(&mut self, id: Uuid, until: Instant) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|task| task.id == id && task.until == until)
+        {
+            if self.launching == Some(id) {
+                self.launching = None;
+            }
+            if let Some(task) = self.active.take() {
+                task.close();
+            }
+        }
+    }
     fn retire_active_gracefully(&mut self, grace: Duration) {
         if let Some(task) = self.active.take() {
             schedule_delayed_channel_drop(task.channel, grace);
@@ -211,9 +227,8 @@ fn spawn_task_watcher(
             if let Some(c) = lock.as_mut()
                 && c.session_gen == session_gen
                 && let Some(session) = c.privacy.as_mut()
-                && session.active.as_ref().is_some_and(|a| a.id == id)
             {
-                session.clear_active();
+                session.finish_task(id, until);
             }
         }
     });
@@ -223,6 +238,13 @@ fn apply_non_pending(c: &mut Connection, cmd: &str, data: &Value, grace: Duratio
     let Some(session) = c.privacy.as_mut() else {
         return;
     };
+    if matches!(cmd, "cancelPrivacy" | "endPrivacyRun")
+        && session
+            .launching
+            .is_some_and(|id| data["prompt"] == id.to_string())
+    {
+        session.launching = None;
+    }
     let should_clear = match session.active.as_ref() {
         Some(active) if cmd == "endPrivacyRun" => {
             data.get("prompt").is_none_or(Value::is_null)
@@ -233,7 +255,9 @@ fn apply_non_pending(c: &mut Connection, cmd: &str, data: &Value, grace: Duratio
     };
     if should_clear {
         if matches!(cmd, "cancelPrivacy" | "endPrivacyRun") {
-            session.clear_active();
+            if let Some(task) = session.active.as_ref() {
+                session.finish_task(task.id, task.until);
+            }
         } else {
             // Terminal polling states (completed / approved / cancelled / expired):
             // remove active task immediately so no new CONNECTs can arrive, while
@@ -358,8 +382,8 @@ async fn rollback_launch(weak: &std::sync::Weak<Local>, session_gen: u64, id: Uu
         if account.launching == Some(id) {
             account.launching = None;
         }
-        if account.active.as_ref().is_some_and(|a| a.id == id) {
-            account.clear_active();
+        if let Some(task) = account.active.as_ref().filter(|a| a.id == id) {
+            account.finish_task(id, task.until);
         }
     }
 }
@@ -472,8 +496,17 @@ async fn commit_launch(s: &Shared, session_gen: u64, id: Uuid, task: Task) -> Ou
         return Err(fail(StatusCode::CONFLICT, "PRIVACY_IN_PROGRESS"));
     }
     account.launching = None;
+    #[cfg(windows)]
+    let prepared = task.browser.clone();
     if let Some(prev) = account.active.replace(task) {
         prev.close();
+    }
+    #[cfg(windows)]
+    if let Some(browser) = prepared
+        && browser.start().is_err()
+    {
+        account.clear_active();
+        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
     }
     Ok(())
 }
@@ -1032,7 +1065,8 @@ mod tests {
                 .is_err()
         );
 
-        // Browser exit watcher clears `session.active` immediately when the browser exits.
+        // The watcher is bound to this particular installation of the task.
+        let until = c.privacy.as_ref().unwrap().active.as_ref().unwrap().until;
         let session_gen = c.session_gen;
         let host: Shared = Arc::new(Local {
             access: std::sync::Mutex::new(Access::new("ticket")),
@@ -1041,13 +1075,7 @@ mod tests {
             connection: tokio::sync::Mutex::new(Some(c)),
         });
         let (tx, rx) = tokio::sync::oneshot::channel();
-        spawn_task_watcher(
-            Arc::downgrade(&host),
-            session_gen,
-            new_id,
-            Instant::now() + Duration::from_secs(60),
-            Some(rx),
-        );
+        spawn_task_watcher(Arc::downgrade(&host), session_gen, new_id, until, Some(rx));
         let _ = tx.send(());
         tokio::time::sleep(Duration::from_millis(50)).await;
         let guard = host.connection.lock().await;
@@ -1055,6 +1083,23 @@ mod tests {
             !guard.as_ref().unwrap().privacy.as_ref().unwrap().has_active(),
             "browser exit watcher must clear active task immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn late_watcher_preserves_new_reservation_and_reissued_task() {
+        let id = Uuid::new_v4();
+        let mut c = connection_with_active_prompt(id);
+        let session = c.privacy.as_mut().unwrap();
+        let old = session.active.as_ref().unwrap().until;
+        let next = Uuid::new_v4();
+        session.launching = Some(next);
+        session.finish_task(id, old);
+        assert_eq!(session.launching, Some(next));
+        session.install_test_active(id, false);
+        session.active.as_mut().unwrap().until = old + Duration::from_secs(5);
+        session.finish_task(id, old);
+        assert_eq!(session.active.as_ref().unwrap().id, id);
+        assert_eq!(session.launching, Some(next));
     }
 
     #[tokio::test]

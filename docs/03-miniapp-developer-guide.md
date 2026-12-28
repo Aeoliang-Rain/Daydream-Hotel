@@ -1,5 +1,7 @@
 # Daydream Hotel 小程序开发者指南（SDK 3.1）
 
+> **旧版小程序指南**　本文中的 SDK 3.1、脚手架、开发宿主和发布流程仅供旧工程追溯与兼容回归。现行平台 0.3.1 的独立 SDK 为 0.5.1，请从[教学示例](../platform/examples/README.md)和[版本对照](../platform/versions.md)开始。
+
 本文面向纯前端小程序作者，说明 SDK 3.1 的工程约束、清单 schema、运行时 API、Storage v2、受控网络出口与 WASI CLI 命令。平台不提供服务器端脚本执行能力；所有持久化、文件、网络和计算能力都必须通过宿主提供的受控接口完成。
 
 ## 按可用额度启动
@@ -62,7 +64,7 @@ pnpm miniapp:build tea-time
 | `build` | `<slug> 或 --all` | 构建并生成调试包，同时在 `dist-plugins` 生成开发清单 |
 | `pack` | `<slug> 或 --all` | 构建并写入 `dist-plugins-pack/<slug>/<slug>.ddapp.json` |
 | `publish` | `<slug> [--dir <目录>] [--seed-from <目录>] [--expected-registry-sha256 <摘要>] [--delete]` | 将单盒发布到插件目录，支持种子与预期摘要校验，`--delete` 用于移除发布项 |
-| `dev` | `<slug>` | 监听单盒变更并持续构建，配合 `pnpm dev` 启动开发宿主 |
+| `dev` | `<slug>` | 监听单盒变更并持续构建，仅用于旧版小程序 |
 | `registry` | `<slug> 或 --all` | 校验清单和房号唯一性后退出 |
 | `help` | `--help` 或 `-h` | 打印用法 |
 
@@ -523,11 +525,11 @@ KV 支持三种作用域：
 
 `pnpm miniapp:pack tea-time` 生成 `dist-plugins-pack/tea-time/tea-time.ddapp.json`。该文件包含 `item`、`manifest`、`code`、`css`，若存在 WASM 资产则还包含带 `base64` 的 `wasmAssets`；单个调试包读取上限 10 MiB。在账户启用开发者模式后，可以导入单个 `.ddapp.json`，或同时选取 `manifest.json`、`entry.js`、可选 `style.css` 与 `.wasm` 文件。同名重复、混合格式、指纹不符、资源编码无效或超限都会拒绝。每个会话最多保留 5 个调试包，按入口、样式、清单与 WASM 字节合计不超过 16 MiB；单盒清单、脚本、样式分别最多 16 KiB、512 KiB、256 KiB，WASM 最多 8 个合计 4 MiB。
 
-在开发沙盒卡片进入 `/app/tea-time?sandbox=1`。开发时可在单独终端执行 `pnpm miniapp:dev tea-time` 监听单盒构建，再通过 `pnpm dev` 启动开发宿主；单盒开发输出仅含选中房间，恢复全量时执行 `pnpm build`。本地沙盒和正式房间分区独立，同名不会回退。沙盒不产生收藏和大堂动态，也不允许正式区专属的发布类操作。卸载只丢弃内存中的调试包，切换用户会清除全部会话调试包。确认清空会递增分区代次并移除数据与文件；若代次已变化，接口返回 `SANDBOX_RESET`，客户端应刷新分区状态后重试。断线或附件清理失败时，点击重试清空会重放原操作并返回原回执；若其他设备已清空或旧回执已过期，点击同步最新分区状态可保留新数据并恢复预览，再次清空需要单独确认。待删未完成时暂停进入。
+在开发沙盒卡片进入 `/app/tea-time?sandbox=1`。旧工程曾配合 `pnpm miniapp:dev tea-time` 监听单盒构建，当时的开发宿主使用根命令 `pnpm dev`。该命令现仅运行 v2 界面开发服务。旧版单盒开发输出仅含选中房间，兼容回归通过 `pnpm build` 恢复全量构建。本地沙盒和正式房间分区独立，同名不会回退。沙盒不产生收藏和大堂动态，也不允许正式区专属的发布类操作。卸载只丢弃内存中的调试包，切换用户会清除全部会话调试包。确认清空会递增分区代次并移除数据与文件；若代次已变化，接口返回 `SANDBOX_RESET`，客户端应刷新分区状态后重试。断线或附件清理失败时，点击重试清空会重放原操作并返回原回执；若其他设备已清空或旧回执已过期，点击同步最新分区状态可保留新数据并恢复预览，再次清空需要单独确认。待删未完成时暂停进入。
 
 ### 8.2 发布与检查
 
-正式发布使用[部署手册](deployment.md)中的受控目录与预期清单摘要。增量发布示例：
+旧版发布流程使用[历史部署手册](deployment.md)中的受控目录与预期清单摘要。以下保留当时的增量发布示例。
 
 ```sh
 pnpm miniapp:publish tea-time --dir <活动目录> --expected-registry-sha256 <旧清单摘要>

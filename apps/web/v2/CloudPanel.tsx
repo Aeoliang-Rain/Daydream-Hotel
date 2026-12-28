@@ -166,7 +166,13 @@ export function FunctionConsent({
 }
 
 const admin = functionAdministration(rpc);
-export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) => void }) {
+export function FunctionSettings({
+  run,
+  allow,
+}: {
+  run: (job: () => Promise<unknown>) => void;
+  allow: (event: React.ChangeEvent<HTMLInputElement>) => boolean;
+}) {
   const styles = useStyles();
   const [value, show] = useState<FunctionPolicy>();
   const [count, set] = useState("");
@@ -233,10 +239,13 @@ export function FunctionSettings({ run }: { run: (job: () => Promise<unknown>) =
             三种联网模式都要求酒店已配置服务路由，每次付费调用还需旅者确认。
           </p>
           <Switch
+            className="adminSwitch"
             label="开放酒店云函数"
             checked={value.enabled}
             disabled={busy}
-            onChange={(_, d) => save(d.checked)}
+            onChange={(event, d) => {
+              if (allow(event)) save(d.checked);
+            }}
           />
           <Field
             label="每分钟调用上限"

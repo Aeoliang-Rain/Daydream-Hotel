@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { net, networkSettings, networkStatus } from "./sdk/dist/network.js";
@@ -94,6 +95,7 @@ export async function verifyNetwork(args) {
     await settings("admin", [instance, developer, traveler, loopback], "forecast", app);
     await settings("traveler", [traveler], "forecast", app);
   }
+  await verifySettingsConcurrency({ rpc, db, ctx, caller, actor, developer, instance, traveler });
   for (const [app, order] of [
     [ctx, ["developer", "traveler", "instance"]],
     [second, ["instance", "developer", "traveler"]],
@@ -183,6 +185,60 @@ export async function verifyNetwork(args) {
   console.log(
     "Network policy: 2 signed projects, 3 providers, per-person address, explicit methods, default denial, no implicit target replacement, revoked stream/SSE/socket, interrupted local transport, quota contention OK",
   );
+}
+
+async function verifySettingsConcurrency({ rpc, db, ctx, caller, actor, developer, instance, traveler }) {
+  const { dream, digest } = ctx;
+  const service = "forecast";
+  const admin = networkSettings(caller("admin", "alice"), dream);
+  const personal = networkSettings(caller("traveler", actor), dream);
+  const current = async (api) => (await api.list()).items.find((item) => item.service.id === service);
+  const before = await current(admin);
+  const own = await current(personal);
+  // Hold a normal shared policy lock. Reads, rejected non-owner saves and
+  // a traveler's own write must all finish before the lock is released.
+  await db.query("BEGIN");
+  let elapsed, blocked;
+  try {
+    await db.query("SELECT pg_advisory_xact_lock_shared(208002)");
+    const start = performance.now();
+    const operations = Promise.all([
+      current(admin),
+      // verifyPolicy's synthetic creator owns neither weather project.
+      rpc("networkSettings", {
+        dream, digest, service, op: "save", revision: null, urls: [developer],
+      }, "studio", 403, "policyguest"),
+      personal.save(digest, service, own.revision, [traveler]),
+    ]);
+    const result = await Promise.race([operations, delay(4000, null, { ref: false })]);
+    elapsed = Math.round(performance.now() - start);
+    blocked = (await db.query(
+      "SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+    )).rowCount;
+    assert.equal(blocked, 0, "network settings waited on the global policy writer lock");
+    assert.ok(result, "settings operations did not finish under a shared policy lock");
+    assert.deepEqual(result[0], before);
+    assert.equal(result[1].error, "NETWORK_DENIED");
+    assert.notEqual(result[2].revision, own.revision);
+    assert.equal((await current(personal)).revision, result[2].revision);
+  } finally {
+    await db.query("ROLLBACK");
+  }
+  const choices = [[instance], [developer]];
+  const results = await Promise.all(choices.map((urls) => rpc("networkSettings", {
+    dream, digest, service, urls, op: "save", revision: before.revision,
+  }, "admin", [200, 409])));
+  const winner = results.findIndex((item) => item.revision);
+  assert.notEqual(winner, -1);
+  assert.equal(results[1 - winner].error, "NETWORK_SETTINGS_CHANGED");
+  const after = await current(admin);
+  assert.notEqual(after.revision, before.revision);
+  assert.equal(after.revision, results[winner].revision);
+  assert.deepEqual(after.urls, choices[winner]);
+  await admin.save(digest, service, after.revision, before.urls);
+  console.log("PASS network settings read, role denial, personal write and same-revision race", {
+    sharedProbeMs: elapsed, blocked, winner, finalVersion: after.revision, finalUrls: after.urls,
+  });
 }
 
 // A compatible release adds an endpoint without replacing the running

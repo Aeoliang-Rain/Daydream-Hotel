@@ -6,7 +6,10 @@ use std::{
     io,
     path::Path,
     process::{Child, Command},
-    sync::{Mutex as SyncMutex, OnceLock},
+    sync::{
+        Mutex as SyncMutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 use uuid::Uuid;
@@ -18,6 +21,10 @@ enum Event {
     Open(String),
     Shortcut(String),
     Quit,
+}
+static THEME_CHANGED: AtomicBool = AtomicBool::new(false);
+pub(super) fn theme_changed() {
+    THEME_CHANGED.store(true, Ordering::Relaxed);
 }
 static TX: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
 static STATUS: SyncMutex<BTreeMap<String, &'static str>> = SyncMutex::new(BTreeMap::new());
@@ -74,6 +81,7 @@ struct Window {
     server: JoinHandle<io::Result<()>>,
     visible: Option<Child>,
     browser: Option<Arc<SpawnedBrowser>>,
+    startup_retry: Option<StartupRetry>,
     verifier: Option<crate::system_verification::Registration>,
     profile: Option<String>,
     scratch: Option<PathBuf>,
@@ -84,10 +92,14 @@ impl Drop for Window {
     fn drop(&mut self) {
         self.server.abort();
         disarm_desktop_window(&self.local);
-        self.browser = None;
-        if !self.visible() {
-            self.cleanup();
+        if let Some(browser) = self.browser.take() {
+            browser.terminate_job();
         }
+        if let Some(mut child) = self.visible.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.cleanup();
         clear_shortcuts(self.local.port);
     }
 }
@@ -124,6 +136,15 @@ fn ticket_headers(s: &Local) -> HeaderMap {
     );
     h
 }
+struct StartupRetry {
+    shortcut: Option<String>,
+}
+fn should_retry_start(access: &Access, exit: Option<std::process::ExitStatus>) -> bool {
+    exit.is_some_and(|status| !status.success())
+        && access.boot.is_some()
+        && access.born.elapsed() < Duration::from_secs(10)
+}
+
 impl Window {
     async fn new(
         dir: &Path,
@@ -132,13 +153,15 @@ impl Window {
         manager: bool,
     ) -> io::Result<Self> {
         let (_, local, server) = listener(dir.join("web"), product.to_owned()).await?;
-        // Background/unshown windows must not carry an active boot token until `show()` arms them.
-        local.access.lock().unwrap().boot = None;
+        // Require a registered renderer even for the initial background-only
+        // listener. Native auto-restore calls the local handlers directly.
+        disarm_desktop_window(&local);
         Ok(Self {
             local,
             server: tokio::spawn(server),
             visible: None,
             browser: None,
+            startup_retry: None,
             verifier: None,
             scratch: None,
             background: None,
@@ -220,9 +243,52 @@ impl Window {
         }
     }
     fn visible(&mut self) -> bool {
-        self.visible
+        // A failed status query alone is not a close notification. The retained
+        // handle identifies the same process even when a compatibility layer
+        // cannot report its exit code through Child::try_wait.
+        let Some(child) = self.visible.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(status) => status.is_none(),
+            Err(_) => self
+                .browser
+                .as_ref()
+                .is_some_and(|browser| browser.is_alive()),
+        }
+    }
+    fn detach_renderer(&mut self) {
+        self.verifier = None;
+        self.visible = None;
+        self.startup_retry = None;
+        crate::disarm_desktop_window(&self.local);
+        if let Some(browser) = self.browser.take() {
+            browser.terminate_job();
+        }
+        self.cleanup();
+    }
+    async fn recover_startup(&mut self, edge: &Path) -> bool {
+        let Some(retry) = self.startup_retry.take() else {
+            return false;
+        };
+        let exit = self
+            .visible
             .as_mut()
-            .is_some_and(|p| matches!(p.try_wait(), Ok(None)))
+            .and_then(|child| child.try_wait().ok().flatten());
+        let initial = {
+            let access = self.local.access.lock().unwrap();
+            if !should_retry_start(&access, exit) {
+                return false;
+            }
+            access.initial.clone()
+        };
+        // Start with a fresh job, private directory and one-time activation.
+        let recovered = self
+            .show(edge, &initial, retry.shortcut.as_deref())
+            .await
+            .is_ok();
+        self.startup_retry = None;
+        recovered
     }
     async fn show(&mut self, edge: &Path, initial: &str, shortcut: Option<&str>) -> io::Result<()> {
         if self.visible() {
@@ -231,6 +297,10 @@ impl Window {
             }
             tray::window(self.visible.as_ref().unwrap().id(), false);
             return Ok(());
+        }
+        if self.visible.is_some() {
+            // An explicit reopen may arrive before the next coordinator tick.
+            self.detach_renderer();
         }
         let signed = {
             let mut state = self.local.connection.lock().await;
@@ -263,42 +333,52 @@ impl Window {
                 return Err(err);
             }
         };
-        let mut child = match Command::new(edge)
-            .arg(format!("--app={launch_url}"))
-            .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .args(crate::EDGE_UI_ARGS)
-            .arg("--disable-extensions")
-            .arg("--disable-background-networking")
-            .arg("--disable-sync")
-            .arg("--disable-background-mode")
-            .arg("--window-size=1280,840")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .spawn()
-        {
+        let (mut child, browser) = match crate::SpawnedBrowser::prepare(
+            Command::new(edge)
+                .arg(format!("--app={launch_url}"))
+                .arg("--no-first-run")
+                .arg("--no-default-browser-check")
+                .args(crate::EDGE_UI_ARGS)
+                .arg("--disable-extensions")
+                .arg("--disable-background-networking")
+                .arg("--disable-sync")
+                .arg("--disable-background-mode")
+                .arg("--window-size=1280,840")
+                .arg(format!("--user-data-dir={}", profile.display())),
+            None,
+        ) {
             Ok(child) => child,
             Err(err) => {
                 let _ = std::fs::remove_dir_all(&profile);
                 return Err(err);
             }
         };
-        let Some(browser) = crate::SpawnedBrowser::from_child(&child).map(Arc::new) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&profile);
-            return Err(io::Error::other("Unable to bind browser process"));
-        };
         crate::arm_desktop_window(&self.local, next_access, browser.clone(), bootstrap_path);
         self.scratch = Some(profile);
+        if let Err(err) = browser.start() {
+            disarm_desktop_window(&self.local);
+            let _ = child.kill();
+            let _ = child.wait();
+            self.cleanup();
+            return Err(err);
+        }
         self.background.take();
         self.verifier = crate::system_verification::register(self.local.port, &child);
+        let owner = Arc::downgrade(&browser);
         self.browser = Some(browser);
         self.visible = Some(child);
+        self.startup_retry = Some(StartupRetry {
+            shortcut: shortcut.map(str::to_owned),
+        });
         let theme_port = self.local.port;
-        let dark = preferences::effective_dark_mode(&self.local.product);
+        let product = self.local.product.clone();
         tokio::spawn(async move {
             for _ in 0..25 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
+                if !owner.upgrade().is_some_and(|browser| browser.is_alive()) {
+                    break;
+                }
+                let dark = preferences::effective_dark_mode(&product);
                 if crate::system_verification::apply_titlebar_theme(theme_port, dark) {
                     break;
                 }
@@ -307,15 +387,7 @@ impl Window {
         Ok(())
     }
     async fn hide(&mut self) -> bool {
-        self.verifier = None;
-        self.visible = None;
-        // Terminate Job Object and disarm renderer BEFORE cleanup so any lingering
-        // Edge child processes exit immediately and never lock bootstrap.html.
-        crate::disarm_desktop_window(&self.local);
-        if let Some(browser) = self.browser.take() {
-            browser.terminate_job();
-        }
-        self.cleanup();
+        self.detach_renderer();
         clear_shortcuts(self.local.port);
         let mut lock = self.local.connection.lock().await;
         let Some(c) = lock.as_mut() else { return false };
@@ -357,6 +429,7 @@ impl Coordinator {
         for w in &mut self.windows {
             let activated = w.local.access.lock().unwrap().boot.is_none();
             if w.visible.is_some() && activated {
+                w.startup_retry = None;
                 w.update_profile()
             }
             if let Some(key) = &w.profile {
@@ -496,10 +569,23 @@ impl Coordinator {
         rx
     }
     async fn tick(&mut self, retiring: &mut tokio::task::JoinSet<()>) -> bool {
+        // Coalesce system notifications and preference writes across all
+        // visible accounts. Hidden accounts pick up current settings on show.
+        if THEME_CHANGED.swap(false, Ordering::Relaxed) {
+            let dark = preferences::effective_dark_mode(&self.product);
+            for window in &self.windows {
+                if window.verifier.is_some() {
+                    crate::system_verification::apply_titlebar_theme(window.local.port, dark);
+                }
+            }
+        }
         let mut closed = false;
         for i in (0..self.windows.len()).rev() {
             let w = &mut self.windows[i];
             if w.visible.is_some() && !w.visible() {
+                if w.recover_startup(&self.edge).await {
+                    continue;
+                }
                 closed = true;
                 if !w.hide().await {
                     let mut retired = self.windows.remove(i);
@@ -602,6 +688,7 @@ pub async fn run(dir: PathBuf, product: String, target: Option<String>) -> io::R
                Some(Event::Quit)|None=>{
                   exit_prompt = None;
                   for w in &mut manager.windows{
+                     w.startup_retry = None;
                      if w.visible(){tray::window(w.visible.as_ref().unwrap().id(),true)}
                   }
                   exiting=Some(std::time::Instant::now());

@@ -567,7 +567,8 @@ export function sealedHost(
         args && typeof args === "object" && !Array.isArray(args)
           ? { ...(args as Record<string, unknown>), deviceId: current.device.deviceId }
           : { deviceId: current.device.deviceId };
-      return local<T>(op, payload);
+      check();
+      return local<T>(op, { ...payload, dream: fixed.dream });
     },
     trustedDevices: async () => {
       check();
@@ -659,7 +660,7 @@ export function programSessions(
             return await host.mls.createGroup(input.groupId);
           case "syncWelcomes":
             if (!flags.has("read")) throw denied();
-            return { joined: await host.mls.syncWelcomes() };
+            return await host.mls.syncWelcomes();
           case "syncCommits":
             if (!flags.has("read") || typeof input.groupId !== "string") throw denied();
             return await host.mls.syncCommits(

@@ -1,5 +1,5 @@
 import { Button, Switch, Tab, TabList, makeStyles, tokens } from "@fluentui/react-components";
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   type Account,
   type Listing,
@@ -108,7 +108,7 @@ const useStyles = makeStyles({
       borderRadius: tokens.borderRadiusMedium,
       cursor: "pointer",
     },
-    "& input[type='checkbox']:not(.fui-Checkbox__input)": {
+    "& input[type='checkbox']:not(.fui-Checkbox__input):not(.fui-Switch__input)": {
       appearance: "none",
       position: "relative",
       width: "32px",
@@ -123,7 +123,7 @@ const useStyles = makeStyles({
       display: "inline-grid",
       placeItems: "center",
     },
-    "& input[type='checkbox']:not(.fui-Checkbox__input)::before": {
+    "& input[type='checkbox']:not(.fui-Checkbox__input):not(.fui-Switch__input)::before": {
       content: '""',
       width: "18px",
       height: "18px",
@@ -132,17 +132,18 @@ const useStyles = makeStyles({
       backgroundColor: tokens.colorNeutralBackground1,
       boxSizing: "border-box",
     },
-    "& input[type='checkbox']:not(.fui-Checkbox__input):checked::before": {
+    "& input[type='checkbox']:not(.fui-Checkbox__input):not(.fui-Switch__input):checked::before": {
       border: `1.5px solid ${tokens.colorCompoundBrandBackground}`,
       backgroundColor: tokens.colorCompoundBrandBackground,
     },
-    "& input[type='checkbox']:not(.fui-Checkbox__input):focus-visible::before": {
-      outlineWidth: "2px",
-      outlineStyle: "solid",
-      outlineColor: tokens.colorStrokeFocus2,
-      outlineOffset: "2px",
-    },
-    "& input[type='checkbox']:not(.fui-Checkbox__input):checked::after": {
+    "& input[type='checkbox']:not(.fui-Checkbox__input):not(.fui-Switch__input):focus-visible::before":
+      {
+        outlineWidth: "2px",
+        outlineStyle: "solid",
+        outlineColor: tokens.colorStrokeFocus2,
+        outlineOffset: "2px",
+      },
+    "& input[type='checkbox']:not(.fui-Checkbox__input):not(.fui-Switch__input):checked::after": {
       content: '""',
       position: "absolute",
       width: "5px",
@@ -178,7 +179,48 @@ const useStyles = makeStyles({
 type Run = (fn: () => Promise<unknown>) => void;
 const api = client(rpc);
 
-function LoginPolicy({ run }: { run: Run }) {
+type AllowSwitch = (event: React.ChangeEvent<HTMLInputElement>) => boolean;
+
+// A browser can retarget a tap in a gap to a nearby input or its label.
+// Only hit-test actual switch clicks. Keyboard and assistive activation
+// need no pointer, and a rejected input event cannot affect a later click.
+function useSwitchTarget() {
+  const press = useRef<PointerEvent | null>(null);
+  const rejected = useRef<Event | null>(null);
+  function reset() {
+    press.current = null;
+    rejected.current = null;
+  }
+  const capture = {
+    onPointerDownCapture(event: React.PointerEvent) {
+      press.current = event.nativeEvent;
+    },
+    onPointerCancelCapture: reset,
+    onKeyDownCapture: reset,
+    onClickCapture(event: React.MouseEvent) {
+      const point = press.current;
+      reset();
+      const target = event.target;
+      if (!point || !event.detail || !(target instanceof Element)) return;
+      const input = target.closest(".adminSwitch")?.querySelector("input");
+      if (!input || input.disabled) return;
+      const hit = input.ownerDocument.elementFromPoint?.(point.clientX, point.clientY);
+      if (
+        !hit ||
+        hit === input ||
+        Array.from(input.labels ?? []).some((label) => label.contains(hit))
+      )
+        return;
+      if (target === input) rejected.current = event.nativeEvent;
+      // A label would forward a second, coordinate-free click to its input.
+      else if (target.closest("label")) event.preventDefault();
+    },
+  };
+  const allow: AllowSwitch = (event) => event.nativeEvent !== rejected.current;
+  return { capture, allow };
+}
+
+function LoginPolicy({ run, allow }: { run: Run; allow: AllowSwitch }) {
   const [current, update] = useState<Policy>();
   const [selected, setSelected] = useState<LoginMethod[]>([]);
   const [saving, setSaving] = useState(false);
@@ -199,11 +241,13 @@ function LoginPolicy({ run }: { run: Run }) {
       {current &&
         (["external", "internal"] as const).map((m) => (
           <Switch
+            className="adminSwitch"
             key={m}
             disabled={saving}
             checked={selected.includes(m)}
             label={m === "internal" ? "内置认证" : "外部认证"}
-            onChange={(_, data) => {
+            onChange={(event, data) => {
+              if (!allow(event)) return;
               setSaved(false);
               setSelected((v) => (data.checked ? [...v, m] : v.filter((k) => k !== m)));
             }}
@@ -257,6 +301,7 @@ const sections: ReadonlyArray<{ id: AdminSection; label: string }> = [
 ];
 
 export function AdminView({ run, account }: { run: Run; account: Account }) {
+  const { capture, allow } = useSwitchTarget();
   const styles = useStyles();
   const [section, setSection] = useState<AdminSection>("catalog");
   const [apps, list] = useState<Listing[]>([]);
@@ -264,9 +309,34 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
   const [storageLoaded, setStorageLoaded] = useState(false);
   const [sharedPolicy, setSharedPolicy] = useState<Settings>();
   const tabsId = useId();
+  const tabs = useRef<HTMLDivElement>(null);
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+
+  useLayoutEffect(() => {
+    const bar = tabs.current;
+    const selected = bar?.ownerDocument.getElementById(`${tabsId}-tab-${section}`);
+    if (!bar || !selected) return;
+    // Keep the active tab visible without moving the page's vertical position.
+    const reveal = () => {
+      const bounds = bar.getBoundingClientRect();
+      const tab = selected.getBoundingClientRect();
+      if (tab.left < bounds.left) bar.scrollLeft += tab.left - bounds.left;
+      else if (tab.right > bounds.right) bar.scrollLeft += tab.right - bounds.right;
+    };
+    reveal();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(reveal) : undefined;
+    observer?.observe(bar);
+    observer?.observe(selected);
+    window.addEventListener("resize", reveal);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", reveal);
+    };
+  }, [section, tabsId]);
 
   const refreshCatalog = useCallback(async () => {
     list(await api.catalog());
+    setCatalogLoaded(true);
   }, []);
   const refreshStorage = useCallback(async () => {
     const [catalogApps, storageRows] = await Promise.all([
@@ -274,6 +344,7 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
       rpc<{ traveler: string; dream: string; bytes: number }[]>("storage"),
     ]);
     list(catalogApps);
+    setCatalogLoaded(true);
     report(storageRows);
     setStorageLoaded(true);
   }, []);
@@ -287,8 +358,9 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
   }, [section, storageLoaded, run, refreshCatalog, refreshStorage]);
 
   return (
-    <div className={styles.root} data-admin-root="true">
+    <div className={styles.root} data-admin-root="true" {...capture}>
       <TabList
+        ref={tabs}
         aria-label="酒店管理分组"
         selectedValue={section}
         onTabSelect={(_, d) => setSection(String(d.value) as AdminSection)}
@@ -312,30 +384,42 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
       >
         {section === "catalog" && (
           <>
-            <div className={styles.card} data-overview-card="protocol">
-              <ProtocolPanel run={run} refresh={refreshCatalog} />
-            </div>
-            <div className={styles.card} data-overview-card="edition">
-              <EditionPolicy apps={apps} run={run} refresh={refreshCatalog} />
-            </div>
             <section
               className={styles.card}
               data-overview-card="featured"
               aria-labelledby="featured-dreams-title"
             >
               <h2 id="featured-dreams-title">精选梦境</h2>
-              {!apps.length && <p>暂无已上架的梦境。</p>}
+              {catalogLoaded && !apps.length && (
+                <>
+                  <p>
+                    暂无已上架的梦境。先核对登录与构建设置，再请造梦者在造梦空间提交首个梦境、发布条款并上架。
+                  </p>
+                  <div className="row">
+                    <Button onClick={() => setSection("policy")}>核对认证与条款</Button>
+                    <Button onClick={() => setSection("sdk")}>查看构建方式与能力</Button>
+                  </div>
+                </>
+              )}
+              {apps.length > 0 && (
+                <p>
+                  已上架 {apps.length} 个梦境，其中 {apps.filter((app) => app.recommended).length}{" "}
+                  个已精选。打开开关即可在大厅推荐。
+                </p>
+              )}
               {apps.map((x) => (
                 <Switch
+                  className="adminSwitch"
                   key={x.id}
                   checked={x.recommended}
                   label={x.title}
-                  onChange={(_, v) =>
+                  onChange={(event, v) => {
+                    if (!allow(event)) return;
                     run(async () => {
                       await rpc("recommend", { dream: x.id, enabled: v.checked });
                       await refreshCatalog();
-                    })
-                  }
+                    });
+                  }}
                 />
               ))}
             </section>
@@ -350,11 +434,17 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
                 <Reports admin run={run} />
               </div>
             </section>
+            <div className={styles.card} data-overview-card="protocol">
+              <ProtocolPanel run={run} refresh={refreshCatalog} />
+            </div>
+            <div className={styles.card} data-overview-card="edition">
+              <EditionPolicy apps={apps} run={run} refresh={refreshCatalog} />
+            </div>
           </>
         )}
         {section === "policy" && (
           <>
-            <LoginPolicy run={run} />
+            <LoginPolicy run={run} allow={allow} />
             <OfflinePolicy run={run} />
             <LegalEditor />
             <LegalRights admin />
@@ -371,7 +461,7 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
               initial={sharedPolicy}
               onLoaded={setSharedPolicy}
             />
-            <FunctionSettings run={run} />
+            <FunctionSettings run={run} allow={allow} />
             <div className={styles.card}>
               <ConnectorSettings payer="instance" />
             </div>

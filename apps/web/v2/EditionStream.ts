@@ -19,18 +19,53 @@ const clients = new Set<Subscriber>();
 let close: (() => void) | undefined;
 let changed = false;
 
-export function listenEditions(items: Subscriber[]) {
+const terminalErrors = new Set([
+  "SIGNED_OUT",
+  "ACCOUNT_CHANGED",
+  "NATIVE_EXPIRED",
+  "SESSION_CLOSED",
+  "DENIED",
+  "POLICY_DENIED",
+  "OPERATION_DENIED",
+  "APPROVAL_REQUIRED",
+  "CAPABILITY_DISABLED",
+  "INVALID_PACKAGE",
+  "UNVERIFIED_BUILD",
+  "PROTOCOL_DISABLED",
+  "PROTOCOL_INCOMPATIBLE",
+  "PROTOCOL_HELD",
+  "VERSION_REVOKED",
+  "INVALID_WATCH",
+]);
+
+export function listenEditions(subscribers: Subscriber[]) {
   let closed = false;
   let current: WebSocket | undefined;
   let timer: number | undefined;
   let backoff = 1000;
   const controller = new AbortController();
-  function retry() {
+  const retired = new Set<Subscriber>();
+  function stop() {
     if (closed) return;
-    timer = window.setTimeout(connect, backoff);
+    closed = true;
+    controller.abort();
+    window.clearTimeout(timer);
+    const socket = current;
+    current = undefined;
+    socket?.close();
+  }
+  function retry() {
+    if (closed || hotelReachable() === false) return;
+    // Keep some delay even when randomness is near zero. A short-lived
+    // socket delivering its initial snapshot must not reset the backoff.
+    const delay = Math.round(backoff * (0.5 + Math.random() * 0.5));
+    timer = window.setTimeout(connect, delay);
     backoff = Math.min(backoff * 2, 30000);
   }
   async function connect() {
+    if (closed || hotelReachable() === false) return;
+    const items = subscribers.filter((item) => !retired.has(item));
+    if (!items.length) return stop();
     try {
       const result = await rpc<{ ticket: string }>(
         "versionChannel",
@@ -43,6 +78,7 @@ export function listenEditions(items: Subscriber[]) {
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       const socket = new WebSocket(url);
       current = socket;
+      const connectedAt = Date.now();
       socket.onopen = () => {
         if (!closed && current === socket) socket.send(result.ticket);
       };
@@ -69,32 +105,34 @@ export function listenEditions(items: Subscriber[]) {
             )
               throw Error("INVALID_WATCH");
           }
-          backoff = 1000;
           for (const [i, row] of rows.entries()) {
             if (closed) break;
-            items[i]?.receive(row);
+            const item = items[i];
+            if (!item || retired.has(item)) continue;
+            if (row.state === "DENIED" || row.state === "VERSION_REVOKED") retired.add(item);
+            item.receive(row);
           }
+          if (retired.size === subscribers.length) stop();
         } catch {
-          socket.close();
+          stop();
         }
       };
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (current !== socket) return;
         current = undefined;
+        if ([1002, 1003, 1007, 1008, 1009].includes(event?.code)) return stop();
+        if (Date.now() - connectedAt >= 30000) backoff = 1000;
         retry();
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof Error && terminalErrors.has(error.message)) return stop();
       retry();
     }
   }
   void connect();
-  return () => {
-    closed = true;
-    controller.abort();
-    window.clearTimeout(timer);
-    current?.close();
-  };
+  return stop;
 }
+
 // A single socket multiplexes the current workspace. Capture the generation
 // chosen by its owner. A switch invalidates outstanding tickets and callbacks.
 function refresh() {
@@ -118,15 +156,18 @@ export function watchEdition(binding: Binding, receive: Subscriber["receive"]) {
     binding,
     receive(event) {
       // A sibling may close this dream while dispatching the same batch.
-      if (clients.has(subscriber)) receive(event);
+      if (!clients.has(subscriber)) return;
+      if (event.state === "DENIED" || event.state === "VERSION_REVOKED") unsubscribe();
+      receive(event);
     },
   };
   if (!clients.size) window.addEventListener("hotel-connection", refresh);
   clients.add(subscriber);
   refresh();
-  return () => {
-    clients.delete(subscriber);
+  function unsubscribe() {
+    if (!clients.delete(subscriber)) return;
     if (!clients.size) window.removeEventListener("hotel-connection", refresh);
     refresh();
-  };
+  }
+  return unsubscribe;
 }

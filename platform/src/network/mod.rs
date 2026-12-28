@@ -89,6 +89,44 @@ fn service(m: &Value, key: &str) -> Res<Service> {
     serde_json::from_value(row.clone()).map_err(|_| BAD)
 }
 
+pub(crate) async fn admit_save(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    product: &str,
+    data: &Value,
+) -> Res<()> {
+    let app = id(data, "dream")?;
+    let package = field(data, "digest")?;
+    let row = t
+        .query_opt(
+            "SELECT d.owner_id,e.manifest FROM dream d JOIN edition e ON e.dream_id=d.id
+         AND e.digest=d.current_digest WHERE d.id=$1 AND e.digest=$2 AND NOT e.revoked",
+            &[&app, &package],
+        )
+        .await?
+        .ok_or(DENIED)?;
+    match product {
+        "admin" => (),
+        "studio" if row.get::<_, Uuid>(0) == uid => (),
+        "traveler"
+            if t.query_opt(
+                "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open'",
+                &[&uid, &app],
+            )
+            .await?
+            .is_some() =>
+        {
+            ()
+        }
+        _ => return Err(DENIED),
+    }
+    service(&row.get::<_, Value>(1), field(data, "service")?)?;
+    if !data["urls"].is_array() || data.get("revision").is_none() {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 pub(crate) async fn configure(
     t: &Transaction<'_>,
     uid: Uuid,

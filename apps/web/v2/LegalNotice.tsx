@@ -158,6 +158,7 @@ export function LegalNotice({
       <h1 ref={title} tabIndex={-1}>
         {view === "full" ? "首次使用声明与客户端隐私说明" : (greetings[app] ?? "初次见面，旅者")}
       </h1>
+      <small className="noticeHint">向下阅读，末尾可选择继续或退出。</small>
       {web && (
         <p>
           <strong>网页访问</strong>　为交付此页，{location.host}{" "}

@@ -2,7 +2,7 @@
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
-    sys::{jlong, jstring},
+    sys::{jint, jlong, jstring},
 };
 #[cfg(target_os = "android")]
 use std::sync::OnceLock;
@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 pub(crate) struct RuntimeSlot<T> {
     latest_generation: u64,
     stopped_through: u64,
-    active: Option<T>,
+    active: Option<(u64, T)>,
     notice: Option<String>,
 }
 
@@ -52,7 +52,7 @@ impl<T> RuntimeSlot<T> {
             return CommitStart::Stale { abort: runtime };
         }
         self.notice = Some(receipt);
-        let displaced = self.active.replace(runtime);
+        let displaced = self.active.replace((generation, runtime)).map(|(_, old)| old);
         CommitStart::Committed { displaced }
     }
 
@@ -63,7 +63,15 @@ impl<T> RuntimeSlot<T> {
         self.latest_generation = self.latest_generation.max(generation);
         self.stopped_through = self.stopped_through.max(generation);
         self.notice = None;
-        self.active.take()
+        self.active.take().map(|(_, old)| old)
+    }
+
+    fn active_at(&self, generation: u64) -> Option<&T> {
+        let (committed, active) = self.active.as_ref()?;
+        (generation == self.latest_generation
+            && generation == *committed
+            && generation > self.stopped_through)
+            .then_some(active)
     }
 
     pub(crate) fn notice(&self) -> Option<String> {
@@ -201,6 +209,54 @@ pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_start(
     }
 }
 
+// Only an existing, fully bound login can continue to display its live window.
+// This is not an automatic login. No saved profile or account identifier is read.
+fn window_session(generation: u64, signed_in: bool, bound: bool, changing: bool) -> i64 {
+    if signed_in && bound && !changing {
+        i64::try_from(generation).unwrap_or_default()
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_windowSession(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    generation: jlong,
+    port: jint,
+) -> jlong {
+    // Called on the UI thread. Keep both guards for one consistent snapshot.
+    // -1 requests a short retry. Zero means the old page cannot be reused.
+    let (Ok(generation), Ok(port)) = (u64::try_from(generation), u16::try_from(port)) else {
+        return 0;
+    };
+    let slot = match SLOT.try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::WouldBlock) => return -1,
+        Err(std::sync::TryLockError::Poisoned(_)) => return 0,
+    };
+    let Some((task, state)) = slot.active_at(generation) else {
+        return 0;
+    };
+    if state.port != port || task.is_finished() || state.product != "traveler" {
+        return 0;
+    }
+    let Ok(guard) = state.connection.try_lock() else {
+        return -1;
+    };
+    let Some(c) = guard.as_ref() else {
+        return 0;
+    };
+    window_session(
+        c.session_gen,
+        c.session.is_some(),
+        c.binding.owner.is_some(),
+        c.pending.is_some() || c.staged.is_some(),
+    )
+}
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_daydream_nativeapp_HotelActivity_stop(
@@ -238,7 +294,7 @@ struct Application {
 }
 static APP: OnceLock<Application> = OnceLock::new();
 
-pub(super) fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<(), ()> {
+pub(crate) fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<(), ()> {
     let data = std::path::Path::new(root).parent().ok_or(())?.to_owned();
     if !data.is_absolute() {
         return Err(());
@@ -255,16 +311,16 @@ pub(super) fn init(env: &JNIEnv<'_>, class: JClass<'_>, root: &str) -> Result<()
     }
     Ok(())
 }
-pub(super) fn storage_root() -> Result<PathBuf, ()> {
+pub(crate) fn storage_root() -> Result<PathBuf, ()> {
     Ok(APP.get().ok_or(())?.data.clone())
 }
-pub(super) fn crypt(label: &str, seal: bool, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
+pub(crate) fn crypt(label: &str, seal: bool, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
     operate(label, if seal { 1 } else { 2 }, data)
 }
-pub(super) fn erase(label: &str) -> Result<(), ()> {
+pub(crate) fn erase(label: &str) -> Result<(), ()> {
     operate(label, 3, &[]).map(drop)
 }
-pub(super) fn pin(title: &str, target: &str) -> Result<bool, ()> {
+pub(crate) fn pin(title: &str, target: &str) -> Result<bool, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -284,7 +340,7 @@ pub(super) fn pin(title: &str, target: &str) -> Result<bool, ()> {
     }
     result.map_err(|_| ())
 }
-pub(super) fn pending(ack: &str) -> Result<String, ()> {
+pub(crate) fn pending(ack: &str) -> Result<String, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -306,7 +362,7 @@ pub(super) fn pending(ack: &str) -> Result<String, ()> {
     }
     result.map_err(|_| ())
 }
-pub(super) fn reminder(ack: &str) -> Result<String, ()> {
+pub(crate) fn reminder(ack: &str) -> Result<String, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -328,7 +384,7 @@ pub(super) fn reminder(ack: &str) -> Result<String, ()> {
     }
     result.map_err(|_| ())
 }
-pub(super) fn login(url: &str, callback: u16, tunnel: bool) -> Result<(), ()> {
+pub(crate) fn login(url: &str, callback: u16, tunnel: bool, attempt: u64) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -337,11 +393,12 @@ pub(super) fn login(url: &str, callback: u16, tunnel: bool) -> Result<(), ()> {
         env.call_static_method(
             class,
             "openLogin",
-            "(Ljava/lang/String;IZ)Z",
+            "(Ljava/lang/String;IZJ)Z",
             &[
                 JValue::Object(&address),
                 JValue::Int(callback.into()),
                 JValue::Bool(tunnel.into()),
+                JValue::Long(attempt as i64),
             ],
         )?
         .z()
@@ -351,7 +408,7 @@ pub(super) fn login(url: &str, callback: u16, tunnel: bool) -> Result<(), ()> {
     }
     result.unwrap_or(false).then_some(()).ok_or(())
 }
-pub(super) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()> {
+pub(crate) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -375,7 +432,7 @@ pub(super) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()
     }
     result.unwrap_or(false).then_some(()).ok_or(())
 }
-pub(super) fn choose_login(request_json: &str) -> Result<Option<String>, ()> {
+pub(crate) fn choose_login(request_json: &str) -> Result<Option<String>, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -400,7 +457,7 @@ pub(super) fn choose_login(request_json: &str) -> Result<Option<String>, ()> {
     }
     result.map_err(|_| ())
 }
-pub(super) fn manage_local(request_json: &str) -> Result<Option<String>, ()> {
+pub(crate) fn manage_local(request_json: &str) -> Result<Option<String>, ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -425,13 +482,13 @@ pub(super) fn manage_local(request_json: &str) -> Result<Option<String>, ()> {
     }
     result.map_err(|_| ())
 }
-pub(super) fn private(message: &str) -> Result<i32, ()> {
+pub(crate) fn private(message: &str) -> Result<i32, ()> {
     match dialog(message, "chooseForRead")? {
         choice @ 0..=3 => Ok(choice),
         _ => Ok(0),
     }
 }
-pub(super) fn prompt_password(
+pub(crate) fn prompt_password(
     message: &str,
     create: bool,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, ()> {
@@ -531,6 +588,30 @@ pub(super) use jni_bridge::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_requires_one_committed_runtime_and_a_bound_login() {
+        let mut slot = RuntimeSlot::<u16>::default();
+        assert!(slot.begin_start(1));
+        assert_eq!(slot.active_at(1), None);
+        slot.commit_start(1, 8001, String::new());
+        assert_eq!(slot.active_at(1), Some(&8001));
+        assert!(slot.begin_start(2));
+        assert_eq!(slot.active_at(1), None);
+        assert_eq!(slot.active_at(2), None);
+        slot.commit_start(2, 8002, String::new());
+        assert_eq!(slot.stop(1), None);
+        assert_eq!(slot.active_at(2), Some(&8002));
+        assert_eq!(slot.stop(2), Some(8002));
+        assert_eq!(slot.active_at(2), None);
+
+        assert_eq!(window_session(7, true, true, false), 7);
+        assert_eq!(window_session(7, false, true, false), 0);
+        assert_eq!(window_session(7, true, false, false), 0);
+        assert_eq!(window_session(7, true, true, true), 0);
+        assert_eq!(window_session(0, true, true, false), 0);
+        assert_eq!(window_session(u64::MAX, true, true, false), 0);
+    }
 
     #[test]
     fn runtime_slot_generation_guard_blocks_stale_stop_and_stale_start() {

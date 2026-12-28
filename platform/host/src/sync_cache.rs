@@ -9,7 +9,8 @@
 //!   object_id, version)`; evicted and zeroized on `discard_object`, `local_digest` change,
 //!   version rotation, `discard_dream`, `discard_all`, or cache drop.
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use daydream_device::sync_cipher::{SyncCiphertext, SyncObjectKey};
+use daydream_device::sync_cipher::{SyncCiphertext, SyncItemScope, SyncObjectKey};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
@@ -74,6 +75,7 @@ fn valid_field(s: &str) -> bool {
 
 struct CachedSyncKey {
     version: u64,
+    resource: Option<String>,
     mode: SyncKeyMode,
     run_id: Option<String>,
     seq: u64,
@@ -82,6 +84,7 @@ struct CachedSyncKey {
 
 struct CachedOnceKey {
     version: u64,
+    resource: Option<String>,
     run_id: Option<String>,
     seq: u64,
     key: Zeroizing<[u8; 32]>,
@@ -236,6 +239,7 @@ impl SyncKeyCache {
             scope,
             CachedSyncKey {
                 version,
+                resource: None,
                 mode,
                 run_id: bound_run,
                 seq,
@@ -295,6 +299,7 @@ impl SyncKeyCache {
             scope,
             CachedOnceKey {
                 version,
+                resource: None,
                 run_id: bound_run,
                 seq,
                 key,
@@ -486,13 +491,47 @@ impl SyncKeyCache {
         dream: &str,
         objects: &[Value],
     ) {
-        for obj in objects {
+        self.cache_pages(instance, user, dream, objects, false);
+    }
+
+    /// Read-through of a persisted snapshot must not override newer memory
+    /// or evict any live entry while a background save is still pending.
+    pub(crate) fn restore_pulled_objects(
+        &mut self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        objects: &[Value],
+    ) {
+        self.cache_pages(instance, user, dream, objects, true);
+    }
+
+    fn cache_pages(
+        &mut self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        objects: &[Value],
+        restoring: bool,
+    ) {
+        'object: for obj in objects {
             let Some(object_id) = obj["objectId"].as_str().filter(|s| valid_field(s)) else {
                 continue;
             };
             let Some(resource) = obj["resource"].as_str().filter(|s| valid_field(s)) else {
                 continue;
             };
+            let pk = SyncPacketKey {
+                instance: instance.to_owned(),
+                user: user.to_owned(),
+                dream: dream.to_owned(),
+                resource: resource.to_owned(),
+            };
+            if restoring
+                && (self.packets.contains_key(&pk) || self.packets.len() >= MAX_SYNC_PACKET_OBJECTS)
+            {
+                continue;
+            }
             let Some(local_digest) = obj["localDigest"].as_str().filter(|s| valid_field(s)) else {
                 continue;
             };
@@ -502,29 +541,54 @@ impl SyncKeyCache {
             let Some(items) = obj["items"].as_array() else {
                 continue;
             };
-            let mut parsed = Vec::with_capacity(items.len().min(256));
-            let mut approx_bytes = object_id.len() + resource.len() + local_digest.len() + 64;
-            for item in items.iter().take(256) {
-                if let Ok(pkt) = serde_json::from_value::<SyncCiphertext>(item.clone())
-                    && pkt.scope.instance_id == instance
-                    && pkt.scope.user_id == user
-                    && pkt.scope.dream_id == dream
-                    && pkt.scope.object_id == object_id
-                    && pkt.scope.key_version == key_version
-                {
-                    approx_bytes = approx_bytes.saturating_add(estimate_packet_bytes(&pkt));
-                    parsed.push(pkt);
-                }
-            }
-            if approx_bytes > MAX_SYNC_PACKET_BYTES {
+            if items.len() > 256 {
                 continue;
             }
-            let pk = SyncPacketKey {
-                instance: instance.to_owned(),
-                user: user.to_owned(),
-                dream: dream.to_owned(),
-                resource: resource.to_owned(),
-            };
+            let mut parsed = Vec::with_capacity(items.len());
+            let mut revisions = BTreeMap::new();
+            let mut approx_bytes = object_id.len() + resource.len() + local_digest.len() + 64;
+            for item in items {
+                // Validate the entire page before replacing an existing cache entry.
+                // A partial or stale page never represents a successful refresh.
+                let Ok(pkt) = SyncCiphertext::deserialize(item) else {
+                    continue 'object;
+                };
+                let expected = SyncItemScope {
+                    instance_id: instance.to_owned(),
+                    user_id: user.to_owned(),
+                    dream_id: dream.to_owned(),
+                    object_id: object_id.to_owned(),
+                    key_version,
+                    item_id: pkt.scope.item_id.clone(),
+                    revision: pkt.scope.revision,
+                };
+                if pkt.validate_for(&expected).is_err()
+                    || revisions
+                        .insert(expected.item_id, expected.revision)
+                        .is_some()
+                {
+                    continue 'object;
+                }
+                approx_bytes = approx_bytes.saturating_add(estimate_packet_bytes(&pkt));
+                if approx_bytes > MAX_SYNC_PACKET_BYTES {
+                    continue 'object;
+                }
+                parsed.push(pkt);
+            }
+            if restoring && self.packet_bytes.saturating_add(approx_bytes) > MAX_SYNC_PACKET_BYTES {
+                continue;
+            }
+            if let Some(prev) = self.packets.get(&pk)
+                && (prev.object_id != object_id
+                    || prev.key_version > key_version
+                    || prev.packets.iter().any(|old| {
+                        revisions
+                            .get(&old.scope.item_id)
+                            .is_some_and(|v| *v < old.scope.revision)
+                    }))
+            {
+                continue;
+            }
             if let Some(prev) = self.packets.remove(&pk) {
                 self.packet_bytes = self.packet_bytes.saturating_sub(prev.approx_bytes);
             }
@@ -616,6 +680,20 @@ impl SyncKeyCache {
             return Err("SYNC_KEY_REQUIRED");
         }
         let scope = SyncKeyScope::new(instance, user, dream, local_digest, &object_id);
+        // Bind the requested local resource to the name that received
+        // consent, even if another cache slot references the same object.
+        let authorized_resource = self
+            .entries
+            .get(&scope)
+            .and_then(|entry| entry.resource.as_deref())
+            .or_else(|| {
+                self.once_slots
+                    .get(&scope)
+                    .and_then(|entry| entry.resource.as_deref())
+            });
+        if authorized_resource.is_some_and(|expected| expected != resource) {
+            return Err("SYNC_KEY_REQUIRED");
+        }
         let object_key = if let Some((ver, raw)) = once_key {
             if ver != key_version {
                 return Err("SYNC_KEY_REQUIRED");
@@ -633,8 +711,19 @@ impl SyncKeyCache {
         };
         let mut decrypted = Vec::with_capacity(cached.packets.len());
         for pkt in &cached.packets {
+            // Item coordinates are discovered by the pull, not supplied by
+            // the renderer. Rebind the object to the approved host context.
+            let expected = SyncItemScope {
+                instance_id: instance.to_owned(),
+                user_id: user.to_owned(),
+                dream_id: dream.to_owned(),
+                object_id: object_key.object_id.clone(),
+                key_version: object_key.key_version,
+                item_id: pkt.scope.item_id.clone(),
+                revision: pkt.scope.revision,
+            };
             let plain = object_key
-                .open_item(pkt)
+                .open_item(pkt, &expected)
                 .map_err(|_| "SYNC_CIPHERTEXT_CORRUPT")?;
             let val: Value =
                 serde_json::from_slice(&plain).map_err(|_| "SYNC_CIPHERTEXT_CORRUPT")?;
@@ -668,6 +757,14 @@ impl SyncKeyCache {
                 data["dream"].as_str(),
                 value["objects"].as_array(),
             ) {
+                if value["dream"] != dream
+                    || (data.get("epoch").is_some() && value["epoch"] != data["epoch"])
+                    || data["resource"].as_str().is_some_and(|requested| {
+                        objects.iter().any(|object| object["resource"] != requested)
+                    })
+                {
+                    return;
+                }
                 self.store_pulled_objects(instance, u, dream, objects);
             }
             return;
@@ -705,6 +802,9 @@ impl SyncKeyCache {
             let Some(dream) = data["dream"].as_str() else {
                 return;
             };
+            let Some(resource) = data["resource"].as_str().filter(|r| valid_field(r)) else {
+                return;
+            };
             let Some(local_digest) = sk["localDigest"]
                 .as_str()
                 .or_else(|| data["localDigest"].as_str())
@@ -737,9 +837,17 @@ impl SyncKeyCache {
             let run_id = data["run"].as_str();
             let scope = SyncKeyScope::new(instance, u, dream, local_digest, object_id);
             if mode == SyncKeyMode::Once {
-                let _ = self.put_once_slot(scope, version, run_id, key);
-            } else {
-                let _ = self.put(scope, version, mode, run_id, key);
+                if self.put_once_slot(scope.clone(), version, run_id, key)
+                    && let Some(slot) = self.once_slots.get_mut(&scope)
+                {
+                    slot.resource = Some(resource.to_owned());
+                }
+            } else if self
+                .put(scope.clone(), version, mode, run_id, key)
+                .is_some()
+                && let Some(entry) = self.entries.get_mut(&scope)
+            {
+                entry.resource = Some(resource.to_owned());
             }
         }
     }
@@ -975,14 +1083,21 @@ mod tests {
 
         // Cached diary key decrypts diary packet.
         let cached_diary_v1 = cache.get_object_key(&diary_scope, 1, None).unwrap();
-        assert_eq!(&*cached_diary_v1.open_item(&packet_v1).unwrap(), b"private diary entry");
+        assert_eq!(
+            &*cached_diary_v1
+                .open_item(&packet_v1, &item_scope_v1)
+                .unwrap(),
+            b"private diary entry"
+        );
 
         // Cached health key CANNOT decrypt diary packet (cross-object isolation).
         let cached_health_v1 = cache
             .get_object_key(&health_scope, 1, Some("run-1"))
             .unwrap();
         assert_eq!(
-            cached_health_v1.open_item(&packet_v1).unwrap_err(),
+            cached_health_v1
+                .open_item(&packet_v1, &item_scope_v1)
+                .unwrap_err(),
             DeviceError::Untrusted
         );
 
@@ -992,12 +1107,14 @@ mod tests {
         item_scope_v2.key_version = 2;
         item_scope_v2.revision = 2;
         let packet_v2 = diary_v2
-            .seal_item(item_scope_v2, b"post-rotation entry")
+            .seal_item(item_scope_v2.clone(), b"post-rotation entry")
             .unwrap();
 
         // Stale v1 key fails to open post-rotation v2 packet.
         assert_eq!(
-            cached_diary_v1.open_item(&packet_v2).unwrap_err(),
+            cached_diary_v1
+                .open_item(&packet_v2, &item_scope_v2)
+                .unwrap_err(),
             DeviceError::Untrusted
         );
 
@@ -1017,7 +1134,9 @@ mod tests {
         assert!(cache.get_object_key(&diary_scope, 1, None).is_none());
         let cached_diary_v2 = cache.get_object_key(&diary_scope, 2, None).unwrap();
         assert_eq!(
-            &*cached_diary_v2.open_item(&packet_v2).unwrap(),
+            &*cached_diary_v2
+                .open_item(&packet_v2, &item_scope_v2)
+                .unwrap(),
             b"post-rotation entry"
         );
     }
@@ -1195,7 +1314,7 @@ mod tests {
         let exported = cache.export_dream_packets("inst-1", "user-1", "dream-1");
         assert!(!exported.to_string().contains("sunny-secret"));
         let mut tampered_export = exported.clone();
-        tampered_export["objects"][0]["items"][0]["ciphertextB64"] = json!(STANDARD.encode(b"tampered-bytes"));
+        tampered_export["objects"][0]["items"][0]["ciphertextB64"] = json!(STANDARD.encode(b"invalid encrypted payload"));
         let mut restarted = SyncKeyCache::new();
         restarted.store_pulled_objects("inst-1", "user-1", "dream-1", tampered_export["objects"].as_array().unwrap());
         assert_eq!(
@@ -1243,7 +1362,7 @@ mod tests {
             Some("user-1"),
             "syncPull",
             &json!({"dream": "dream-1"}),
-            &json!({"objects": [{"objectId": "obj-once", "resource": "diary", "localDigest": "dig-1", "keyVersion": 1, "items": [pkt]}]}),
+            &json!({"dream": "dream-1", "epoch": 1, "objects": [{"objectId": "obj-once", "resource": "diary", "localDigest": "dig-1", "keyVersion": 1, "items": [pkt]}]}),
         );
         // Server approves once-mode privacyRead; host caches in Once slot (entries stays empty).
         cache.observe_rpc(
@@ -1263,6 +1382,28 @@ mod tests {
             }),
         );
         assert!(cache.is_empty());
+        let mut renamed = cache.export_dream_packets("inst-1", "user-1", "dream-1");
+        renamed["objects"][0]["resource"] = json!("different");
+        cache.restore_pulled_objects(
+            "inst-1",
+            "user-1",
+            "dream-1",
+            renamed["objects"].as_array().unwrap(),
+        );
+        assert_eq!(
+            cache
+                .open_cached_object(
+                    "inst-1",
+                    "user-1",
+                    "dream-1",
+                    "different",
+                    "dig-1",
+                    Some("run-1"),
+                    None
+                )
+                .unwrap_err(),
+            "SYNC_KEY_REQUIRED"
+        );
         // Wrong run_id cannot consume the Once slot.
         assert_eq!(
             cache
@@ -1282,6 +1423,91 @@ mod tests {
                 .unwrap_err(),
             "SYNC_KEY_REQUIRED"
         );
+    }
+
+    #[test]
+    fn updates_and_restores_keep_the_last_matching_sync_revision() {
+        let mut cache = SyncKeyCache::new();
+        let key = SyncObjectKey::generate("diary", 2).unwrap();
+        let page = |revision: u64| {
+            let scope = SyncItemScope {
+                instance_id: "inst-1".into(),
+                user_id: "user-1".into(),
+                dream_id: "dream-1".into(),
+                object_id: "diary".into(),
+                key_version: 2,
+                item_id: "one".into(),
+                revision,
+            };
+            let item = key
+                .seal_item(scope, &serde_json::to_vec(&revision).unwrap())
+                .unwrap();
+            json!({"dream":"dream-1", "epoch":2, "objects":[{
+                "objectId":"diary", "resource":"notes", "localDigest":"edition",
+                "keyVersion":2, "items":[item]
+            }]})
+        };
+        let request = json!({"dream":"dream-1","epoch":2,"resource":"notes"});
+        let store = |c: &mut SyncKeyCache, value: &Value| {
+            c.observe_rpc("inst-1", Some("user-1"), "syncPull", &request, value);
+        };
+        let open = |c: &mut SyncKeyCache| {
+            let opened = c
+                .open_cached_object(
+                    "inst-1",
+                    "user-1",
+                    "dream-1",
+                    "notes",
+                    "edition",
+                    None,
+                    Some((2, Zeroizing::new(*key.as_bytes()))),
+                )
+                .unwrap();
+            opened["items"][0]["value"].clone()
+        };
+        store(&mut cache, &page(1));
+        assert_eq!(open(&mut cache), 1);
+        let current = page(2);
+        store(&mut cache, &current);
+        assert_eq!(open(&mut cache), 2);
+        store(&mut cache, &page(1));
+        for (path, value) in [
+            ("/dream", json!("elsewhere")),
+            ("/epoch", json!(1)),
+            ("/objects/0/keyVersion", json!(1)),
+            ("/objects/0/objectId", json!("other")),
+            ("/objects/0/items/0/scope/userId", json!("other")),
+            ("/objects/0/items/0/scope/dreamId", json!("elsewhere")),
+            ("/objects/0/items/0/scope/keyVersion", json!(1)),
+            ("/objects/0/items/0/ciphertextB64", json!("")),
+        ] {
+            let mut mismatched = page(3);
+            *mismatched.pointer_mut(path).unwrap() = value;
+            store(&mut cache, &mismatched);
+        }
+        let past = page(1);
+        cache.restore_pulled_objects(
+            "inst-1",
+            "user-1",
+            "dream-1",
+            past["objects"].as_array().unwrap(),
+        );
+        let mut partial = page(4);
+        partial["objects"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({}));
+        store(&mut cache, &partial);
+        let saved = cache.export_dream_packets("inst-1", "user-1", "dream-1");
+        assert_eq!(saved["objects"], current["objects"]);
+        let mut restored = SyncKeyCache::new();
+        restored.restore_pulled_objects(
+            "inst-1",
+            "user-1",
+            "dream-1",
+            saved["objects"].as_array().unwrap(),
+        );
+        assert_eq!(open(&mut restored), 2);
     }
 
     #[test]

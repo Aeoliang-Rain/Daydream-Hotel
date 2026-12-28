@@ -2,11 +2,14 @@
 // rollback/attachment transactions as check-recovery. Never fill a real disk.
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID as uuid } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { verifyRecoveryPoint } from "../check-files.mjs";
 
 const digest = (body) => createHash("sha256").update(body).digest("hex");
 
-export async function pressure({ db, rpc, admin, data, start, stop, backend }) {
+export async function pressure({ db, rpc, admin, data, start, stop, backend, root }) {
   const one = async (sql, args = []) => (await db.query(sql, args)).rows[0];
   const until = async (sql) => {
     for (let i = 0; i < 200; i++) {
@@ -123,7 +126,7 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend }) {
   const idle = await measure();
   for (const name of ["logical", "unique", "thumbnail", "versions", "replica"])
     assert.equal(idle[name], baseline[name]);
-  assert.equal((await admin("verifyPoint", { point: unmodified })).valid, true);
+  assert.equal((await verifyRecoveryPoint(rpc, unmodified)).valid, true);
   console.log("Idle samples", baseline, idle);
   let revision = 0;
   const keys = ["qa-write-repeat", "qa-untouched"];
@@ -258,7 +261,7 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend }) {
   }
   assert.deepEqual(await read("thumbnail"), thumbnail);
   for (const id of [locked, unmodified])
-    assert.equal((await admin("verifyPoint", { point: id })).valid, true);
+    assert.equal((await verifyRecoveryPoint(rpc, id)).valid, true);
   console.log(
     "Interrupted after volume delete; restarted, retired references",
     row.n,
@@ -266,4 +269,144 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend }) {
     row.bytes,
     "active and protected material verified",
   );
+
+  // Only the disposable recovery database and its synthetic volume are used.
+  // A SHARE lock lets the read-only upload preflight reserve and write the
+  // bytes, but prevents the transaction from publishing a chunk reference.
+  const blockedOnParts = (mode) =>
+    until("SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='relation' " +
+      "AND relation='attachment_chunk'::regclass AND NOT granted " +
+      "AND mode='" + mode + "' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) ok");
+  const beginSingle = async (content, name, kind) => {
+    const requestId = uuid();
+    const sha256 = digest(content);
+    const { id } = await request("fileBegin", {
+      request: requestId,
+      name,
+      kind,
+      bytes: content.length,
+      checksum: digest(sha256),
+    });
+    return { id, request: requestId, part: 0, sha256, data: content.toString("base64") };
+  };
+  const slots = async () => (await one(
+    "SELECT count(*)::int AS n FROM attachment WHERE traveler_id=$1 AND committed IS NULL " +
+      "AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance)",
+    [owner],
+  )).n;
+  const slotCount = await slots();
+  const reserved = (await report()).reclamation.reserved;
+  const payload = randomBytes(16_385);
+  const partial = await beginSingle(payload, "disconnected.bin", "application/octet-stream");
+  assert.equal(await slots(), slotCount + 1);
+  assert.equal((await report()).reclamation.reserved, reserved + payload.length);
+  const checkHidden = async () => {
+    assert(!(await request("fileList")).some((file) => file.id === partial.id));
+    await request("fileRead", { id: partial.id, part: 0 }, 404);
+    const prior = await request("fileRead", { id: shared, part: 0 });
+    assert.equal(digest(Buffer.from(prior.data, "base64")), digest(large[0]));
+  };
+  await checkHidden();
+  await db.query("BEGIN");
+  try {
+    await db.query("LOCK TABLE attachment_chunk IN SHARE MODE");
+    const result = request("filePart", partial).then(
+      () => "unexpected-success",
+      (err) => err,
+    );
+    await blockedOnParts("RowExclusiveLock");
+    await stop();
+    const interruption = await result;
+    assert(interruption instanceof TypeError && interruption.cause, "expected a lost connection");
+  } finally {
+    await db.query("ROLLBACK");
+  }
+  const stage = await one(
+    "SELECT object_key,bytes,hash FROM chunk_staging WHERE file_id=$1 AND part=0", [partial.id],
+  );
+  assert.match(stage.object_key, /^[0-9a-f]{64}$/);
+  assert.equal(stage.bytes, payload.length);
+  assert.equal(stage.hash, digest(payload));
+  // Both the local volume and object-fixture keep bytes under the fixture root.
+  const path = join(root, stage.object_key.slice(0, 2), stage.object_key);
+  assert.deepEqual(readFileSync(path), payload);
+  assert.equal(await one("SELECT 1 FROM attachment_chunk WHERE file_id=$1", [partial.id]), undefined);
+  assert.equal(await one("SELECT 1 FROM visible_attachment WHERE id=$1", [partial.id]), undefined);
+  // Simulate elapsed retention time only for this uncommitted upload. No
+  // production timeout changes or manual removal of the staged object.
+  for (const statement of [
+    "UPDATE attachment SET expires=now()-interval '1 minute' WHERE id=$1 AND committed IS NULL",
+    "UPDATE chunk_staging SET expires=now()-interval '1 minute' WHERE file_id=$1 AND part=0",
+  ]) assert.equal((await db.query(statement, [partial.id])).rowCount, 1);
+  await start();
+  await checkHidden();
+  await until("SELECT NOT EXISTS(SELECT FROM chunk_staging) AND NOT EXISTS(SELECT FROM chunk_retirement) ok");
+  assert(!existsSync(path));
+  const reclaimed = (await report()).reclamation;
+  assert.equal(reclaimed.reserved, reserved);
+  assert.equal(reclaimed.pending, 0);
+  assert.equal(await slots(), slotCount);
+  assert(reclaimed.recent.some((e) => e.action === "removedChunk" && e.bytes === payload.length));
+  await checkHidden();
+  console.log("PASS unpublished upload disconnected after staging, restart and expiry", {
+    bytesRemoved: payload.length, slotsBeforeAndAfter: slotCount, reservedBeforeAndAfter: reserved,
+  });
+
+  // A second, white, one-pixel PNG contrasts with the original black fixture.
+  const white = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const image = await beginSingle(white, "white.png", "image/png");
+  await request("filePart", image);
+  await request("fileCommit", { id: image.id, request: image.request });
+  const secondPreview = () => request("fileRead", { id: image.id, variant: "preview" });
+  const empty = await purge();
+  const [blackView, whiteView] = await Promise.all([read("preview"), secondPreview()]);
+  assert.equal(blackView.checksum, thumbnail.checksum);
+  assert.equal(whiteView.checksum, digest(digest(white)));
+  assert.notEqual(blackView.sha256, whiteView.sha256);
+  for (const view of [blackView, whiteView])
+    assert.equal(digest(Buffer.from(view.data, "base64")), view.sha256);
+  assert.equal((await report()).previewCache.generated, empty.generated + 2);
+  // UUIDs may share a cache slot, so measure a hit directly after that image.
+  assert.deepEqual(await secondPreview(), whiteView);
+  const hot = (await report()).previewCache;
+  assert.deepEqual(await secondPreview(), whiteView);
+  const reread = (await report()).previewCache;
+  assert.equal(reread.hits, hot.hits + 1);
+  assert.equal(reread.generated, hot.generated);
+
+  // Cancel after the server has begun the cold read, before rendering. A
+  // follow-up for that image and a different image must remain usable.
+  await purge();
+  await db.query("BEGIN");
+  const cancel = new AbortController();
+  try {
+    await db.query("LOCK TABLE attachment_chunk IN ACCESS EXCLUSIVE MODE");
+    const stopped = rpc("fileRead", { ...data, id: image.id, variant: "preview" },
+      "traveler", 200, "alice", undefined, undefined, cancel.signal).then(
+      () => "unexpected-success",
+      (err) => err.name,
+    );
+    await blockedOnParts("AccessShareLock");
+    cancel.abort();
+    assert.equal(await stopped, "AbortError");
+  } finally {
+    cancel.abort();
+    await db.query("ROLLBACK");
+  }
+  assert.deepEqual(await read("preview"), blackView);
+  assert.deepEqual(await secondPreview(), whiteView);
+  const authorized = (await report()).previewCache;
+  await rpc("revoke", { dream, cap: "open" });
+  const denied = await rpc("fileRead", { ...data, id: image.id, variant: "preview" }, "traveler", 403);
+  assert.equal(denied.result, undefined);
+  const afterRevocation = (await report()).previewCache;
+  assert.equal(afterRevocation.generated, authorized.generated);
+  assert.equal(afterRevocation.hits, authorized.hits);
+  await rpc("grant", { dream, cap: "open" });
+  await request("open");
+  assert.deepEqual(await secondPreview(), whiteView);
+  console.log("PASS two cold images, warm hit, cancelled read, withdrawal and renewed access");
 }

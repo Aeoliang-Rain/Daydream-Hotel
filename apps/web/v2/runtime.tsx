@@ -1,4 +1,17 @@
-import { Button, Field, Tab, TabList, Textarea } from "@fluentui/react-components";
+import {
+  Button,
+  Dialog,
+  DialogActions,
+  DialogBody,
+  DialogContent,
+  DialogSurface,
+  DialogTitle,
+  Field,
+  Tab,
+  TabList,
+  Textarea,
+  useRestoreFocusTarget,
+} from "@fluentui/react-components";
 import {
   ArrowEnterLeftRegular,
   ArrowMaximizeRegular,
@@ -37,8 +50,10 @@ import { CaptureIndicators } from "./CapturePrompt";
 import { useEditionReview } from "./EditionReview";
 import { watchEdition } from "./EditionStream";
 import { EncryptionDemo } from "./EncryptionDemo";
+import { useHotelBack } from "./HotelBack";
 import { AgreementPanel } from "./LegalView";
 import { LocationIndicators } from "./LocationPrompt";
+import { NoteCloseGuard, type NoteClosers } from "./NoteCloseGuard";
 import { OfflineDownload } from "./Offline";
 import { PackageGrants, reviewProgram } from "./PackageGrants";
 import { ProgramView } from "./ProgramView";
@@ -126,6 +141,11 @@ function features(entry: Listing) {
 function authorized(entry: Listing, grants: string[]) {
   return grants.includes("open") && features(entry).every((k) => grants.includes(k));
 }
+const permissionsChanged = "daydream-permissions-changed";
+function refreshPermissions(id: string) {
+  window.dispatchEvent(new CustomEvent(permissionsChanged, { detail: id }));
+}
+
 export function Permission({
   entry,
   launcher,
@@ -140,26 +160,72 @@ export function Permission({
   const [consent, ready] = useState(false);
   const [grants, set] = useState<string[] | null>(null);
   const [busy, wait] = useState(false);
+  const [revocation, reviewRevocation] = useState<{
+    id: string;
+    digest: string;
+    cap: string;
+    label: string;
+  }>();
   const [notes, change] = useState(false);
   const id = entry.id;
+  const storage = Boolean(requirements(entry)?.localState || entry.manifest.localObjects === true);
+  const [canStore, allowStorage] = useState<boolean | null>(null);
+  const [unavailable, markUnavailable] = useState(false);
+  const [reload, retry] = useState(0);
+  const previous = useRef<string | undefined>(undefined);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: manual retry must restart the same request and cancel its predecessor.
   useEffect(() => {
-    if (!supported(entry)) return;
-    let live = true;
-    run(async () => {
-      const v = await rpc<string[]>("permissions", { dream: id });
-      if (live) {
-        set(v);
-        change(v.includes("read") && v.includes("write"));
-      }
-    });
-    return () => {
-      live = false;
+    if (!supported(entry) || busy) return;
+    let sequence = 0;
+    const poller = startVisiblePoll(
+      async (signal) => {
+        const attempt = ++sequence;
+        try {
+          const [v, status] = await Promise.all([
+            rpc<string[]>("permissions", { dream: id }, signal),
+            storage && native
+              ? rpc<{ canStore?: boolean; reason?: string }>("offlineStatus", { dream: id }, signal)
+              : undefined,
+          ]);
+          if (signal.aborted || sequence !== attempt) return;
+          if (!Array.isArray(v)) throw Error("PERMISSIONS_UNAVAILABLE");
+          const key = JSON.stringify([id, entry.digest, [...v].sort()]);
+          if (key !== previous.current) change(v.includes("read") && v.includes("write"));
+          previous.current = key;
+          set(v);
+          allowStorage(!storage || (native && status?.canStore === true));
+          markUnavailable(false);
+        } catch {
+          if (!signal.aborted && sequence === attempt) {
+            set(null);
+            allowStorage(null);
+            markUnavailable(true);
+          }
+        }
+      },
+      { intervalMs: 15000 },
+    );
+    const invalidate = (e: Event) => {
+      if (e instanceof CustomEvent && e.detail !== id) return;
+      sequence++;
+      set(null);
+      retry((n) => n + 1);
     };
-  }, [id, entry, run]);
+    window.addEventListener(permissionsChanged, invalidate);
+    window.addEventListener("focus", invalidate);
+    return () => {
+      poller.stop();
+      window.removeEventListener(permissionsChanged, invalidate);
+      window.removeEventListener("focus", invalidate);
+    };
+  }, [entry, id, busy, storage, reload]);
   if (!supported(entry))
     return <output>此梦境需要当前客户端尚未提供的运行环境。仍可收藏或评价。</output>;
-  const storage = requirements(entry)?.localState || entry.manifest.localObjects === true;
   const offline = requirements(entry)?.offline;
+  const pending =
+    revocation?.id === id && revocation.digest === entry.digest && grants?.includes(revocation.cap)
+      ? revocation
+      : undefined;
   function update(open: boolean, cap = "open") {
     wait(true);
     run(async () => {
@@ -167,22 +233,17 @@ export function Permission({
         if (!open) {
           await rpc("revoke", { dream: id, cap });
           launcher.close(id);
-          set((current) =>
-            cap === "open" ? [] : (current?.filter((item) => item !== cap) ?? null),
-          );
           if (cap === "open") change(false);
           return;
         }
-        await launcher.open(entry, notes, grants ?? []);
-        set(
-          entry.manifest.sdk === 5
-            ? ["open", ...features(entry)]
-            : notes
-              ? ["open", "read", "write"]
-              : ["open"],
-        );
+        if (!grants || (storage && !canStore)) return;
+        await launcher.open(entry, notes, grants);
       } finally {
+        // Grant and open are separate transactions. Even a failed open may
+        // have completed the grant. Read the authority again before retry.
+        set(null);
         wait(false);
+        retry((n) => n + 1);
       }
     });
   }
@@ -216,6 +277,19 @@ export function Permission({
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
       {disabledReason && <output>{disabledReason}</output>}
+      {storage && native && canStore === false && (
+        <output>
+          此梦境需要保留本机数据。请重新登录并选择记住账号、保留本机数据，再打开梦境。现有授权不会因此改变。
+        </output>
+      )}
+      {unavailable && (
+        <div className="row">
+          <output>暂时无法核对当前权限，请重试。</output>
+          <Button disabled={busy} onClick={() => retry((n) => n + 1)}>
+            重新核对权限
+          </Button>
+        </div>
+      )}
       {storage && (
         <p>
           {native
@@ -232,7 +306,7 @@ export function Permission({
           granted={grants}
           busy={busy}
           online={hotelReachable() !== false}
-          revoke={(cap) => update(false, cap)}
+          revoke={(cap, label) => reviewRevocation({ id, digest: entry.digest, cap, label })}
         />
       )}
       {entry.manifest.sdk !== 5 && (
@@ -249,17 +323,60 @@ export function Permission({
       <div className="row">
         <Button
           appearance="primary"
-          disabled={!consent || !grants || busy || !!disabledReason || (!!storage && !native)}
+          disabled={!consent || !grants || busy || !!disabledReason || (storage && !canStore)}
+          data-dream-open={id}
           onClick={() => update(true)}
         >
-          {grants && authorized(entry, grants) ? "打开梦境" : "授权并打开"}
+          {!grants
+            ? unavailable
+              ? "权限待核对"
+              : "正在核对权限…"
+            : authorized(entry, grants)
+              ? "打开梦境"
+              : "授权并打开"}
         </Button>
         {grants?.includes("open") && hotelReachable() !== false && (
-          <Button disabled={busy} onClick={() => update(false)}>
+          <Button
+            disabled={busy}
+            onClick={() =>
+              reviewRevocation({ id, digest: entry.digest, cap: "open", label: "打开权限" })
+            }
+          >
             撤销授权并关闭
           </Button>
         )}
       </div>
+      {pending && (
+        <Dialog
+          modalType="alert"
+          open
+          onOpenChange={(_, d) => {
+            if (!d.open) reviewRevocation(undefined);
+          }}
+        >
+          <DialogSurface>
+            <DialogBody>
+              <DialogTitle>撤销{pending.label}并关闭梦境？</DialogTitle>
+              <DialogContent>
+                将关闭「<bdi>{entry.title}</bdi>」。未保存的内容可能丢失，请先保存。
+                {pending.cap !== "open" && "本机离线包也会移除，其他授权和本机记录将保留。"}
+              </DialogContent>
+              <DialogActions>
+                <Button onClick={() => reviewRevocation(undefined)}>取消</Button>
+                <Button
+                  disabled={busy || hotelReachable() === false}
+                  onClick={() => {
+                    reviewRevocation(undefined);
+                    update(false, pending.cap);
+                  }}
+                >
+                  确认撤销
+                </Button>
+              </DialogActions>
+            </DialogBody>
+          </DialogSurface>
+        </Dialog>
+      )}
       {native && entry.manifest.sdk === 5 && offline && offline !== "online" && grants && (
         <OfflineDownload
           key={`offline-${id}`}
@@ -275,11 +392,13 @@ export function Permission({
 function LibraryView({
   account,
   value,
+  closers,
   quit,
   renew,
 }: {
   account: Account;
   value: Opened;
+  closers: NoteClosers;
   quit: () => void;
   renew: (draft?: string) => Promise<void>;
 }) {
@@ -287,6 +406,7 @@ function LibraryView({
   const launchAccount = useRef(account);
   const { ui, dialog } = useSecureDialog(account, value.entry, ref);
   const [note, edit] = useState("");
+  const savedNote = useRef("");
   const draft = useRef<string | undefined>(undefined);
   const [revision, set] = useState<number | null>(null);
   const [status, tell] = useState("");
@@ -334,6 +454,7 @@ function LibraryView({
     const stopVersions = watchEdition({ ...identity(value.entry), epoch: value.epoch }, (event) => {
       if (!live) return;
       if (event.state === "DENIED" || event.state === "VERSION_REVOKED") {
+        refreshPermissions(value.entry.id);
         host.close();
       } else if (event.epoch !== value.epoch) {
         set(null);
@@ -356,9 +477,10 @@ function LibraryView({
             "PROTOCOL_INCOMPATIBLE",
             "PROTOCOL_HELD",
           ].includes(e.message)
-        )
+        ) {
+          refreshPermissions(value.entry.id);
           host.close();
-        else if (e.message === "DATA_GENERATION_CHANGED") {
+        } else if (e.message === "DATA_GENERATION_CHANGED") {
           set(null);
           tell("数据已回档，请复制草稿后重新打开。");
         } else if (e.message !== "UPDATE_REQUIRED") tell("暂时无法检查版本，请检查网络。");
@@ -374,7 +496,8 @@ function LibraryView({
         .read<string>("reading-notes")
         .then((v) => {
           if (live) {
-            edit(typeof v.value === "string" ? v.value : "");
+            savedNote.current = typeof v.value === "string" ? v.value : "";
+            edit(savedNote.current);
             set(v.revision);
           }
         })
@@ -393,30 +516,37 @@ function LibraryView({
   }, [value.entry, value.epoch, value.notes, ui]);
 
   async function save() {
-    if (!handle.current || revision === null || pending) return;
+    if (!handle.current || revision === null || pending || update?.state === "UPDATE_REQUIRED")
+      return false;
+    const host = handle.current;
     wait(true);
     try {
-      const result = await handle.current.records.write("reading-notes", note, revision);
+      const result = await host.records.write("reading-notes", note, revision);
+      if (host !== handle.current) return false;
+      savedNote.current = note;
       draft.current = undefined;
       set(result.revision);
       tell("已保存");
+      return true;
     } catch (e) {
+      if (host !== handle.current) return false;
       const cause = e instanceof Error ? e.message : "";
       if (cause === "DENIED") {
         callbacks.current.quit();
-        return;
+        return false;
       }
       tell(
         cause === "WRITE_CONFLICT"
           ? "笔记已在其他地方更新，请先复制草稿再重新打开。"
           : "未能保存，请先保留这份草稿。",
       );
+      return false;
     } finally {
       wait(false);
     }
   }
   return (
-    <article className="library stack" ref={ref} tabIndex={-1}>
+    <article className="library stack" aria-label={value.entry.title} ref={ref} tabIndex={-1}>
       {update && (
         <div className="panel">
           <p>
@@ -452,6 +582,15 @@ function LibraryView({
         ))}
       {value.notes && (
         <>
+          <NoteCloseGuard
+            id={value.entry.id}
+            closers={closers}
+            dirty={draft.current !== undefined}
+            busy={pending}
+            readonly={revision === null || update?.state === "UPDATE_REQUIRED"}
+            save={save}
+            quit={quit}
+          />
           <Field label="阅读笔记">
             <Textarea
               value={note}
@@ -459,7 +598,7 @@ function LibraryView({
               maxLength={8000}
               disabled={revision === null || pending}
               onChange={(e) => {
-                draft.current = e.target.value;
+                draft.current = e.target.value === savedNote.current ? undefined : e.target.value;
                 edit(e.target.value);
                 tell("");
               }}
@@ -501,8 +640,34 @@ export function Workspace({
   insets: boolean;
 }) {
   const [tabs, set] = useState<Opened[]>([]);
+  // Keep Fluent's focus manager alive when discarding a draft unmounts
+  // the last dialog with its tab. It still has to unhide the workspace.
+  const closeTarget = useRestoreFocusTarget();
+  const [noteClosers] = useState<NoteClosers>(() => new Map());
+  const [programBack] = useState(() => new Map<string, () => boolean>());
   const review = useEditionReview();
   const desk = useRef<HTMLDivElement>(null);
+  const [focusTarget, requestFocus] = useState<{ id: string; restore?: boolean }>();
+  // Surfaces are portals. Move focus only after their nodes have been attached,
+  // never in response to polling, a draft edit or a passive layout change.
+  useLayoutEffect(() => {
+    const root = desk.current;
+    if (!focusTarget || !root) return;
+    const target = focusTarget.restore
+      ? Array.from(root.querySelectorAll<HTMLButtonElement>("button[data-dream-open]")).find(
+          (button) =>
+            button.dataset.dreamOpen === focusTarget.id &&
+            !button.disabled &&
+            !button.closest("[hidden]"),
+        )
+      : Array.from(root.querySelectorAll<HTMLElement>(".capsule[data-dream-window]"))
+          .find(
+            (capsule) =>
+              capsule.dataset.dreamWindow === focusTarget.id && !capsule.closest("[hidden]"),
+          )
+          ?.parentElement?.querySelector<HTMLElement>(".library");
+    target?.focus({ preventScroll: true });
+  }, [focusTarget]);
   const [surface, measure] = useState<Environment>();
   useLayoutEffect(() => {
     if (desk.current)
@@ -599,6 +764,7 @@ export function Workspace({
     if (!handle) return;
     outside.current.delete(id);
     choose(id);
+    requestFocus({ id });
     pair("");
     update((n) => n + 1);
     // Move the existing document nodes before closing the secondary window.
@@ -645,8 +811,11 @@ export function Workspace({
       return prev.map((t) => (t.entry.id === id && t.notes !== v.notes ? v : t));
     });
     if (v && handle) handle.win.focus();
-    else if (v) select(id);
-    else {
+    else if (v) {
+      select(id);
+      requestFocus({ id });
+    } else {
+      if (id === active?.entry.id || handle) requestFocus({ id, restore: true });
       if (id === parallel) pair("");
       void rpc("close", { dream: id }).catch(() => {});
     }
@@ -665,6 +834,7 @@ export function Workspace({
         choose(id);
         pair("");
         window.focus();
+        requestFocus({ id });
       }
     };
     if (running) {
@@ -860,6 +1030,21 @@ export function Workspace({
     if (result.epoch !== item.epoch) throw Error("DATA_GENERATION_CHANGED");
     await latest.current.open(entry, false);
   }
+  function requestClose(id: string) {
+    const reviewDraft = noteClosers.get(id);
+    if (reviewDraft) reviewDraft();
+    else show(id, null);
+  }
+  useHotelBack(
+    "dream",
+    active
+      ? () => {
+          const id = active.entry.id;
+          if (!noteClosers.has(id) && programBack.get(id)?.()) return;
+          requestClose(id);
+        }
+      : undefined,
+  );
   const launcher = { open, close: (id: string) => show(id, null) };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, Math.round(n))));
   const paneWidth = active && !full ? Math.round((percent * width) / 100) : width;
@@ -1066,7 +1251,11 @@ export function Workspace({
                 visible={!!out || t === active || t === second}
               >
                 <div className="hostInsets" aria-hidden="true" />
-                <section className="capsule" aria-label={`${t.entry.title} 窗口操作`}>
+                <section
+                  className="capsule"
+                  data-dream-window={id}
+                  aria-label={`${t.entry.title} 窗口操作`}
+                >
                   {out
                     ? (permits(t.entry, "split") || permits(t.entry, "fullscreen")) && (
                         <Button
@@ -1107,9 +1296,10 @@ export function Workspace({
                   <Button
                     appearance="subtle"
                     icon={<DismissRegular />}
+                    {...closeTarget}
                     aria-label="关闭梦境"
                     title="关闭梦境"
-                    onClick={() => show(id, null)}
+                    onClick={() => requestClose(id)}
                   />
                 </section>
                 {review.render(id)}
@@ -1133,7 +1323,9 @@ export function Workspace({
                 )}
                 {t.data.format === "daydream.dream/1" ? (
                   <ProgramView
+                    backHandlers={programBack}
                     account={me}
+                    closers={noteClosers}
                     key={`${t.entry.digest}/${t.epoch}`}
                     entry={t.entry}
                     program={t.data}
@@ -1148,6 +1340,7 @@ export function Workspace({
                     key={`${t.entry.digest}/${t.epoch}`}
                     account={me}
                     value={t}
+                    closers={noteClosers}
                     quit={() => show(id, null)}
                     renew={renew}
                   />

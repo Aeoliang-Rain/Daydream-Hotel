@@ -60,7 +60,7 @@ async fn isolate_destination_stream_and_deny_redirects() {
             &route(port, kind, path),
             String::new(),
             0,
-            "https://hotel.test",
+            "https://192.0.2.1",
         )
         .await
     };
@@ -90,7 +90,7 @@ async fn isolate_destination_stream_and_deny_redirects() {
             &route(port, "request", "forbidden"),
             String::new(),
             port,
-            "https://hotel.test"
+            "https://192.0.2.1"
         )
         .await,
         Err(DENY)
@@ -99,7 +99,7 @@ async fn isolate_destination_stream_and_deny_redirects() {
     secure["url"] = json!(format!("https://127.0.0.1:{port}/forbidden"));
     secure["cleartext"] = json!(false);
     assert!(
-        Transport::open(&secure, String::new(), 0, "https://hotel.test")
+        Transport::open(&secure, String::new(), 0, "https://192.0.2.1")
             .await
             .is_err()
     );
@@ -120,7 +120,7 @@ async fn socket_messages() {
         &route(port, "socket", "weather"),
         String::new(),
         0,
-        "https://hotel.test",
+        "https://192.0.2.1",
     )
     .await
     .unwrap();
@@ -285,7 +285,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             &local_http_route,
             String::new(),
             0,
-            "https://hotel.test",
+            "https://192.0.2.1",
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -296,7 +296,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             &public_https,
             String::new(),
             0,
-            "https://hotel.test",
+            "https://192.0.2.1",
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -314,7 +314,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             &local_http_route,
             String::new(),
             0,
-            "https://hotel.test",
+            "https://192.0.2.1",
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -335,7 +335,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
         &local_http_route,
         String::new(),
         0,
-        "https://hotel.test",
+        "https://192.0.2.1",
         |p| choices.allows_local_permission(p),
     )
     .await
@@ -413,15 +413,47 @@ async fn endpoint_blocks_resolved_hotel_loopback_aliases_and_sibling_local_ports
     let guard = crate::register_local_port(sibling_port);
     let sibling_url = Url::parse(&format!("http://127.0.0.1:{sibling_port}/client/rpc")).unwrap();
     assert_eq!(
-        transport::endpoint(&sibling_url, "netLocal", 19445, "https://hotel.test")
+        transport::endpoint(&sibling_url, "netLocal", 19445, "https://192.0.2.1")
             .await
             .unwrap_err(),
         DENY
     );
     drop(guard);
     assert!(
-        transport::endpoint(&sibling_url, "netLocal", 19445, "https://hotel.test")
+        transport::endpoint(&sibling_url, "netLocal", 19445, "https://192.0.2.1")
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn origin_resolution_must_succeed_before_resolving_the_destination() {
+    use std::cell::Cell;
+    let target = Url::parse("http://127.0.0.1:19821/api").unwrap();
+    let hotel = "https://hotel.test";
+    let lookups = Cell::new(0);
+    for state in ["normal", "unavailable", "empty", "recovered"] {
+        let result = transport::endpoint_with(&target, "netLocal", 0, hotel, async |name, port| {
+            if name == "hotel.test" {
+                assert_eq!(port, 443);
+                match state {
+                    "unavailable" => Err(FAILED),
+                    "empty" => Ok(vec![]),
+                    _ => Ok(vec!["192.0.2.1:443".parse().unwrap()]),
+                }
+            } else {
+                assert_eq!((name, port), ("127.0.0.1", 19821));
+                lookups.set(lookups.get() + 1);
+                Ok(vec!["127.0.0.1:19821".parse().unwrap()])
+            }
+        })
+        .await;
+        if matches!(state, "normal" | "recovered") {
+            assert_eq!(result.unwrap().port(), 19821);
+        } else {
+            assert_eq!(result, Err(FAILED));
+            assert_eq!(lookups.get(), 1);
+        }
+    }
+    assert_eq!(lookups.get(), 2);
 }

@@ -144,6 +144,7 @@ public final class LocalConsentActivity extends Activity {
     private boolean fixedHeightDialog;
     private EditText primaryPasswordField;
     private EditText confirmPasswordField;
+    private Intent passwordResult;
     private TextView countdownBadge;
     private Button primarySubmitButton;
     private Button secondaryDangerButton;
@@ -1095,6 +1096,7 @@ public final class LocalConsentActivity extends Activity {
         field.setMinimumHeight(dp(MIN_OPTION_ROW_HEIGHT_DP));
         field.setPadding(dp(12), dp(10), dp(12), dp(10));
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        field.setSaveEnabled(false);
         field.setSingleLine(true);
         field.setImeOptions(imeOptions);
         field.setFilterTouchesWhenObscured(true);
@@ -1611,7 +1613,7 @@ public final class LocalConsentActivity extends Activity {
             return new byte[0];
         }
         int len = editable.length();
-        if (len == 0) {
+        if (len == 0 || len > 1024) {
             return new byte[0];
         }
         char[] chars = new char[len];
@@ -1646,9 +1648,7 @@ public final class LocalConsentActivity extends Activity {
             return;
         }
         int len = ed.length();
-        for (int i = 0; i < len; i++) {
-            ed.replace(i, i + 1, "\0");
-        }
+        if (len > 0) ed.replace(0, len, CharBuffer.wrap(new char[len]));
         ed.clear();
     }
 
@@ -1732,6 +1732,7 @@ public final class LocalConsentActivity extends Activity {
         cancelTimers();
         Intent data = new Intent();
         data.putExtra(EXTRA_PASSWORD, password);
+        passwordResult = data;
         if (requestId != null) {
             data.putExtra(EXTRA_REQUEST_ID, requestId);
         }
@@ -1751,6 +1752,7 @@ public final class LocalConsentActivity extends Activity {
         }
         finished = true;
         cancelTimers();
+        clearPasswordFields();
         setResult(resultCode, buildResultIntent(choice));
         finish();
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
@@ -1764,6 +1766,14 @@ public final class LocalConsentActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        // The result was marshalled to the app process by finish(). Release
+        // the isolated activity's copy as well as both editable buffers.
+        if (passwordResult != null) {
+            byte[] bytes = passwordResult.getByteArrayExtra(EXTRA_PASSWORD);
+            if (bytes != null) Arrays.fill(bytes, (byte) 0);
+            passwordResult.removeExtra(EXTRA_PASSWORD);
+            passwordResult = null;
+        }
         clearPasswordFields();
         cancelTimers();
         super.onDestroy();

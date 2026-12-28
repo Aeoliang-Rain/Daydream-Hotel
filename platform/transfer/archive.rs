@@ -252,7 +252,10 @@ fn ordered_read<T: Sync, U: Send>(
     load: impl Fn(&T) -> Result<U> + Sync,
     mut consume: impl FnMut(U) -> Result<()>,
 ) -> Result<()> {
-    let readers = (ids.len() / 16).clamp(1, 4);
+    // A 16 MiB asset has 16 blocks. Spread its file opens across the
+    // same bounded lanes as a large file, with at least four reads per
+    // worker to amortize thread startup. Small parts stay inline.
+    let readers = (ids.len() / 4).clamp(1, 4);
     if readers == 1 {
         for id in ids {
             consume(load(id)?)?;
@@ -794,6 +797,33 @@ mod tests {
         assert_eq!(accepted, 8);
         let stopped = ordered_read(&ids, |_| Ok(vec![1]), |_| Err(FORBIDDEN));
         assert_eq!(stopped, Err(FORBIDDEN));
+    }
+    #[test]
+    fn medium_parts_use_bounded_ordered_reads_and_small_parts_stay_inline() {
+        use std::collections::HashSet;
+        let caller = std::thread::current().id();
+        for len in [1, 7, 8, 15, 16, 17, 64] {
+            let ids: Vec<_> = (0..len).collect();
+            let mut seen = HashSet::new();
+            let mut output = Vec::new();
+            ordered_read(
+                &ids,
+                |&id| Ok((std::thread::current().id(), id)),
+                |(worker, id)| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    seen.insert(worker);
+                    output.push(id);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(output, ids);
+            if len < 8 {
+                assert_eq!(seen, HashSet::from([caller]));
+            } else {
+                assert!((2..=4).contains(&seen.len()));
+            }
+        }
     }
     #[test]
     fn batched_single_block_verification_checks_each_member_and_abort() {

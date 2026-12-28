@@ -177,8 +177,15 @@ export function Creator({
       {!debug && forge === undefined && projects && (
         <output>暂时无法核实 Forgejo 的连接。仍可登记公开来源。</output>
       )}
-      {!debug && opening && (
-        <NewProject forge={!!forge} publicGitOrigin={publicGitOrigin} run={run} created={created} />
+      {!debug && opening !== undefined && (
+        <div hidden={!opening}>
+          <NewProject
+            forge={!!forge}
+            publicGitOrigin={publicGitOrigin}
+            run={run}
+            created={created}
+          />
+        </div>
       )}
       {notice && !project?.current_digest && !opening && !debug && <output>{notice}</output>}
       {project && (
@@ -213,7 +220,13 @@ export function Creator({
           )}
           {debug && <StudioLab project={project} />}
           {(tab === "builds" || debug) && (
-            <CreatorBuilds project={project} run={run} refresh={refresh} debug={debug} />
+            <CreatorBuilds
+              project={project}
+              run={run}
+              refresh={refresh}
+              debug={debug}
+              onQueued={() => tell("")}
+            />
           )}
           {!debug && tab === "page" && <ListingPanel dream={id} run={run} refresh={refresh} />}
           {!debug && tab === "policy" && <PolicyPanel product="studio" dream={id} run={run} />}

@@ -14,6 +14,7 @@ import {
 } from "@fluentui/react-icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
+import { checkManagePrompt, openCloudManage } from "../../../platform/sdk/src/privacy";
 import { native, rpc } from "./connection";
 import { startVisiblePoll } from "./useVisiblePoll";
 
@@ -208,25 +209,23 @@ export type CloudManageTask = {
   popupBlocked?: boolean;
 };
 
-export async function startCloudManage(params: { kind: "login" | "privacy"; object?: string }) {
-  const reply = await rpc<{
-    state: string;
-    id: string;
-    url: string;
-    mode: "external" | "internal";
-    transport: "direct" | "tunnel";
-    expires?: number;
-  }>("openCloudManage", params);
+type ManageRequest = { kind: "login" | "privacy"; object?: string };
+
+export async function startCloudManage(params: ManageRequest, signal?: AbortSignal) {
+  const reply = await openCloudManage(rpc, params);
+  signal?.throwIfAborted();
   if (reply.state !== "pending" || !reply.id || !reply.url) throw Error("PRIVACY_LOGIN_REQUIRED");
   let popupBlocked = false;
   if (!native) {
     const r = await fetch("./client/info", {
+      signal,
       redirect: "error",
       credentials: "same-origin",
       cache: "no-store",
     });
     if (!r.ok) throw Error("PRIVACY_LOGIN_REQUIRED");
     const info = await r.json();
+    signal?.throwIfAborted();
     const target = new URL(reply.url);
     if (
       reply.mode !== "external" ||
@@ -238,8 +237,12 @@ export async function startCloudManage(params: { kind: "login" | "privacy"; obje
       target.href !== `${target.origin}/_ddh/manage/${reply.id}`
     )
       throw Error("PRIVACY_LOGIN_REQUIRED");
-    const opened = window.open(target.href, "_blank", "noopener,noreferrer");
-    popupBlocked = opened === null;
+    // With noopener the browser may return null even after a successful open.
+    try {
+      window.open(target.href, "_blank", "noopener,noreferrer");
+    } catch {
+      popupBlocked = true;
+    }
   }
   return {
     id: reply.id,
@@ -250,17 +253,41 @@ export async function startCloudManage(params: { kind: "login" | "privacy"; obje
   } satisfies CloudManageTask;
 }
 
+// Keep one in-flight request per management panel.
+// An abandoned request must not open a new tab after its panel has unmounted.
+export function useCloudManagement() {
+  const [task, setTask] = useState<CloudManageTask>();
+  const pending = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => pending.current?.abort(), []);
+  async function start(params: ManageRequest) {
+    if (task || pending.current) return;
+    const current = new AbortController();
+    pending.current = current;
+    try {
+      const next = await startCloudManage(params, current.signal);
+      if (!current.signal.aborted) setTask(next);
+    } catch (error) {
+      if (!current.signal.aborted) throw error;
+    } finally {
+      pending.current = undefined;
+    }
+  }
+  return { task, start, clear: () => setTask(undefined) };
+}
+
 export function PendingManage({
   task,
   onDone,
   onClose,
 }: {
   task: CloudManageTask;
-  onDone: (note: string) => void;
+  onDone: (note: string, state: "completed" | "cancelled" | "expired") => void;
   onClose: () => void;
 }) {
   const styles = useStyles();
   const [note, setNote] = useState("");
+  const [collapsed, collapse] = useState(false);
+  const [unavailable, markUnavailable] = useState(false);
   const [checking, setChecking] = useState(false);
   const checkingRef = useRef(false);
   const mountedRef = useRef(true);
@@ -295,25 +322,28 @@ export function PendingManage({
       checkingRef.current = true;
       setChecking(true);
       try {
-        const r = await rpc<{ state: string; discardSyncKey?: boolean }>("checkManagePrompt", {
-          prompt: task.id,
-        });
+        const r = await checkManagePrompt(rpc, task.id);
         if (!mountedRef.current) return;
+        markUnavailable(false);
         if (r.state === "completed") {
           onDoneRef.current(
             r.discardSyncKey
-              ? "已在独立管理页完成撤销并轮换同步密钥，状态已刷新。"
-              : "已在独立管理页完成权限更新，状态已刷新。",
+              ? "已在独立管理页完成撤销并轮换同步密钥。"
+              : "已在独立管理页完成权限更新。",
+            "completed",
           );
         } else if (r.state === "cancelled") {
-          onDoneRef.current("已在独立管理页取消本次修改。");
+          onDoneRef.current("已在独立管理页取消，本次操作没有修改权限或提醒偏好。", "cancelled");
         } else if (r.state === "expired") {
-          onDoneRef.current("本次管理页已超时失效，请重新发起。");
+          onDoneRef.current("本次管理页已超时失效，请重新发起。", "expired");
         } else if (!auto) {
           setNote("尚未收到独立管理页的提交结果，请先完成确认后再核验。");
         }
       } catch {
-        if (mountedRef.current && !auto) setNote("暂无法核验管理状态，请稍后重试。");
+        if (mountedRef.current) {
+          markUnavailable(true);
+          if (!auto) setNote("暂无法核验管理状态，请稍后重试。");
+        }
       } finally {
         checkingRef.current = false;
         if (mountedRef.current) setChecking(false);
@@ -325,7 +355,8 @@ export function PendingManage({
   const expired = remaining === 0;
 
   useEffect(() => {
-    if (expired) return;
+    // A local countdown cannot decide the final state, even when a check is in flight.
+    if (expired) void verifyStatus(false);
     let debounceTimer: number | undefined;
     const scheduleVerify = () => {
       if (debounceTimer !== undefined) window.clearTimeout(debounceTimer);
@@ -366,17 +397,20 @@ export function PendingManage({
   return (
     <section aria-label="等待独立云端权限管理" className="stack">
       <output>
-        请在独立高一级酒店管理页完成撤销或清除（普通业务前端无权直接修改权限）。
+        请在独立管理页确认或取消本次修改。
         {remaining !== undefined &&
-          (remaining > 0 ? ` 剩余 ${remaining} 秒。` : " 已超时，请关闭后重新发起。")}
+          (remaining > 0 ? ` 剩余 ${remaining} 秒。` : " 倒计时已结束，正在核对处理结果。")}
       </output>
-      {task.popupBlocked && (
+      {!collapsed && task.url && !task.popupBlocked && !expired && (
+        <p>若未看到独立窗口，请用下方链接继续同一次管理，无需再次申请。</p>
+      )}
+      {!collapsed && task.popupBlocked && !expired && (
         <p role="alert">
-          浏览器拦截了弹出窗口，请点击下方「重新打开管理页」或复制链接在独立窗口打开。
+          未能自动打开管理页。如果浏览器拦截了弹出窗口，请选择「重新打开管理页」或复制链接继续。
         </p>
       )}
       <div className="row">
-        {task.url && (
+        {!collapsed && task.url && !expired && (
           <>
             <a
               href={task.url}
@@ -399,9 +433,25 @@ export function PendingManage({
         >
           已在独立页完成？点此核验状态
         </Button>
-        <Button className={styles.actionButton} appearance="subtle" onClick={onClose}>
-          关闭等待
-        </Button>
+        {expired && unavailable ? (
+          <Button
+            disabled={checking}
+            className={styles.actionButton}
+            appearance="subtle"
+            onClick={onClose}
+          >
+            结束等待
+          </Button>
+        ) : !expired && task.url ? (
+          <Button
+            className={styles.actionButton}
+            appearance="subtle"
+            aria-expanded={!collapsed}
+            onClick={() => collapse(!collapsed)}
+          >
+            {collapsed ? "展开管理选项" : "收起管理选项"}
+          </Button>
+        ) : null}
       </div>
       {note && <output>{note}</output>}
     </section>
@@ -550,8 +600,11 @@ export function VisitPanel({ account }: { account: Account }) {
   const [problem, setProblem] = useState(false);
   const [localManaging, setLocalManaging] = useState(false);
   const [cloudOpening, setCloudOpening] = useState(false);
-  const [statusMsg, setStatusMsg] = useState("");
-  const [manageTask, setManageTask] = useState<CloudManageTask>();
+  const [statusMsg, setStatusMsg] = useState<{
+    text: string;
+    state: "completed" | "cancelled" | "expired" | "error";
+  }>();
+  const { task: manageTask, start, clear } = useCloudManagement();
   const [revision, change] = useState(0);
   const version = useRef(0);
   const busy = localManaging || cloudOpening;
@@ -572,7 +625,12 @@ export function VisitPanel({ account }: { account: Account }) {
         try {
           const me = await rpc<Account & { loginTool?: string }>("me", {}, signal);
           if (signal.aborted || seq !== version.current) return false;
-          if (me.id !== account.id || me.instance !== account.instance || !me.loginChoices)
+          if (
+            me.id !== account.id ||
+            me.instance !== account.instance ||
+            me.context !== account.context ||
+            !me.loginChoices
+          )
             throw Error("UNVERIFIED_SESSION");
           setLoading(false);
           setProblem(false);
@@ -593,12 +651,12 @@ export function VisitPanel({ account }: { account: Account }) {
       { intervalMs: 7500, immediate: true },
     );
     return () => poller.stop();
-  }, [busy, revision, account.id, account.instance]);
+  }, [busy, revision, account.id, account.instance, account.context]);
 
   async function openLocalManager() {
     if (!native || busy) return;
     setLocalManaging(true);
-    setStatusMsg("");
+    setStatusMsg(undefined);
     try {
       const res = await rpc<{ changed?: boolean; revoked?: string[]; clearedLocal?: string[] }>(
         "manageLocalPermissions",
@@ -606,27 +664,36 @@ export function VisitPanel({ account }: { account: Account }) {
       );
       if (res.changed) {
         window.dispatchEvent(new Event("hotel-device-revoked"));
-        setStatusMsg("已在独立本机管理弹窗完成撤销，状态已刷新。");
+        setStatusMsg({ state: "completed", text: "已在独立本机管理弹窗完成撤销。" });
       } else {
-        setStatusMsg("未修改本机权限。");
+        setStatusMsg({ state: "cancelled", text: "未修改本机权限。" });
       }
       change((n) => n + 1);
     } catch {
-      setStatusMsg("无法打开独立本机权限管理界面，请重试。");
+      setStatusMsg({ state: "error", text: "无法打开独立本机权限管理界面，请重试。" });
     } finally {
       setLocalManaging(false);
     }
   }
 
   async function openCloudManager() {
-    if (busy) return;
+    if (busy || manageTask) return;
     setCloudOpening(true);
-    setStatusMsg("");
+    setStatusMsg(undefined);
     try {
-      const task = await startCloudManage({ kind: "login" });
-      setManageTask(task);
-    } catch {
-      setStatusMsg("无法启动独立云端权限管理页，请确认当前为有效交互登录。");
+      await start({ kind: "login" });
+    } catch (error) {
+      const expired =
+        error instanceof Error &&
+        ["PRIVACY_LOGIN_REQUIRED", "SIGNED_OUT", "LOGIN_EXPIRED"].includes(error.message);
+      setStatusMsg(
+        expired
+          ? {
+              state: "expired",
+              text: `若仍在本页，请先保存${native ? "当前窗口" : "各标签页"}的工作，再在本页底部选择「退出登录」。重新登录当前账号（${account.name} · ${account.id.slice(0, 8)}）后，打开「旅者档案」→「账号与连接」，重新发起云端权限管理。`,
+            }
+          : { state: "error", text: "暂时无法打开独立管理页。请核对连接后重试。" },
+      );
     } finally {
       setCloudOpening(false);
     }
@@ -647,15 +714,15 @@ export function VisitPanel({ account }: { account: Account }) {
   const expiryText = !choices
     ? "未核验"
     : choices.expires
-      ? `仅限本次交互登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString("zh-CN", { hour12: false })}，退出或重启不继承）`
-      : "仅限本次交互登录（退出或重启后不继承）";
+      ? `仅限本次登录（有效期至 ${new Date(choices.expires * 1000).toLocaleString("zh-CN", { hour12: false })}，退出或重启不继承）`
+      : "仅限本次登录（退出或重启后不继承）";
 
   return (
     <section className="visitOptions" aria-label="本次登录的自动允许（只读状态）">
       <h3>本次登录的自动允许</h3>
       <p>
-        与账号保留方式合一选定（个人 / 临时 / 无痕 / 脚本 /
-        自定义）。普通业务前端仅提供只读状态摘要，禁止直接修改或撤销权限；如需撤销或调整，请点击下方入口拉起独立更高层级管理界面。
+        这里只显示当前权限。要修改或撤销，请用下方的管理按钮，在独立窗口中确认。
+        {!native && "网页版只管理云端权限，账号保留方式由当前浏览器会话决定。"}
       </p>
       {loading && !choices && <Spinner size="small" label="正在核验本次登录状态" />}
       <output aria-live="polite" aria-label={`当前预设：${activePreset}`}>
@@ -699,7 +766,7 @@ export function VisitPanel({ account }: { account: Account }) {
         ))}
 
       <PermissionGroup
-        title={choices ? "云端权限（酒店服务端鉴权）" : "云端权限（酒店服务端鉴权 · 未核验）"}
+        title={choices ? "云端权限（在当前酒店生效）" : "云端权限（在当前酒店生效 · 未核验）"}
         ariaLabel="云端逐项权限状态"
         items={visibleCloud}
         enabledSet={cloudSet}
@@ -714,7 +781,7 @@ export function VisitPanel({ account }: { account: Account }) {
         </div>
       ) : (
         <PermissionGroup
-          title={choices ? "本机权限（酒店本地后端鉴权）" : "本机权限（酒店本地后端鉴权 · 未核验）"}
+          title={choices ? "本机权限（仅在这台设备生效）" : "本机权限（仅在这台设备生效 · 未核验）"}
           ariaLabel="本机逐项权限状态"
           items={localPermissions}
           enabledSet={localSet}
@@ -726,20 +793,28 @@ export function VisitPanel({ account }: { account: Account }) {
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
       {statusMsg && (
-        <output className={styles.statusBanner}>
-          <CheckmarkCircleRegular aria-hidden />
-          <span>{statusMsg}</span>
+        <output
+          className={statusMsg.state === "completed" ? styles.statusBanner : undefined}
+          data-outcome={statusMsg.state}
+          aria-live="polite"
+        >
+          {statusMsg.state === "completed" ? (
+            <CheckmarkCircleRegular aria-hidden />
+          ) : (
+            <InfoRegular aria-hidden />
+          )}
+          <span>{statusMsg.text}</span>
         </output>
       )}
       {manageTask && (
         <PendingManage
           task={manageTask}
-          onDone={(msg) => {
-            setManageTask(undefined);
-            setStatusMsg(msg);
+          onDone={(text, state) => {
+            clear();
+            setStatusMsg({ text, state });
             change((n) => n + 1);
           }}
-          onClose={() => setManageTask(undefined)}
+          onClose={clear}
         />
       )}
       <div className="row">
@@ -762,7 +837,7 @@ export function VisitPanel({ account }: { account: Account }) {
         <Button
           className={styles.actionButton}
           appearance={hasActiveCloud ? "primary" : "secondary"}
-          disabled={busy || !choices}
+          disabled={busy || !choices || !!manageTask}
           onClick={() => void openCloudManager()}
         >
           {native ? "管理云端权限" : "在酒店独立页管理云端权限"}

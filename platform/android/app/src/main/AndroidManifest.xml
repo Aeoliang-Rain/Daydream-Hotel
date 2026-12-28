@@ -9,7 +9,7 @@
   <activity android:name=".LoginActivity" android:process=":login" android:exported="false" android:excludeFromRecents="true" android:theme="@style/Theme.Daydream.Dialog" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
   <activity android:name=".ApprovalActivity" android:process=":approval" android:exported="false" android:excludeFromRecents="true" android:theme="@style/Theme.Daydream.Dialog" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
   <activity android:name=".LocalConsentActivity" android:process=":localconsent" android:exported="false" android:excludeFromRecents="true" android:theme="@style/Theme.Daydream.Dialog" android:configChanges="orientation|screenSize|keyboardHidden|uiMode"/>
-  <activity android:name=".HotelActivity" android:launchMode="singleTask" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+  <activity android:name=".HotelActivity" android:launchMode="singleTask" android:exported="true" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|fontWeightAdjustment|screenLayout|smallestScreenSize|density">
    <intent-filter>
     <action android:name="android.intent.action.MAIN"/>
     <category android:name="android.intent.category.LAUNCHER"/>

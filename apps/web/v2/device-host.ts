@@ -28,7 +28,7 @@ export interface Recovery {
   expires: string;
 }
 export function assertAccount(account: Account) {
-  if (!native && account.context !== context()) throw Error("DEVICE_CHANGED");
+  if (!native && (!account.context || account.context !== context())) throw Error("DEVICE_CHANGED");
 }
 export async function fingerprint(device: Identity) {
   const data = new TextEncoder().encode(JSON.stringify(device, Object.keys(device).sort()));
@@ -103,6 +103,8 @@ function teardownWorker(reason: string) {
   const entry = activePool;
   if (!entry) return;
   activePool = undefined;
+  window.removeEventListener("ddh-session-ended", disposeDeviceWorker);
+  window.removeEventListener("pagehide", disposeDeviceWorker);
   if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
   entry.worker.onmessage = null;
   entry.worker.onerror = null;
@@ -178,17 +180,15 @@ function getWorkerEntry(account: Account): WorkerPoolEntry {
     scheduleIdle(entry);
   };
   activePool = entry;
+  window.addEventListener("ddh-session-ended", disposeDeviceWorker);
+  window.addEventListener("pagehide", disposeDeviceWorker);
   return entry;
 }
 
 // Keep worker handles inside the trusted host. Never add this transport to the dream bridge.
 export function operation<T>(account: Account, op: string, generation?: string, args?: unknown) {
-  try {
-    assertAccount(account);
-  } catch (error) {
-    teardownWorker("DEVICE_CHANGED");
-    throw error;
-  }
+  // A delayed request from an old account must not evict the new account's worker.
+  assertAccount(account);
   if (native)
     return post("device", {
       instance: account.instance,

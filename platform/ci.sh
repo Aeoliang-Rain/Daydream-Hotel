@@ -29,6 +29,7 @@ for product in traveler studio admin; do
   for file in device.js device_bg.wasm worker.js; do cmp "platform/device/dist/device/$file" "$web/device/$file"; done
   if [[ -d platform/device/dist/device/snippets ]]; then diff -ru platform/device/dist/device/snippets "$web/device/snippets"; fi
   test -s "$web/device/program.worker.js"
+  python3 -I -B platform/transfer/check-device-routes.py "$web" platform/device/dist/device "$product" "$version"
   if [[ "$product" == studio ]]; then test -s "$web/device/StudioWorker.js"; fi
   for scene in day night; do test -s "$(find "$web/assets" -name "$scene-*.svg" -print -quit)"; done
   cp apps/web/v2/art/fonts/*txt "$web/"
@@ -68,6 +69,16 @@ for channel in development stable; do
   node transfer/check-prefix.mjs "$dir"
   node check-forge.mjs "$dir"
   if [[ "$channel" == development ]]; then
+    # Both suites allocate distinct schemas on the disposable CI service.
+    python3 -I -B ci_evidence.py discover
+    for suite in verify-r1-presets.mjs verify-web-external-choices.mjs; do
+      echo "Running $suite ($channel)"
+      log=$(mktemp "$RUNNER_TEMP/selection-XXXXXXXX")
+      node "$suite" "$dir" | tee "$log"
+      python3 -I -B ci_evidence.py node "$suite" < "$log"
+      rm -f -- "$log"
+      echo "Passed $suite ($channel)"
+    done
     # Each suite creates a fresh database on the disposable CI service.
     [[ "$TEST_DATABASE_URL" =~ ^postgres(ql)?://[^/]+@127\.0\.0\.1:[0-9]+/daydream_test$ ]]
     (

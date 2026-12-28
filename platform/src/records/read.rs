@@ -83,7 +83,10 @@ const VISIBLE:&str="
   ) j ON j.digest IS NOT NULL
   LEFT JOIN record_blob b ON b.digest=j.digest
   WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-    AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean))
+    AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+       SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+        WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
+          AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
     AND ($7::uuid IS NULL OR m.id=$7)
     AND ($8::uuid IS NULL OR m.id>$8)
  ), visible AS (
@@ -94,7 +97,10 @@ const VISIBLE:&str="
       JOIN app_member am ON am.dream=y.dream AND am.account=y.owner
       WHERE y.dream=$1 AND y.resource=$2 AND y.collection=$10
        AND y.id=(x.doc->>$11::text)::uuid
-       AND (y.owner=$4 OR ($5::uuid=ANY(y.readers) AND $12::boolean))
+       AND (y.owner=$4 OR ($5::uuid=ANY(y.readers) AND $12::boolean AND EXISTS(
+       SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+        WHERE p.id=y.owner AND p.enabled AND g.dream_id=y.dream AND g.cap='open'
+          AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
     )))
  )";
 
@@ -141,7 +147,10 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
               JOIN app_member a ON a.dream=m.dream AND a.account=m.owner
               JOIN live_record_size l ON l.traveler_id=m.owner AND l.dream_id=m.dream AND l.k=m.ledger
               WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean))
+                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+       SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+        WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
+          AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
                 AND ($7::uuid IS NULL OR m.id=$7)";
             let stmt = t.prepare_cached(sql).await?;
             let count: i64 = t
@@ -183,7 +192,10 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
                 ORDER BY change_id DESC LIMIT 1
               ) j ON j.digest IS NOT NULL
               WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean))
+                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+       SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+        WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
+          AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
                 AND ($7::uuid IS NULL OR m.id=$7)
                 AND ($8::uuid IS NULL OR m.id>$8)
               ORDER BY m.id

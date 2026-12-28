@@ -24,7 +24,7 @@ export function PackageGrants({
   granted: string[];
   online: boolean;
   busy: boolean;
-  revoke: (cap: string) => void;
+  revoke: (cap: string, label: string) => void;
 }) {
   const scopes = required.filter((cap) => capabilities.has(cap));
   if (!scopes.length) return null;
@@ -42,7 +42,7 @@ export function PackageGrants({
                 size="small"
                 disabled={!online || busy}
                 aria-label={`撤回${capabilities.get(cap)}并关闭梦境`}
-                onClick={() => revoke(cap)}
+                onClick={() => revoke(cap, capabilities.get(cap) ?? cap)}
               >
                 撤回并关闭
               </Button>

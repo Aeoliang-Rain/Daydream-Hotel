@@ -72,8 +72,12 @@ impl Item {
         let r = t
             .query_opt(
                 "SELECT owner,ledger,readers,writers,grant_version FROM managed_item
-          WHERE dream=$1 AND resource=$2 AND collection=$3 AND id=$4 FOR UPDATE",
-                &[&ctx.app, &ctx.db, &table, &id],
+          WHERE dream=$1 AND resource=$2 AND collection=$3 AND id=$4
+            AND (owner=$5 OR EXISTS(SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+               WHERE p.id=managed_item.owner AND p.enabled AND g.dream_id=$1 AND g.cap='open'
+                 AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id)))
+          FOR UPDATE",
+                &[&ctx.app, &ctx.db, &table, &id, &ctx.actor],
             )
             .await?
             .ok_or(DENY)?;
@@ -137,8 +141,11 @@ impl Item {
             // Shared mutations consume the owner's live budget. Its other
             // concurrent writes already lock the owner row in hotel::api.
             t.query_opt(
-                "SELECT 1 FROM traveler WHERE id=$1 AND enabled FOR UPDATE SKIP LOCKED",
-                &[&self.owner],
+                "SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
+                  WHERE p.id=$1 AND p.enabled AND g.dream_id=$2 AND g.cap='open'
+                    AND NOT EXISTS(SELECT 1 FROM legal_restriction WHERE account=$1)
+                  FOR UPDATE OF p SKIP LOCKED FOR SHARE OF g SKIP LOCKED",
+                &[&self.owner, &ctx.app],
             )
             .await?
             .ok_or(Fault(409, "OWNER_BUSY"))?;
@@ -278,7 +285,9 @@ async fn change(t: &Transaction<'_>, ctx: &Context<'_>, action: &Change) -> Res<
             }
             let members=t.query("SELECT m.member FROM app_member m JOIN traveler p ON p.id=m.account AND p.enabled
              JOIN grants_v2 g ON g.traveler_id=m.account AND g.dream_id=m.dream AND g.cap='open'
-             WHERE m.dream=$1 AND m.member=ANY($2) FOR SHARE OF m,g",&[&ctx.app,readers]).await?;
+             WHERE m.dream=$1 AND m.member=ANY($2)
+               AND NOT EXISTS(SELECT 1 FROM legal_restriction WHERE account=m.account)
+             FOR SHARE OF m,g",&[&ctx.app,readers]).await?;
             if members.len() != readers.len() {
                 return Err(DENY);
             }

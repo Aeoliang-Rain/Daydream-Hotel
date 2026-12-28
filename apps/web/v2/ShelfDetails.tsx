@@ -55,14 +55,12 @@ function Gallery({ page }: { page: Page }) {
   );
 }
 function ReportForm({
-  target,
+  title,
   submit,
   cancel,
   busy,
-}: { target: Report; submit: (reason: string) => void; cancel: () => void; busy: boolean }) {
+}: { title: string; submit: (reason: string) => void; cancel: () => void; busy: boolean }) {
   const [reason, edit] = useState("");
-  const title =
-    target.kind === "appeal" ? "申诉" : target.kind === "review" ? "举报评价" : "举报梦境";
   const input = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     input.current?.focus();
@@ -76,7 +74,11 @@ function ReportForm({
         if (reason.trim()) submit(reason.trim());
       }}
     >
-      <Field label={`${title}原因`} hint="请描述需要核查的问题，避免填写个人隐私或账号凭据。">
+      {title === "评价反馈" && <p>这条评价正在展示。你可以向酒店提交意见，无需申请恢复展示。</p>}
+      <Field
+        label={title === "评价反馈" ? "反馈内容" : `${title}原因`}
+        hint="请描述需要核查的问题，避免填写个人隐私或账号凭据。"
+      >
         <Textarea
           required
           maxLength={2400}
@@ -118,6 +120,48 @@ function Discussion({
   const trigger = useRef<HTMLButtonElement | null>(null);
   const { ask, dialog } = useDecision();
   const scope = item.id;
+  const reviewText = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (status !== "ready") return;
+    const field = reviewText.current;
+    const pane = field?.closest(".content");
+    if (!field || !pane || typeof ResizeObserver === "undefined" || !window.IntersectionObserver)
+      return;
+    const viewport = window.visualViewport;
+    let frame = 0;
+    let visible = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry && !frame) visible = entry.isIntersecting && entry.intersectionRect.height > 0;
+    });
+    observer.observe(field);
+    const reveal = () => {
+      frame = 0;
+      if (!field.isConnected || document.activeElement !== field) return;
+      const box = pane.getBoundingClientRect();
+      const rect = field.getBoundingClientRect();
+      const top = Math.max(box.top, viewport?.offsetTop ?? 0);
+      const bottom = Math.min(
+        box.bottom,
+        viewport ? viewport.offsetTop + viewport.height : innerHeight,
+      );
+      if (bottom > top && (rect.top >= bottom || rect.bottom <= top))
+        field.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    };
+    const resize = () => {
+      if (!visible || document.activeElement !== field) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(reveal);
+    };
+    const layout = new ResizeObserver(resize);
+    layout.observe(pane);
+    viewport?.addEventListener("resize", resize);
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      layout.disconnect();
+      viewport?.removeEventListener("resize", resize);
+    };
+  }, [status]);
   const mine = entries.find((v) => v.mine);
   useEffect(() => {
     void attempt;
@@ -164,7 +208,7 @@ function Discussion({
               return;
             }
             if (error.message === "ALREADY_REPORTED") {
-              say("酒店已收到相同请求，请在旅者档案中查看进展。");
+              say("酒店已收到相同请求，请在旅者档案的「举报与申诉」查看进展。");
               return;
             }
             if (error.message === "REPORT_LIMIT") {
@@ -206,10 +250,17 @@ function Discussion({
     moderate(undefined);
     requestAnimationFrame(() => trigger.current?.focus());
   }
-  function issue(kind: Report["kind"], review?: string) {
+  function issue(kind: Report["kind"], review?: string, feedback = false) {
     if (!tools) return null;
     const open = target?.kind === kind && target.review === review;
-    const title = kind === "dream" ? "举报梦境" : kind === "appeal" ? "申诉" : "举报评价";
+    // Public feedback and requests to restore a hidden review share the existing wire format.
+    const title = feedback
+      ? "评价反馈"
+      : kind === "dream"
+        ? "举报梦境"
+        : kind === "appeal"
+          ? "申诉"
+          : "举报评价";
     return (
       <>
         <Button
@@ -231,7 +282,7 @@ function Discussion({
         </Button>
         {open && target && (
           <ReportForm
-            target={target}
+            title={title}
             busy={busy}
             cancel={cancel}
             submit={(reason) =>
@@ -239,7 +290,7 @@ function Discussion({
                 await rpc("report", { dream: scope, ...target, reason });
                 if (live.current) {
                   cancel();
-                  say(`${title}已提交给酒店管理员。`);
+                  say(`${title}已提交给酒店管理员。可在旅者档案的「举报与申诉」查看处理结果。`);
                 }
               })
             }
@@ -292,6 +343,7 @@ function Discussion({
             </Field>
             <Field label="我的评论">
               <Textarea
+                ref={reviewText}
                 name="text"
                 required
                 maxLength={2000}
@@ -341,7 +393,7 @@ function Discussion({
                   <span className="shelfWarning">已隐藏，仅本人可见。你可以申诉或删除评价。</span>
                 )}
                 {v.updated && <small>{dayText(v.updated)}</small>}
-                {v.id && issue(v.mine ? "appeal" : "review", v.id)}
+                {v.id && issue(v.mine ? "appeal" : "review", v.id, v.mine && !v.hidden)}
               </div>
               <p dir="auto">{v.text}</p>
             </article>
@@ -371,6 +423,7 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
   const [message, say] = useState("");
   const id = useId();
   const req = requirements(item);
+  const permission = useRef<HTMLDivElement>(null);
   const enabled = !offline && item.detailsAvailable;
   useEffect(() => {
     if (!enabled) return;
@@ -420,6 +473,14 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
           {hint && <span>{hint}</span>}
         </div>
         <div className="row">
+          <Button
+            onClick={() => {
+              permission.current?.focus({ preventScroll: true });
+              permission.current?.scrollIntoView?.({ block: "start" });
+            }}
+          >
+            前往权限与打开方式
+          </Button>
           {actions}
           {!native && (
             <Button
@@ -443,7 +504,15 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
           {message && <output>{message}</output>}
         </div>
       </div>
-      <Permission entry={item} launcher={launcher} run={run} disabledReason={blocked} />
+      <div ref={permission} tabIndex={-1}>
+        <Permission
+          key={item.id + item.digest}
+          entry={item}
+          launcher={launcher}
+          run={run}
+          disabledReason={blocked}
+        />
+      </div>
       {enabled &&
         !page &&
         (error ? (

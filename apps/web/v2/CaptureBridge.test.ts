@@ -182,6 +182,38 @@ test("hiding the hotel releases every track and clears session UI without sendin
   expect(streams[1]?.stop).toHaveBeenCalledOnce();
   bridge.dispose();
 });
+test("a dismissed picker and a late cancellation release the slot for a fresh request", async () => {
+  const { bridge, driver, indicators, streams } = setup(false);
+  const original = driver.request;
+  const dismiss = () => new DOMException("cancel", "AbortError");
+  driver.request = async () => {
+    throw dismiss();
+  };
+  await expect(bridge.invoke(capture.start("screen"), true)).rejects.toThrow("CAPTURE_DECLINED");
+  expect(indicators.size).toBe(0);
+  let cancel!: () => void;
+  driver.request = () =>
+    new Promise((_, reject) => {
+      cancel = () => reject(dismiss());
+    });
+  const result = bridge.invoke(capture.start("screen"), true);
+  const stopped = expect(result).rejects.toThrow("CAPTURE_STOPPED");
+  await vi.advanceTimersByTimeAsync(0);
+  bridge.stopAll();
+  await stopped;
+  cancel();
+  await vi.advanceTimersByTimeAsync(0);
+  driver.request = original;
+  await expect(bridge.invoke(capture.start("screen"), true)).resolves.toMatchObject({
+    device: "screen",
+  });
+  expect(indicators.size).toBe(1);
+  bridge.dispose();
+  expect(streams[0]?.stop).toHaveBeenCalledOnce();
+  expect(indicators.size).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 test("global release also cancels an unresolved permission picker", async () => {
   const { bridge, driver, streams, indicators } = setup();
   await bridge.invoke(capture.start("microphone"), true);

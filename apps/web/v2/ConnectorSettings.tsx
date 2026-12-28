@@ -6,7 +6,7 @@ import {
   type ServiceAccounts,
   type ServicePayer,
   connectorAdministration,
-  listConnectors,
+  listConnectorPage,
 } from "../../../platform/sdk/src/functions";
 import { ConnectorTerms, errorText, payers } from "./ConnectorConsent";
 import { useDecision } from "./Decision";
@@ -309,36 +309,47 @@ function ConnectorAccount({ target, payer }: { target: ConnectorListing; payer: 
     </section>
   );
 }
-export function ConnectorSettings({ payer, dream }: { payer: ServicePayer; dream?: string }) {
+type DirectoryProps = { payer: ServicePayer; dream?: string };
+export function ConnectorSettings(props: DirectoryProps) {
+  return <Directory key={JSON.stringify([props.payer, props.dream])} {...props} />;
+}
+function Directory({ payer, dream }: DirectoryProps) {
   const [open, expand] = useState(false);
   const [items, list] = useState<ConnectorListing[]>();
   const [id, select] = useState("");
   const [failed, fail] = useState(false);
   const [revision, retry] = useState(0);
+  const [history, move] = useState<string[]>([]);
+  const [next, setNext] = useState<string>();
+  const after = history.at(-1);
   useEffect(() => {
     void revision;
     if (!open) return;
-    let current = true;
+    const controller = new AbortController();
     list(undefined);
     fail(false);
     select("");
-    listConnectors(rpc, dream).then(
-      (rows) => {
-        if (!current) return;
-        const filtered = rows.filter(
+    setNext(undefined);
+    listConnectorPage(
+      <T,>(name: string, data?: unknown) => rpc<T>(name, data, controller.signal),
+      dream,
+      after,
+    ).then(
+      (page) => {
+        if (controller.signal.aborted) return;
+        setNext(page.after);
+        const filtered = page.items.filter(
           (v) => (!dream || v.dream === dream) && (payer !== "traveler" || v.uses.includes(payer)),
         );
         list(filtered);
         if (filtered.length === 1) select(indexOf(filtered[0]!));
       },
       () => {
-        if (current) fail(true);
+        if (!controller.signal.aborted) fail(true);
       },
     );
-    return () => {
-      current = false;
-    };
-  }, [dream, payer, revision, open]);
+    return () => controller.abort();
+  }, [dream, payer, revision, open, after]);
   const selected = items?.find((v) => indexOf(v) === id);
   return (
     <section className="stack connectorSettings" aria-label="付费服务管理">
@@ -350,6 +361,7 @@ export function ConnectorSettings({ payer, dream }: { payer: ServicePayer; dream
             if (open) {
               list(undefined);
               select("");
+              move([]);
             }
             expand(!open);
           }}
@@ -357,7 +369,13 @@ export function ConnectorSettings({ payer, dream }: { payer: ServicePayer; dream
           {open ? "收起服务" : "查看服务"}
         </Button>
         {open && (
-          <Button appearance="subtle" onClick={() => retry((v) => v + 1)}>
+          <Button
+            appearance="subtle"
+            onClick={() => {
+              move([]);
+              retry((v) => v + 1);
+            }}
+          >
             刷新列表
           </Button>
         )}
@@ -368,7 +386,7 @@ export function ConnectorSettings({ payer, dream }: { payer: ServicePayer; dream
         ) : !items ? (
           <output>正在读取服务…</output>
         ) : !items.length ? (
-          <p>当前暂无可管理的服务。</p>
+          <p>{after || next ? "本页暂无可管理的服务。" : "当前暂无可管理的服务。"}</p>
         ) : (
           <>
             <Field label="服务动作">
@@ -385,6 +403,17 @@ export function ConnectorSettings({ payer, dream }: { payer: ServicePayer; dream
             {selected && <ConnectorAccount key={id} target={selected} payer={payer} />}
           </>
         ))}
+      {open && (after || next) && (
+        <div className="row">
+          <Button disabled={!after} onClick={() => move((pages) => pages.slice(0, -1))}>
+            上一页
+          </Button>
+          <span>第 {history.length + 1} 页</span>
+          <Button disabled={!next} onClick={() => next && move((pages) => [...pages, next])}>
+            下一页
+          </Button>
+        </div>
+      )}
     </section>
   );
 }

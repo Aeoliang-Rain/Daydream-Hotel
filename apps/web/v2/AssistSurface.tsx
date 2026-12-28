@@ -109,17 +109,27 @@ export function AssistSurface(props: Props) {
       }
       input(e);
     };
-    async function poll() {
-      if (!active) return false;
+    async function poll(signal: AbortSignal) {
+      if (!active || signal.aborted) return false;
       const abort = new AbortController();
       current = abort;
       const take = new AbortController();
+      const stopPoll = () => {
+        take.abort();
+        abort.abort();
+      };
+      signal.addEventListener("abort", stopPoll, { once: true });
       let deadline = window.setTimeout(() => take.abort(), 5000);
       let task: Task | undefined;
       let result: unknown = null;
       const guard = async () => {
         ensure(active && task && !abort.signal.aborted && foreground());
-        const v = await post("automation", { op: "validateView", id: task.id }, abort.signal);
+        const v = await post(
+          "automation",
+          { op: "validateView", id: task.id },
+          abort.signal,
+          account.context,
+        );
         ensure(v?.valid === true && active && !abort.signal.aborted && foreground());
         ensure(task.kind === "open" || actions.current.target(task));
       };
@@ -165,18 +175,28 @@ export function AssistSurface(props: Props) {
         ensure(title || task.kind === "open");
         window.clearTimeout(dismiss);
         show({ caller: task.caller, title: title ?? task.dream, kind: task.kind });
-        if (task.kind === "requestMicrophone") {
-          session.invalidate();
-          result = await microphoneHandoff(task, guard, consent);
-        } else result = await session.run(task, account.id, guard, actions.current.open, consent);
+        if (task.kind === "requestMicrophone") session.invalidate();
+        // A host dialog may settle after the workspace has gone away. Complete
+        // the lease now and let the existing guards discard any late result.
+        const interrupted = new Promise<null>((resolve) => {
+          abort.signal.addEventListener("abort", () => resolve(null), { once: true });
+        });
+        const work =
+          task.kind === "requestMicrophone"
+            ? microphoneHandoff(task, guard, consent)
+            : session.run(task, account.id, guard, actions.current.open, consent);
+        result = await Promise.race([work, interrupted]);
         await guard();
       } catch {
         result = null;
         if (task) session.invalidate();
       } finally {
         window.clearTimeout(deadline);
-        if (task?.id && active) {
+        signal.removeEventListener("abort", stopPoll);
+        if (task?.id) {
           const denied =
+            !active ||
+            signal.aborted ||
             result === null ||
             abort.signal.aborted ||
             !foreground() ||
@@ -193,6 +213,7 @@ export function AssistSurface(props: Props) {
                 value: denied ? null : result,
               },
               reply.signal,
+              account.context,
             );
             if (denied || r?.ok !== true) session.invalidate();
           } catch {

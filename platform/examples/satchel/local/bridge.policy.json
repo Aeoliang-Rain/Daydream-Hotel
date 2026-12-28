@@ -1,0 +1,15 @@
+{
+  "operations": [
+    "records.request"
+  ],
+  "resources": [
+    "draft",
+    "notes",
+    "privateNotes",
+    "localDraw",
+    "media",
+    "privatePhotos",
+    "privatePlain",
+    "privatePlainFolder"
+  ]
+}

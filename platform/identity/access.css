@@ -946,7 +946,31 @@ footer {
   #cloudPerms label {
     border: 1px solid ButtonText;
   }
+  .primary,
+  .primary:hover:not(:disabled),
+  .primary:active:not(:disabled) {
+    forced-color-adjust: none;
+    background: ButtonFace;
+    color: ButtonText;
+    border-color: ButtonText;
+  }
+  .primary:disabled {
+    background: ButtonFace;
+    color: GrayText;
+    border-color: GrayText;
+    opacity: 1;
+  }
+  .primary:focus-visible,
+  #presetGroup label:focus-within {
+    outline: 3px solid CanvasText;
+    outline-offset: 3px;
+  }
+  #presetGroup label:has(input:checked) > span {
+    color: HighlightText;
+    -webkit-text-fill-color: currentColor;
+  }
   #presetGroup label:has(input:checked) {
+    forced-color-adjust: none;
     background: Highlight;
     color: HighlightText;
     border-color: Highlight;

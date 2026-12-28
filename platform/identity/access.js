@@ -11,6 +11,9 @@ const send = (path, data) =>
     method: "POST",
     credentials: "same-origin",
     mode: "same-origin",
+    // On a no-referrer page some engines otherwise send a null Origin for
+    // same-origin POST. Share only the origin, never the login path or query.
+    referrerPolicy: "strict-origin",
     redirect: "error",
     headers: { "x-hotel-identity": "1", ...(data ? { "content-type": "application/json" } : {}) },
     body: data ? JSON.stringify(data) : undefined,
@@ -24,11 +27,25 @@ let visit;
 let selectedPreset = "personal";
 let scriptEnforced = false;
 let submittedEmail = "";
+// The identity page knows the product, not whether the return surface is a native app.
+// Keep these descriptions in step with AccountRetention and effective_staged_retention.
+const personalRetention = "记住账号，保留本机数据和设备密钥，保持登录，允许自动登录和后台在线。";
+const presetScope = {
+  personal: `「个人」会${personalRetention}`,
+  temporary: "「临时」只记住账号和设备密钥，不保留本机数据，不保持登录、自动登录或后台在线。",
+  incognito:
+    "「无痕」不记住账号，不保留本机数据和设备密钥，不保持登录、自动登录或后台在线。浏览器和系统仍可能保留访问记录。",
+  script: `「脚本」会${personalRetention}脚本或 AI 仍须获得相应操作授权。`,
+  custom: "「自定义」沿用这台设备的账号、数据、密钥、登录及后台设置，请在本机确认时逐项核对。",
+};
 function syncCloudPermsUi() {
   const card = byId("cloudPermsDisclosure");
   const label = byId("cloudPermsLabel");
   const badge = byId("cloudPermsCount");
   const activeCount = selectedCloudAllowed().length;
+  const script = scriptEnforced && selectedPreset === "custom" ? "仍按脚本权限规则处理。" : "";
+  byId("presetScope").textContent =
+    `网页版只确认本次云端权限，由当前浏览器会话管理登录。原生应用中，${presetScope[selectedPreset]}${script}已有设备设置可能限制保留范围。已选高风险云端权限 ${activeCount} 项。`;
   if (card) card.classList.toggle("has-active", activeCount > 0);
   if (label) {
     label.textContent = activeCount > 0 ? "高风险云端权限" : "高风险云端权限（默认全部关闭）";
@@ -103,7 +120,7 @@ function visitChoice() {
       ? `还包括经你另行授权的 AI「${visit.tool.name}」（自报名称）。请核对配对号 ${visit.tool.pair}。若不是你的工具，请取消登录。其他工具和设备不会继承。`
       : "未包含 AI 或其他设备。";
     byId("visitScope").textContent =
-      `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限均默认不勾选，修改后自动转为自定义；本地保留方式与本地权限将在下一步由客户端独立确认，取消或超时将撤销本次云端登录。${scope}`;
+      `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限默认关闭，修改后转为自定义。仅 Windows 和 Android 应用另有本机确认。保留范围以本机确认结果为准。取消本机确认或超时将撤销本次云端登录。${scope}`;
   }
 }
 window.addEventListener("pageshow", (e) => {

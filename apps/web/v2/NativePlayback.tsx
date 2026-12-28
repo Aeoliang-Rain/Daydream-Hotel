@@ -58,6 +58,7 @@ export function useNativePlayback(app: string, enabled: boolean) {
       } catch {
         if (!signal.aborted) {
           update(undefined);
+          selection.current.playing = false;
           selection.current.once = false;
           setOnce(false);
         }
@@ -78,6 +79,7 @@ export function useNativePlayback(app: string, enabled: boolean) {
   });
   return {
     selection,
+    active: !!view?.playing,
     selectTrack(file: File) {
       selection.current.file = file;
       selection.current.once = false;
@@ -94,7 +96,10 @@ export function useNativePlayback(app: string, enabled: boolean) {
             <Button
               onClick={() =>
                 void post("playback", { op: "stop", dream: app })
-                  .then(update)
+                  .then((next) => {
+                    selection.current.playing = next.playing;
+                    update(next);
+                  })
                   .catch(() => report("停止失败，请重试。"))
               }
             >

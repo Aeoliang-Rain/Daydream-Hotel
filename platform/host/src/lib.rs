@@ -343,11 +343,24 @@ impl JobHandle {
 
 #[cfg(windows)]
 pub(crate) struct SpawnedBrowser {
+    // Own the primary thread of a brand-new suspended child until its private
+    // route and owner have been registered. Never suspend a running browser.
+    startup: std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>,
     pid: u32,
     process: std::os::windows::io::OwnedHandle,
     job: Option<Arc<JobHandle>>,
     created_at: u64,
     close_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+}
+
+#[cfg(windows)]
+impl Drop for SpawnedBrowser {
+    fn drop(&mut self) {
+        // A dropped future may never reach the registration/start step.
+        if self.startup.get_mut().is_ok_and(|v| v.is_some()) {
+            self.terminate_job();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -368,10 +381,12 @@ impl SpawnedBrowser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_child(child: &std::process::Child) -> Option<Self> {
         Self::from_child_inner(child, None)
     }
 
+    #[cfg(test)]
     fn from_child_with_close(
         child: &std::process::Child,
         close_tx: std::sync::mpsc::SyncSender<()>,
@@ -390,12 +405,55 @@ impl SpawnedBrowser {
         let created_at = Self::creation_time(proc_raw);
         let job = JobHandle::create_for_process(proc_raw).map(Arc::new);
         Some(Self {
+            startup: std::sync::Mutex::new(None),
             pid: child.id(),
             process,
             job,
             created_at,
             close_tx: std::sync::Mutex::new(close_tx),
         })
+    }
+
+    fn prepare(
+        cmd: &mut std::process::Command,
+        close_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    ) -> std::io::Result<(std::process::Child, Arc<Self>)> {
+        use std::os::windows::process::{ChildExt, CommandExt};
+        use windows::Win32::System::Threading::CREATE_SUSPENDED;
+        let mut child = cmd.creation_flags(CREATE_SUSPENDED.0).spawn()?;
+        let owned = Self::from_child_inner(&child, close_tx)
+            .filter(|b| b.job.is_some() && b.created_at != 0)
+            .and_then(|mut browser| {
+                let thread = child.main_thread_handle().try_clone_to_owned().ok()?;
+                browser.startup = std::sync::Mutex::new(Some(thread));
+                Some(Arc::new(browser))
+            });
+        match owned {
+            Some(browser) => Ok((child, browser)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(std::io::Error::other("Unable to register isolated browser"))
+            }
+        }
+    }
+
+    fn start(&self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Threading::ResumeThread};
+        let thread = self
+            .startup
+            .lock()
+            .map_err(|_| std::io::Error::other("Closed browser"))?
+            .take()
+            .ok_or_else(|| std::io::Error::other("Browser already handled"))?;
+        // SAFETY: this handle was cloned from our own suspended child and has
+        // a single consumer. The job is already bound and the route installed.
+        if unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) } != 1 {
+            self.terminate_job();
+            return Err(std::io::Error::other("Unable to start isolated browser"));
+        }
+        Ok(())
     }
 
     fn job_handle(&self) -> Option<Arc<JobHandle>> {
@@ -409,6 +467,14 @@ impl SpawnedBrowser {
     }
 
     pub(crate) fn close(&self) {
+        if self
+            .startup
+            .lock()
+            .is_ok_and(|mut thread| thread.take().is_some())
+        {
+            self.terminate_job();
+            return;
+        }
         if let Ok(mut guard) = self.close_tx.lock()
             && let Some(tx) = guard.take()
         {
@@ -526,15 +592,9 @@ fn tcp_peer_pid(peer_addr: SocketAddr, local_port: u16) -> Option<u32> {
         },
         Networking::WinSock::AF_INET,
     };
-    let std::net::IpAddr::V4(peer_v4) = peer_addr.ip() else {
-        return None;
-    };
-    let peer_ip_net = u32::from_ne_bytes(peer_v4.octets());
-    let local_ip_net = u32::from_ne_bytes([127, 0, 0, 1]);
-    let peer_port = peer_addr.port();
-
     let mut size = 0u32;
-    let mut buf: Vec<u8> = Vec::new();
+    // The Windows table header and rows are aligned to DWORDs.
+    let mut buf: Vec<u32> = Vec::new();
     for _ in 0..4 {
         let ret = unsafe {
             GetExtendedTcpTable(
@@ -551,41 +611,55 @@ fn tcp_peer_pid(peer_addr: SocketAddr, local_port: u16) -> Option<u32> {
             )
         };
         if ret == NO_ERROR.0 {
-            break;
-        }
-        if ret == ERROR_INSUFFICIENT_BUFFER.0 && size > 0 && size <= 32 * 1024 * 1024 {
-            buf.resize(size as usize + 4096, 0);
-            size = buf.len() as u32;
-        } else {
-            return None;
-        }
-    }
-    if buf.len() < std::mem::size_of::<u32>() {
-        return None;
-    }
-    // SAFETY: GetExtendedTcpTable populated a valid MIB_TCPTABLE_OWNER_PID prefix within `buf`.
-    unsafe {
-        let table = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
-        let count = (*table).dwNumEntries as usize;
-        let rows_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-        let needed = rows_offset.checked_add(count.checked_mul(std::mem::size_of::<MIB_TCPROW_OWNER_PID>())?)?;
-        if needed > buf.len() {
-            return None;
-        }
-        let rows_ptr = buf.as_ptr().add(rows_offset).cast::<MIB_TCPROW_OWNER_PID>();
-        let rows = std::slice::from_raw_parts(rows_ptr, count);
-        for row in rows {
-            if row.dwLocalAddr == peer_ip_net
-                && u16::from_be(row.dwLocalPort as u16) == peer_port
-                && row.dwRemoteAddr == local_ip_net
-                && u16::from_be(row.dwRemotePort as u16) == local_port
-            {
-                return Some(row.dwOwningPid);
+            let count = *buf.first()? as usize;
+            let offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+            let needed =
+                offset.checked_add(count.checked_mul(size_of::<MIB_TCPROW_OWNER_PID>())?)?;
+            if needed > std::mem::size_of_val(buf.as_slice()) {
+                return None;
             }
+            // SAFETY: The successful call populated the aligned table, including
+            // the checked number of fixed-size rows. Buffer stays alive throughout.
+            let rows = unsafe {
+                let ptr = buf.as_ptr().byte_add(offset).cast::<MIB_TCPROW_OWNER_PID>();
+                std::slice::from_raw_parts(ptr, count)
+            };
+            return established_tcp_peer(rows, peer_addr, local_port);
         }
+        if ret != ERROR_INSUFFICIENT_BUFFER.0 || size == 0 || size > 32 * 1024 * 1024 {
+            return None;
+        }
+        buf.resize((size as usize + 4096).div_ceil(size_of::<u32>()), 0);
+        size = std::mem::size_of_val(buf.as_slice()) as u32;
     }
     None
 }
+
+#[cfg(windows)]
+fn established_tcp_peer(
+    rows: &[windows::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID],
+    peer_addr: SocketAddr,
+    local_port: u16,
+) -> Option<u32> {
+    use windows::Win32::NetworkManagement::IpHelper::MIB_TCP_STATE_ESTAB;
+    let std::net::IpAddr::V4(peer_v4) = peer_addr.ip() else {
+        return None;
+    };
+    let peer_ip_net = u32::from_ne_bytes(peer_v4.octets());
+    let local_ip_net = u32::from_ne_bytes([127, 0, 0, 1]);
+    let peer_port = peer_addr.port();
+    rows.iter()
+        .find(|row| {
+            row.dwState == MIB_TCP_STATE_ESTAB.0 as u32
+                && row.dwOwningPid != 0
+                && row.dwLocalAddr == peer_ip_net
+                && u16::from_be(row.dwLocalPort as u16) == peer_port
+                && row.dwRemoteAddr == local_ip_net
+                && u16::from_be(row.dwRemotePort as u16) == local_port
+        })
+        .map(|row| row.dwOwningPid)
+}
+
 struct StagedLogin {
     operation_id: uuid::Uuid,
     session: String,
@@ -759,33 +833,47 @@ pub(crate) fn disarm_desktop_window(s: &Local) {
         let _ = std::fs::remove_file(path);
     }
 }
+#[cfg(windows)]
+fn verify_current_renderer(key: &Access, checked: Option<&Arc<SpawnedBrowser>>) -> Outcome<()> {
+    match (&key.renderer, checked) {
+        (Some(active), Some(owner)) if Arc::ptr_eq(active, owner) && owner.is_alive() => Ok(()),
+        (None, None) if !key.require_renderer => Ok(()),
+        _ => Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED")),
+    }
+}
+
+#[cfg(windows)]
+async fn checked_renderer(
+    s: &Local,
+    extensions: &axum::http::Extensions,
+) -> Outcome<Option<Arc<SpawnedBrowser>>> {
+    let renderer = s.access.lock().unwrap().renderer.clone();
+    if let Some(browser) = renderer.clone() {
+        let peer = extensions
+            .get::<axum::extract::ConnectInfo<SocketAddr>>()
+            .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?
+            .0;
+        let port = s.port;
+        if !tokio::task::spawn_blocking(move || browser.owns_tcp_peer(peer, port))
+            .await
+            .unwrap_or(false)
+        {
+            return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
+        }
+    }
+    // Visibility can change during the ownership query. A hidden desktop
+    // listener has no renderer, unlike a standalone non-desktop listener.
+    verify_current_renderer(&s.access.lock().unwrap(), renderer.as_ref())?;
+    Ok(renderer)
+}
+
 async fn activate(
     State(s): State<Shared>,
     extensions: axum::http::Extensions,
     h: HeaderMap,
 ) -> Outcome<Json<Value>> {
     #[cfg(windows)]
-    {
-        let (renderer, require_renderer) = {
-            let key = s.access.lock().unwrap();
-            (key.renderer.clone(), key.require_renderer)
-        };
-        if renderer.is_some() || require_renderer {
-            let browser = renderer
-                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?;
-            let peer = extensions
-                .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?
-                .0;
-            let port = s.port;
-            let owns = tokio::task::spawn_blocking(move || browser.owns_tcp_peer(peer, port))
-                .await
-                .unwrap_or(false);
-            if !owns {
-                return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
-            }
-        }
-    }
+    let renderer = checked_renderer(&s, &extensions).await?;
     #[cfg(not(windows))]
     let _ = extensions;
     #[cfg(windows)]
@@ -800,6 +888,8 @@ async fn activate(
     let context: Option<String> = None;
     let (ticket, initial, bootstrap_to_remove) = {
         let mut key = s.access.lock().unwrap();
+        #[cfg(windows)]
+        verify_current_renderer(&key, renderer.as_ref())?;
         let boot = key
             .boot
             .as_ref()
@@ -1397,21 +1487,11 @@ async fn browser_channel(
                     "/client/callback" | "/client/callback/done" | "/client/activate"
                 )
             {
-                let renderer = s.access.lock().unwrap().renderer.clone();
-                if let Some(browser) = renderer {
-                    let peer = req
-                        .extensions()
-                        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                        .ok_or_else(|| fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"))?
-                        .0;
-                    let port = s.port;
-                    let owns =
-                        tokio::task::spawn_blocking(move || browser.owns_tcp_peer(peer, port))
-                            .await
-                            .unwrap_or(false);
-                    if !owns {
-                        return Err(fail(StatusCode::FORBIDDEN, "AUTH_PEER_DENIED"));
-                    }
+                let renderer = checked_renderer(&s, req.extensions()).await?;
+                if path == "/client/info" {
+                    let response = next.run(req).await;
+                    verify_current_renderer(&s.access.lock().unwrap(), renderer.as_ref())?;
+                    return Ok(response);
                 }
             }
         }
@@ -1588,18 +1668,12 @@ fn open_profile(
         }
         ProfileMode::Auth { tunnel: false } => {}
     }
-    let mut agent = cmd.arg(launch_target).spawn().map_err(|_| {
-        let _ = std::fs::remove_dir_all(&profile);
-        fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED")
-    })?;
     let (close_tx, close_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let Some(browser) = SpawnedBrowser::from_child_with_close(&agent, close_tx).map(Arc::new)
-    else {
-        let _ = agent.kill();
-        let _ = agent.wait();
-        let _ = std::fs::remove_dir_all(&profile);
-        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
-    };
+    let (mut agent, browser) = SpawnedBrowser::prepare(cmd.arg(launch_target), Some(close_tx))
+        .map_err(|_| {
+            let _ = std::fs::remove_dir_all(&profile);
+            fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED")
+        })?;
     let job = browser.job_handle();
     let kill_on_done_drop = matches!(mode, ProfileMode::Community);
     std::thread::spawn(move || {
@@ -1661,10 +1735,24 @@ fn open_profile(
     Ok(browser)
 }
 
-async fn login(
+async fn login(state: State<Shared>, h: HeaderMap, body: Json<Value>) -> Outcome<Json<Value>> {
+    login_with_opener(
+        state,
+        h,
+        body,
+        #[cfg(windows)]
+        open_isolated,
+    )
+    .await
+}
+
+async fn login_with_opener(
     State(s): State<Shared>,
     h: HeaderMap,
     Json(v): Json<Value>,
+    #[cfg(windows)] opener: impl FnOnce(&Url, bool, u16) -> Outcome<Arc<SpawnedBrowser>>
+    + Send
+    + 'static,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     let mode = v["mode"].as_str().unwrap_or("external").to_owned();
@@ -1753,7 +1841,9 @@ async fn login(
     }
     let ticket_expires_at = value["ticketExpiresAt"].as_u64();
     let login_expires_at = value["loginExpiresAt"].as_u64();
+    let attempt = next_session_gen();
     let with_expiry = |mut body: Value| {
+        body["loginAttempt"] = json!(attempt.to_string());
         if let Some(ts) = ticket_expires_at {
             body["ticketExpiresAt"] = json!(ts);
         }
@@ -1772,7 +1862,7 @@ async fn login(
     let auth_browser = if mode == "internal" {
         let launch_url = url.clone();
         let port = s.port;
-        let browser = match tokio::task::spawn_blocking(move || open_isolated(&launch_url, tunnel, port))
+        let browser = match tokio::task::spawn_blocking(move || opener(&launch_url, tunnel, port))
             .await
             .map_err(|_| upstream())?
         {
@@ -1822,7 +1912,23 @@ async fn login(
             let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
             return Err(fail(StatusCode::CONFLICT, "LOGOUT_REQUIRED"));
         }
-        lock.as_mut().unwrap().pending = Some(pending_entry);
+        let current = lock.as_mut().unwrap();
+        current.session_gen = attempt;
+        current.choices = Default::default();
+        current.pending = Some(pending_entry);
+        #[cfg(windows)]
+        if let Some(browser) = auth_browser.as_ref()
+            && browser.start().is_err()
+        {
+            lock.as_mut().unwrap().pending = None;
+            drop(lock);
+            browser.close();
+            let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ISOLATED_LOGIN_REQUIRED",
+            ));
+        }
     }
     #[cfg(windows)]
     if mode == "internal" {
@@ -1832,15 +1938,16 @@ async fn login(
     if mode == "internal" {
         let auth_url = url.to_string();
         let port = s.port;
-        let opened = tokio::task::spawn_blocking(move || android::login(&auth_url, port, tunnel))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .is_some();
+        let opened =
+            tokio::task::spawn_blocking(move || android::login(&auth_url, port, tunnel, attempt))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some();
         if !opened {
             let mut lock = s.connection.lock().await;
             if let Some(c) = lock.as_mut()
-                && c.session_gen == session_gen
+                && c.session_gen == attempt
             {
                 c.pending = None;
             }
@@ -1951,6 +2058,14 @@ async fn callback_with_confirm(
         return Err(signed_out());
     }
     if cancelled || res.headers().get(header::LOCATION).is_some_and(|v| v == "/?cancelled") {
+        if let Some(c) = s.connection.lock().await.as_mut()
+            && c.session_gen == session_gen
+            && c.pending.is_none()
+            && c.session.is_none()
+            && c.staged.is_none()
+        {
+            c.choices.cancel_local_confirmation(None);
+        }
         #[cfg(windows)]
         close_auth_later(auth_browser, s.port);
         return Err(fail(StatusCode::UNAUTHORIZED, "LOGIN_CANCELLED"));
@@ -2370,6 +2485,20 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     let mut lock = s.connection.lock().await;
     check(&s, &h)?;
     let c = lock.as_mut().ok_or_else(signed_out)?;
+    if body["command"] == "me"
+        && let Some(generation) = body["data"]["loginAttempt"].as_str()
+    {
+        if generation != c.session_gen.to_string() {
+            return Err(fail(StatusCode::CONFLICT, "LOGIN_SUPERSEDED"));
+        }
+        if c.session.is_none()
+            && c.pending.is_none()
+            && c.staged.is_none()
+            && let Some(reason) = c.choices.rollback_notice()
+        {
+            return Err(fail(StatusCode::UNAUTHORIZED, reason));
+        }
+    }
     if c.session.is_none() {
         return Err(signed_out());
     }
@@ -2689,7 +2818,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             && let Some(objects) = saved["objects"].as_array()
         {
             c.sync_keys
-                .store_pulled_objects(&c.instance, &owner, &dream, objects);
+                .restore_pulled_objects(&c.instance, &owner, &dream, objects);
         }
         let opened = c
             .sync_keys
@@ -2989,7 +3118,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             Err(e)
                 if s.product == "traveler"
                     && !reconnect
-                    && (snapshot || matches!(cmd, "check" | "me" | "open" | "catalog"))
+                    && (snapshot
+                        || matches!(
+                            cmd,
+                            "check" | "me" | "open" | "catalog" | "permissions" | "legalRead"
+                        ))
                     && (e.is_connect() || e.is_timeout())
                     && can_disconnect =>
             {
@@ -3038,9 +3171,16 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 #[cfg(not(any(windows, target_os = "android")))]
                 let _ = value;
                 let mut lock = s.connection.lock().await;
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut expired = signed_out();
                 if let Some(c) = lock.as_mut()
                     && c.session_gen == session_gen
                 {
+                    #[cfg(windows)]
+                    if let Some(id) = c.binding.profile_id() {
+                        // One-shot recovery address for this window, never pick another default.
+                        expired.1.0["reauthProfile"] = json!(id);
+                    }
                     #[cfg(any(windows, target_os = "android"))]
                     let cleanup = if s.product == "traveler" {
                         invalidate_legal_login_value(c, reason.as_ref()).await
@@ -3059,7 +3199,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     #[cfg(any(windows, target_os = "android"))]
                     cleanup?;
                 }
-                return Err(signed_out());
+                return Err(expired);
             }
             let val = value.ok_or_else(upstream)??;
             #[cfg(any(windows, target_os = "android"))]
@@ -3098,7 +3238,17 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     let mut value = match parsed_value {
         Some(v) => v,
         #[cfg(any(windows, target_os = "android"))]
-        None => profiles::offline::dispatch(&c.binding, cmd, body["data"].clone()).await?,
+        None => match profiles::offline::dispatch(&c.binding, cmd, body["data"].clone()).await {
+            Ok(value) => value,
+            Err(error) => {
+                // An unavailable offline catalog cannot establish the initial identity.
+                // Leave the saved sign-in intact; only release this unbound connection.
+                if cmd == "me" && initial_verification && c.binding.borrowed_session(&cookie) {
+                    *lock = None;
+                }
+                return Err(error);
+            }
+        },
         #[cfg(not(any(windows, target_os = "android")))]
         None => return Err(upstream()),
     };
@@ -3364,7 +3514,12 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             if c.session_gen != session_gen || c.session.as_deref() != Some(snap_cookie.as_str()) {
                 return Err(signed_out());
             }
-            c.binding.verify(&h)?;
+            // This is the first me, before the document receives its context.
+            // Compare the verified response to the binding after reacquiring the lock.
+            if c.instance != value["instance"] || value["product"] != s.product {
+                return Err(signed_out());
+            }
+            c.binding.verify_identified(&value)?;
             c.automation.apply_restored(vault, login, loaded);
         }
         let c = lock.as_mut().ok_or_else(signed_out)?;
@@ -3454,10 +3609,17 @@ async fn logout(
         .unwrap_or(false);
     let mut lock = s.connection.lock().await;
     check(&s, &h)?;
-    if cancel_pending
-        && let Some(c) = lock.as_mut()
-        && c.session.is_none()
-    {
+    if cancel_pending {
+        let c = lock.as_mut().ok_or_else(signed_out)?;
+        if let Some(attempt) = body.as_ref().and_then(|Json(v)| v["loginAttempt"].as_str())
+            && attempt != c.session_gen.to_string()
+        {
+            return Err(fail(StatusCode::CONFLICT, "LOGIN_SUPERSEDED"));
+        }
+        // Cancelling a pending login must never sign out a session already in use.
+        if c.session.is_some() {
+            return Err(fail(StatusCode::CONFLICT, "LOGIN_COMPLETED"));
+        }
         #[cfg(any(windows, target_os = "android"))]
         if c.binding.owner.is_some() {
             c.binding.verify(&h)?;
@@ -3495,6 +3657,8 @@ async fn logout(
             }
         }
         c.choices = Default::default();
+        // A callback may already be waiting on the hotel outside this lock.
+        c.session_gen = next_session_gen();
         drop(lock);
         #[cfg(windows)]
         for browser in browsers_to_close {
@@ -3632,7 +3796,7 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
     let router=device_worker::assets(router,root)
  .layer(axum::middleware::from_fn_with_state(state.clone(),browser_channel))
  .layer(axum::extract::DefaultBodyLimit::max(1024*1024))
- .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
+ .layer(SetResponseHeaderLayer::if_not_present(header::CONTENT_SECURITY_POLICY,HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")))
  .layer(SetResponseHeaderLayer::overriding(header::X_CONTENT_TYPE_OPTIONS,HeaderValue::from_static("nosniff")))
  .layer(SetResponseHeaderLayer::overriding(header::X_FRAME_OPTIONS,HeaderValue::from_static("DENY")))
  .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL,HeaderValue::from_static("no-store")))
@@ -3651,6 +3815,41 @@ mod android;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn only_an_established_tcp_peer_has_an_active_owner() {
+        use windows::Win32::NetworkManagement::IpHelper::{
+            MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN,
+            MIB_TCP_STATE_TIME_WAIT, MIB_TCPROW_OWNER_PID,
+        };
+        let peer = SocketAddr::from(([127, 0, 0, 1], 45678));
+        let active = MIB_TCPROW_OWNER_PID {
+            dwState: MIB_TCP_STATE_ESTAB.0 as u32,
+            dwLocalAddr: u32::from_ne_bytes([127, 0, 0, 1]),
+            dwLocalPort: peer.port().to_be().into(),
+            dwRemoteAddr: u32::from_ne_bytes([127, 0, 0, 1]),
+            dwRemotePort: 54321u16.to_be().into(),
+            dwOwningPid: 101,
+        };
+        for state in [
+            MIB_TCP_STATE_LISTEN,
+            MIB_TCP_STATE_CLOSE_WAIT,
+            MIB_TCP_STATE_TIME_WAIT,
+        ] {
+            let stale = MIB_TCPROW_OWNER_PID {
+                dwState: state.0 as u32,
+                dwOwningPid: 100,
+                ..active
+            };
+            assert_eq!(established_tcp_peer(&[stale], peer, 54321), None);
+            assert_eq!(
+                established_tcp_peer(&[stale, active], peer, 54321),
+                Some(101)
+            );
+        }
+        assert_eq!(established_tcp_peer(&[active], peer, 54320), None);
+    }
+
     #[tokio::test]
     async fn one_use() {
         let s = Arc::new(Local {
@@ -3970,6 +4169,26 @@ mod tests {
             "x-native-session",
             HeaderValue::from_str(&s1.access.lock().unwrap().ticket).unwrap(),
         );
+        let attempt = s1
+            .connection
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .session_gen
+            .to_string();
+        for (id, expected) in [
+            (attempt, "LOGIN_CANCELLED"),
+            ("old".into(), "LOGIN_SUPERSEDED"),
+        ] {
+            let r = call(
+                State(s1.clone()),
+                h.clone(),
+                Json(json!({"command":"me","data":{"loginAttempt":id}})),
+            )
+            .await;
+            assert_eq!(r.unwrap_err().1.0["error"], expected);
+        }
         let me_host = call(State(s1.clone()), h, Json(json!({"command":"me","data":{}}))).await;
         assert_eq!(me_host.unwrap_err().0, StatusCode::UNAUTHORIZED);
         // Mock hotel me also returns 401 because /client/logout revoked the cloud session
@@ -4957,6 +5176,42 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn isolated_process_waits_for_registration_and_abandoned_launch_is_reaped() {
+        let spawn = || {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--list").stdout(std::process::Stdio::null());
+            SpawnedBrowser::prepare(&mut cmd, None).unwrap()
+        };
+        let (mut cancelled, pending) = spawn();
+        let (mut child, ready) = spawn();
+        assert!(cancelled.try_wait().unwrap().is_none());
+        assert!(ready.job_handle().is_some() && ready.is_alive());
+        // Exercise the identity check without launching a browser or
+        // authorizing any requests from the synthetic child processes.
+        let mut access = Access::new("restore");
+        access.require_renderer = true;
+        assert!(verify_current_renderer(&access, None).is_err());
+        access.renderer = Some(pending.clone());
+        assert!(verify_current_renderer(&access, Some(&pending)).is_ok());
+        access.renderer = None;
+        assert!(verify_current_renderer(&access, Some(&pending)).is_err());
+        access.renderer = Some(ready.clone());
+        assert!(verify_current_renderer(&access, Some(&pending)).is_err());
+        assert!(verify_current_renderer(&access, Some(&ready)).is_ok());
+        drop(pending);
+        cancelled.wait().unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        ready.start().unwrap();
+        assert!(ready.start().is_err());
+        assert!(child.wait().unwrap().success());
+        assert!(verify_current_renderer(&access, Some(&ready)).is_err());
+        let mut missing =
+            std::process::Command::new(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        assert!(SpawnedBrowser::prepare(&mut missing, None).is_err());
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn a2_stage2_resolution_closes_spawned_internal_auth_browser() {
         let mut dummy = std::process::Command::new("cmd")
@@ -5524,17 +5779,30 @@ mod tests {
             assert!(c.choices.begin().is_none());
         }
 
-        // 3. Active signed-in session with cancelPending: true -> fail-closed full logout!
+        // 3. A delayed cancel is not an explicit sign-out of an active account.
         revoked_cookies.lock().unwrap().clear();
         let live_cookie = format!("__Host-ddh-traveler-session={}", "z".repeat(43));
         host.connection.lock().await.as_mut().unwrap().session = Some(live_cookie.clone());
-        let Json(r3) = logout(
+        let delayed = logout(
             State(host.clone()),
             h.clone(),
             Some(Json(json!({"cancelPending": true}))),
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(delayed.1.0["error"], "LOGIN_COMPLETED");
+        assert_eq!(
+            host.connection
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .session
+                .as_deref(),
+            Some(live_cookie.as_str())
+        );
+        assert!(revoked_cookies.lock().unwrap().is_empty());
+        let Json(r3) = logout(State(host.clone()), h.clone(), None).await.unwrap();
         assert_eq!(r3["ok"], true);
         assert!(
             r3.get("cancelled").is_none(),
@@ -5780,10 +6048,30 @@ mod tests {
             HeaderValue::from_str(&session_ticket).unwrap(),
         );
 
-        let res = login(
+        #[cfg(windows)]
+        let (child_tx, child_rx) = std::sync::mpsc::sync_channel(1);
+        #[cfg(windows)]
+        let expected_port = host.port;
+        let res = login_with_opener(
             State(host.clone()),
             h,
             Json(json!({"mode": "internal"})),
+            #[cfg(windows)]
+            move |url: &Url, tunnel, port| {
+                assert!(!tunnel);
+                let expected = format!("https://login.example/_ddh/start/{}", "a".repeat(43));
+                assert_eq!(url.as_str(), expected);
+                assert_eq!(port, expected_port);
+                // Use the suspended test executable fixture without opening a URL.
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.arg("--list")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let (child, browser) = SpawnedBrowser::prepare(&mut cmd, None).unwrap();
+                child_tx.send(child).unwrap();
+                Ok(browser)
+            },
         )
         .await;
         // Upstream /client/login MUST NOT receive x-identity-transport: tunnel when c.tunnel == false.
@@ -5802,6 +6090,38 @@ mod tests {
             pending.channel.is_none(),
             "Pending.channel must stay None when Connection.tunnel is false"
         );
+        #[cfg(windows)]
+        {
+            use std::process::{Child, ExitStatus};
+            use tokio::time::{Duration, sleep, timeout};
+
+            async fn poll_exit(child: &mut Child) -> std::io::Result<ExitStatus> {
+                loop {
+                    if let Some(status) = child.try_wait()? {
+                        return Ok(status);
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            }
+
+            let mut child = child_rx.try_recv().expect("test opener was called");
+            let registered = pending
+                .auth_browser
+                .as_ref()
+                .expect("test child registered");
+            assert_eq!(registered.pid, child.id());
+            drop(guard);
+            match timeout(Duration::from_secs(10), poll_exit(&mut child)).await {
+                Ok(Ok(status)) => assert!(status.success(), "test opener child failed: {status}"),
+                result => {
+                    let kill = child.kill();
+                    let reap = timeout(Duration::from_secs(2), poll_exit(&mut child)).await;
+                    panic!(
+                        "test opener child timed out or polling failed: {result:?}, kill={kill:?}, reap={reap:?}"
+                    );
+                }
+            }
+        }
         srv.abort();
     }
 }

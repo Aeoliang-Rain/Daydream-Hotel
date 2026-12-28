@@ -125,6 +125,13 @@ CREATE OR REPLACE FUNCTION drop_member_links() RETURNS trigger LANGUAGE plpgsql 
 DECLARE recipient uuid;
 BEGIN
   SELECT member INTO recipient FROM app_member WHERE dream=OLD.dream_id AND account=OLD.traveler_id;
+  -- Opening a dream again must not resurrect old record shares, including
+  -- invitations previously received by a member whose local ID is unchanged.
+  UPDATE managed_item SET grant_version=grant_version+1,
+    readers=CASE WHEN owner=OLD.traveler_id THEN '{}' ELSE array_remove(readers,recipient) END,
+    writers=CASE WHEN owner=OLD.traveler_id THEN '{}' ELSE array_remove(writers,recipient) END
+    WHERE dream=OLD.dream_id AND cardinality(readers)>0
+      AND (owner=OLD.traveler_id OR recipient=ANY(readers));
   UPDATE managed_file_permission p SET revision=revision+1,
     linked=CASE WHEN a.traveler_id=OLD.traveler_id THEN NULL ELSE linked END,
     ceiling=CASE WHEN a.traveler_id=OLD.traveler_id THEN '{}' ELSE array_remove(ceiling,recipient) END,

@@ -76,8 +76,7 @@ export async function resolveLocalProxyCall(
     return { allowed: true, call };
   }
   const locals = findRequiredLocalLayers(program, selected);
-  const firstLocal = locals[0];
-  if (!firstLocal) {
+  if (!locals.length) {
     return { allowed: false, error: "LOCAL_BACKEND_REQUIRED" };
   }
   const jsLocal = locals.find(([, layer]) => layer.kind === "js");
@@ -86,26 +85,69 @@ export async function resolveLocalProxyCall(
     // Permit only calls mediated by a required WASM local layer: compute.*, declared
     // local-layer actions, declared one-hop cloud actions via the local layer, or
     // declared processor-backed capture/background flows.
-    if (call.name.startsWith("compute.")) {
-      return { allowed: true, call, viaLayer: firstLocal[0] };
-    }
     const localIds = new Set(locals.map(([id]) => id));
     const frontend = selected ? program.layers[selected] : undefined;
+    const denied = { allowed: false, error: "OPERATION_DENIED" } as const;
+    const route = (module: unknown): LocalProxyDecision =>
+      typeof module === "string" && localIds.has(module)
+        ? { allowed: true, call, viaLayer: module }
+        : denied;
+    const input = call.input;
+    if (call.name.startsWith("compute.")) {
+      if (call.name === "compute.access") return route(input?.module);
+      const visibleAction = (a: Action) =>
+        a.permission === "compute" &&
+        localIds.has(a.layer) &&
+        a.audience.includes("ui") &&
+        !!frontend?.allow?.includes(a.name);
+      if (call.name === "compute.load") {
+        const modules = new Set(program.actions.filter(visibleAction).map((a) => a.layer));
+        if (input?.module !== undefined) {
+          return typeof input.module === "string" && modules.has(input.module)
+            ? route(input.module)
+            : denied;
+        }
+        return modules.size === 1 ? route(modules.values().next().value) : denied;
+      }
+      if (call.name === "compute.run" || call.name === "compute.step") {
+        const action = program.actions.find(
+          (a) => a.name === input?.name && a.version === input?.version && visibleAction(a),
+        );
+        return route(action?.layer);
+      }
+      // Status and session controls resolve through the existing task ID, not
+      // the first layer in the manifest. The host owns that binding.
+      return { allowed: true, call };
+    }
     if (call.name.startsWith("background.")) {
-      const bg = program.background?.find((d) => d.source === selected && localIds.has(d.module));
-      if (bg) return { allowed: true, call, viaLayer: bg.module };
-      return { allowed: false, error: "OPERATION_DENIED" };
+      const declarations = program.background?.filter(
+        (d) => d.source === selected && localIds.has(d.module),
+      );
+      if (!declarations?.length) return denied;
+      if (call.name === "background.start" || call.name === "background.limits") {
+        const match = declarations.find(
+          (d) =>
+            d.module === input?.module &&
+            d.action === input?.action &&
+            d.mode === input?.mode &&
+            d.version === input?.version,
+        );
+        return route(match?.module);
+      }
+      return { allowed: true, call };
     }
     if (
       call.name === "capture.process" ||
       call.name === "capture.stop" ||
       call.name === "capture.status"
     ) {
-      const cap = program.capture?.find(
+      const processors = program.capture?.filter(
         (c) => c.layer === selected && !!c.processor && localIds.has(c.processor.layer),
       );
-      if (cap?.processor) return { allowed: true, call, viaLayer: cap.processor.layer };
-      return { allowed: false, error: "OPERATION_DENIED" };
+      if (!processors?.length) return denied;
+      if (call.name === "capture.stop") return { allowed: true, call };
+      const cap = processors.find((c) => c.device === input?.device);
+      return route(cap?.processor?.layer);
     }
     const localAction = program.actions.find(
       (a) =>
@@ -127,13 +169,13 @@ export async function resolveLocalProxyCall(
     );
     if (cloudAction) {
       const cloudLayer = program.layers[cloudAction.layer];
+      // A cloud action names its target, not a compute module. As in package
+      // validation, any declared one-hop edge to that exact interface suffices.
       const mediator =
         cloudLayer?.role === "cloud"
           ? locals.find(([, l]) => l.requires?.[cloudAction.layer] === cloudLayer.interface)
           : undefined;
-      if (mediator) {
-        return { allowed: true, call, viaLayer: mediator[0] };
-      }
+      if (mediator) return route(mediator[0]);
     }
     return { allowed: false, error: "OPERATION_DENIED" };
   }

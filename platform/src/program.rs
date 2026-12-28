@@ -514,6 +514,52 @@ impl Package {
         Ok(())
     }
 }
+// A local forwarding policy is not a compute endpoint. Its only variable
+// part is a pair of short ASCII name lists. Never run guest JS in a signer.
+pub(crate) fn is_local_policy(manifest: &Value, id: &str, layer: &Value) -> bool {
+    const TEMPLATE: &str = include_str!("../sdk/bin/local-policy.js.in");
+    let Some(source) = layer["body"]
+        .as_str()
+        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    else {
+        return false;
+    };
+    let canonical = TEMPLATE.replace("\r\n", "\n");
+    let Some((start, end)) = canonical.trim().split_once("__POLICY__") else {
+        return false;
+    };
+    let Some(data) = source.strip_prefix(start).and_then(|s| s.strip_suffix(end)) else {
+        return false;
+    };
+    let Ok(lists) = serde_json::from_str::<[Vec<String>; 2]>(data) else {
+        return false;
+    };
+    let [operations, resources] = &lists;
+    layer["role"] == "local"
+        && layer["kind"] == "js"
+        && layer["interface"] == 1
+        && layer["services"].as_array().is_none_or(Vec::is_empty)
+        && !operations.is_empty()
+        && unique(operations, 64)
+        && unique(resources, 64)
+        && operations.iter().any(|s| s == "records.request") == !resources.is_empty()
+        && resources.iter().all(|name| {
+            manifest["resources"]
+                .as_array()
+                .is_some_and(|rs| rs.iter().any(|item| item["id"] == name.as_str()))
+        })
+        && manifest["actions"]
+            .as_array()
+            .is_some_and(|xs| xs.iter().all(|a| a["layer"] != id))
+        && manifest["layers"].as_object().is_some_and(|layers| {
+            layers
+                .values()
+                .any(|l| l["role"] == "frontend" && l["requires"][id] == 1)
+        })
+        && serde_json::to_string(&lists).is_ok_and(|expected| expected == data)
+}
+
 pub(crate) fn resource_security(resource: &Value) -> Value {
     let mode = resource["encryption"].as_str().unwrap_or(if resource["encrypted"] == true {
         "server"

@@ -35,6 +35,7 @@ writeFileSync(seed, Buffer.from(signing.privateKey.export({ format: "jwk" }).d, 
   mode: 0o600,
 });
 const adminKey = randomBytes(32).toString("hex");
+const travelerKey = randomBytes(32).toString("hex");
 const samples = new Map();
 const relay = readFileSync(new URL("./examples/relay/dream.json", import.meta.url));
 const revision = (n) => n.toString(16).padStart(40, "0");
@@ -42,7 +43,7 @@ const unavailable = new Set();
 const blocked = new Set();
 const live = new Map();
 const source = createServer((req, res) => {
-  const m = /^\/maker\/(one|two)\/raw\/commit\/([0-9a-f]{40})\/dream.json$/.exec(req.url);
+  const m = /^\/maker\/([a-z][a-z0-9-]+)\/raw\/commit\/([0-9a-f]{40})\/dream.json$/.exec(req.url);
   assert(m && !req.headers.authorization && !req.headers.cookie);
   const commit = m[2];
   if (unavailable.has(commit)) {
@@ -148,7 +149,7 @@ async function start() {
       DATABASE_URL: url.href,
       KEY_STUDIO: key,
       KEY_ADMIN: adminKey,
-      KEY_TRAVELER: randomBytes(32).toString("hex"),
+      KEY_TRAVELER: travelerKey,
       PUBLIC_GIT_ORIGIN: base,
       BUILDER_PUBLIC_KEY: signing.publicKey.export({ format: "jwk" }).x,
     },
@@ -196,15 +197,16 @@ async function stop() {
 async function rpc(command, data = {}, status = 200, subject = "maker") {
   if (command === "publish") await prepareEditionTerms(db);
   const admin = subject === "admin" || subject === "old";
+  const traveler = subject === "sample-reader";
   const res = await fetch(`${endpoint}/v2`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-hotel-key": admin ? adminKey : key },
+    headers: { "content-type": "application/json", "x-hotel-key": admin ? adminKey : traveler ? travelerKey : key },
     body: JSON.stringify({
       instance,
       subject: admin ? "admin" : subject,
       command,
       authenticated: subject === "admin" ? Math.floor(Date.now() / 1000) : 0,
-      product: admin ? "admin" : "studio",
+      product: admin ? "admin" : traveler ? "traveler" : "studio",
       data,
     }),
   });
@@ -272,7 +274,7 @@ try {
     "Isolated signer role cannot read identities or records, publish, elevate or change Forgejo policy",
   );
   await db.query(
-    "INSERT INTO traveler(subject,name,creator) VALUES('maker','Maker',true),('second','Second',true)",
+    "INSERT INTO traveler(subject,name,creator) VALUES('maker','Maker',true),('second','Second',true),('sample-reader','Sample Reader',false)",
   );
   await db.query(
     "INSERT INTO traveler(subject,name,operator) VALUES('admin','Admin',true) ON CONFLICT DO NOTHING",
@@ -309,7 +311,7 @@ try {
       cancel,
       until,
     });
-  } else {
+  } else if (process.argv[3] !== "--examples") {
     // Pause reservation, race the per-actor limit, and ensure stale cancel
     // requests cannot affect a requeued build.
     await db.query("SELECT pg_advisory_lock(208031)");
@@ -429,6 +431,15 @@ try {
     console.log(
       "Queue: live HTTP timeout, explicit retry, duplicate suppressed, exhausted restart budget and sanitized logs OK",
     );
+  }
+  if (!process.env.TEST_RUST_KIT) {
+    const { verifyExamples } = await import("./verify-examples.mjs");
+    await verifyExamples({
+      db, create, queue, until,
+      publish: (data) => rpc("publish", data),
+      traveler: (cmd, data) => rpc(cmd, data, 200, "sample-reader"),
+      serve: (n, bytes) => samples.set(revision(n), bytes),
+    });
   }
 } finally {
   await stop();

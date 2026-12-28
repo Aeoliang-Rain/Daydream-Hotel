@@ -1,5 +1,6 @@
 import { Button, Field, Input, Textarea } from "@fluentui/react-components";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { scaledListingImage } from "./ListingPanelImage";
 import { rpc } from "./connection";
 import "./listing.css";
 type Run = (fn: () => Promise<unknown>) => void;
@@ -26,55 +27,30 @@ type Ticket = {
   resolved?: string;
   reason?: string;
   body?: string;
-  hidden?: boolean;
+  review?: string | null;
+  hidden?: boolean | null;
   canAct?: boolean;
 };
-async function scale(file: File, icon: boolean) {
-  if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 6 * 1024 * 1024)
-    throw Error("INVALID_LISTING");
-  const img = await createImageBitmap(file);
-  try {
-    if (!img.width || !img.height || img.width > 8192 || img.height > 8192)
-      throw Error("INVALID_LISTING");
-    const ratio = Math.min(1, (icon ? 96 : 1120) / Math.max(img.width, img.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * ratio));
-    canvas.height = Math.max(1, Math.round(img.height * ratio));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw Error("INVALID_LISTING");
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return icon ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.76);
-  } finally {
-    img.close();
-  }
-}
 function Picker({
   icon = false,
-  done,
+  pick,
   disabled,
-  run,
-}: { icon?: boolean; done: (s: string) => void; disabled: boolean; run: Run }) {
-  const [busy, wait] = useState(false);
+}: { icon?: boolean; pick: (file: File, icon: boolean) => void; disabled: boolean }) {
   return (
     <Field label={icon ? "梦境图标" : "添加截图"}>
-      <input
-        type="file"
-        accept="image/png,image/jpeg,image/webp"
-        disabled={disabled || busy}
-        onChange={(e) => {
-          const file = e.currentTarget.files?.[0];
-          e.currentTarget.value = "";
-          if (!file) return;
-          wait(true);
-          run(async () => {
-            try {
-              done(await scale(file, icon));
-            } finally {
-              wait(false);
-            }
-          });
-        }}
-      />
+      {(control) => (
+        <input
+          {...control}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          disabled={disabled}
+          onChange={(e) => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            if (file) pick(file, icon);
+          }}
+        />
+      )}
     </Field>
   );
 }
@@ -96,6 +72,41 @@ export function ListingPanel({
   const [notice, say] = useState("");
   const [busy, wait] = useState(false);
   const [reason, explain] = useState("");
+  const [decoding, processing] = useState(false);
+  const imageJob = useRef<AbortController | null>(null);
+  useEffect(
+    () => () => {
+      imageJob.current?.abort();
+      imageJob.current = null;
+    },
+    [],
+  );
+  function pick(file: File, icon: boolean) {
+    if (imageJob.current || busy) return;
+    const job = new AbortController();
+    imageJob.current = job;
+    processing(true);
+    say("");
+    run(async () => {
+      try {
+        const src = await scaledListingImage(file, icon, job.signal);
+        if (!job.signal.aborted) {
+          edit((current) => {
+            if (!current) return current;
+            if (icon) return { ...current, icon: src };
+            return { ...current, images: [...current.images, { src, alt: "" }] };
+          });
+        }
+      } catch (error) {
+        if (!job.signal.aborted) throw error;
+      } finally {
+        if (imageJob.current === job) {
+          imageJob.current = null;
+          processing(false);
+        }
+      }
+    });
+  }
   const load = useCallback(async () => {
     const info = await rpc<Partial<Page>>("editListing", { dream });
     edit({
@@ -122,7 +133,13 @@ export function ListingPanel({
   const large = page && new TextEncoder().encode(JSON.stringify(page)).length > 920000;
   return (
     <section className="panel stack">
-      <Button aria-expanded={open} onClick={() => expand(!open)}>
+      <Button
+        aria-expanded={open}
+        onClick={() => {
+          if (open) imageJob.current?.abort();
+          expand(!open);
+        }}
+      >
         维护大厅详情
       </Button>
       {open && !page && (
@@ -157,7 +174,7 @@ export function ListingPanel({
             className="stack"
             onSubmit={(e) => {
               e.preventDefault();
-              if (large || busy) return;
+              if (large || busy || imageJob.current) return;
               wait(true);
               run(async () => {
                 try {
@@ -200,7 +217,7 @@ export function ListingPanel({
             <small>
               请按梦境实际的数据用途填写隐私说明和协议。保存会更新已上架梦境的公开资料。
             </small>
-            <Picker icon done={(icon) => apply({ icon })} disabled={busy} run={run} />
+            <Picker icon pick={pick} disabled={busy || decoding} />
             {page.icon && (
               <div className="row">
                 <img width="52" height="52" alt="当前图标" src={page.icon} />
@@ -209,12 +226,16 @@ export function ListingPanel({
                 </Button>
               </div>
             )}
-            <Picker
-              done={(src) => apply({ images: [...page.images, { src, alt: "" }] })}
-              disabled={busy || page.images.length >= 6}
-              run={run}
-            />
-            <small>最多六张截图。支持 PNG、JPEG、WebP，每张原图不超过 6 MiB。</small>
+            <Picker pick={pick} disabled={busy || decoding || page.images.length >= 6} />
+            {decoding && (
+              <Button type="button" onClick={() => imageJob.current?.abort()}>
+                取消图片处理
+              </Button>
+            )}
+            <small>
+              最多六张截图。支持 PNG、JPEG、WebP，每张原图不超过 6 MiB，长边最多 8192
+              像素，总像素最多 16,777,216。
+            </small>
             <div className="listingShots">
               {page.images.map(({ src, alt }, i) => (
                 <div key={src.slice(-96) + String(i)} className="stack">
@@ -247,6 +268,7 @@ export function ListingPanel({
                 appearance="primary"
                 disabled={
                   busy ||
+                  decoding ||
                   !!large ||
                   page.images.some((s) => !s.alt.trim()) ||
                   fields.some(
@@ -259,7 +281,7 @@ export function ListingPanel({
                 保存展示资料
               </Button>
               <Button
-                disabled={busy}
+                disabled={busy || decoding}
                 onClick={() =>
                   run(async () => {
                     await load();
@@ -278,22 +300,52 @@ export function ListingPanel({
   );
 }
 
+function caseLabel(ticket: Ticket) {
+  if (ticket.kind === "dream") return "梦境举报";
+  if (ticket.kind === "review") return "评价举报";
+  // The sender's history has no snapshot of the original visibility.
+  if (!ticket.canAct || ticket.hidden == null) return "反馈或申诉";
+  if (ticket.hidden) return ticket.review ? "评价申诉" : "梦境申诉";
+  return ticket.review ? "评价反馈" : "梦境反馈";
+}
+
 export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
   const [rows, list] = useState<Ticket[]>();
   const [open, expand] = useState(!admin);
   const [explanations, write] = useState<Record<string, string>>({});
   const [busy, wait] = useState(false);
+  const serial = useRef(0);
+  const [notice, say] = useState("");
   const refresh = useCallback(async () => {
-    list(await rpc<Ticket[]>(admin ? "listingReports" : "myReports"));
+    const version = ++serial.current;
+    const result = await rpc<Ticket[]>(admin ? "listingReports" : "myReports");
+    if (version === serial.current) list(result);
   }, [admin]);
   useEffect(() => {
-    if (open) run(refresh);
-  }, [refresh, run, open]);
+    if (!open) return;
+    const reload = () => run(refresh);
+    reload();
+    if (!admin) window.addEventListener("focus", reload);
+    return () => {
+      ++serial.current;
+      window.removeEventListener("focus", reload);
+    };
+  }, [admin, refresh, run, open]);
   const resolve = (id: string, decision: string) => {
+    say("");
     wait(true);
     run(async () => {
       try {
         await rpc("moderateListing", { id, decision, resolution: (explanations[id] ?? "").trim() });
+        // A closed case must stay closed even when refreshing the queue fails.
+        ++serial.current;
+        list((current) => current?.filter((row) => row.id !== id));
+        write((current) => {
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+        say("已结案，处理说明已记录。");
         await refresh();
       } finally {
         wait(false);
@@ -315,6 +367,7 @@ export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
             <Button onClick={() => run(refresh)} disabled={busy}>
               刷新处理记录
             </Button>
+            {notice && <output>{notice}</output>}
             {rows?.length === 0 && <p>{admin ? "暂无待处理事项。" : "还没有提交记录。"}</p>}
           </div>
           {rows?.map((r) => {
@@ -324,7 +377,7 @@ export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
             return (
               <article className="stack panel listingCase" key={r.id}>
                 <h3>
-                  {r.title} · {appeal ? "申诉" : r.kind === "dream" ? "梦境举报" : "评价举报"}
+                  {r.title} · {caseLabel(r)}
                 </h3>
                 <small>{new Date(r.created).toLocaleString("zh-CN", { hour12: false })}</small>
                 {admin ? (
@@ -333,7 +386,7 @@ export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
                     {r.canAct ? (
                       <blockquote>{r.body}</blockquote>
                     ) : (
-                      <p>被举报的内容已修改或删除。请说明原因并结案。</p>
+                      <p>相关内容已修改或删除。请说明原因并结案。</p>
                     )}
                     <Field label="处理说明（提交人可见）" required>
                       <Textarea
@@ -344,7 +397,7 @@ export function Reports({ admin = false, run }: { admin?: boolean; run: Run }) {
                       />
                     </Field>
                     <div className="row">
-                      {r.canAct && !!r.hidden === appeal && (
+                      {r.canAct && r.hidden === appeal && (
                         <Button
                           disabled={disabled}
                           onClick={() => resolve(r.id, appeal ? "restore" : "hide")}

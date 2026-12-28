@@ -104,7 +104,17 @@ pub(crate) async fn directory(
         _ => return Err(DENIED),
     };
     let filter = data.get("dream").map(|_| id(data, "dream")).transpose()?;
-    let rows=t.query(
+    // Keep a dream's active and historical billing scopes on the same page.
+    // Older callers still receive an array in the original display order.
+    let page_size = data
+        .get("pageSize")
+        .map(|n| n.as_u64().filter(|v| (1..=32).contains(v)).ok_or(BAD))
+        .transpose()?;
+    let after = data.get("after").map(|_| id(data, "after")).transpose()?;
+    if after.is_some() && page_size.is_none() {
+        return Err(BAD);
+    }
+    let cursor = t.bind(
         "SELECT d.id,d.title,e.digest,e.version,a.value,
          COALESCE(d.current_digest=e.digest AND NOT e.revoked AND NOT d.unlisted,false) AS active,
          ARRAY(SELECT k.scope FROM connector_key k WHERE k.dream=d.id AND k.payer=$2 AND k.account=$3),
@@ -113,35 +123,57 @@ pub(crate) async fn directory(
          JOIN build_job b ON b.dream_id=d.id AND b.digest=e.digest AND b.revision=e.revision
          CROSS JOIN LATERAL jsonb_array_elements(e.manifest->'actions') a
          WHERE ($2<>'creator' OR d.owner_id=$1) AND ($4::uuid IS NULL OR d.id=$4)
+         AND ($5::uuid IS NULL OR d.id>$5)
          AND b.status='verified' AND (b.published OR d.current_digest=e.digest)
          AND a.value->'cloud'->>'operation'='connector'
          AND (d.current_digest=e.digest OR EXISTS(SELECT 1 FROM connector_key WHERE dream=d.id AND payer=$2 AND account=$3)
               OR ($2<>'traveler' AND EXISTS(SELECT 1 FROM connector_scope WHERE dream=d.id)))
-         ORDER BY active DESC,d.title,d.id,b.created DESC,e.digest,a.value->>'name'",
-        &[&uid,&payer,&account,&filter]
+         ORDER BY CASE WHEN $6::boolean THEN d.id END,active DESC,d.title,d.id,b.created DESC,e.digest,a.value->>'name'",
+        &[&uid, &payer, &account, &filter, &after, &page_size.is_some()],
     ).await?;
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for row in rows {
-        let dream: Uuid = row.get(0);
-        let a: Value = row.get(4);
-        let mut raw = a["cloud"].clone();
-        raw.as_object_mut().ok_or(BAD)?.remove("operation");
-        let spec: Spec = serde_json::from_value(raw).map_err(|_| BAD)?;
-        spec.validate(&a)?;
-        let key = spec.hash(&a);
-        let active: bool = row.get(5);
-        let own = row.get::<_, Vec<String>>(6).contains(&key);
-        let review = row.get::<_, Vec<String>>(7).contains(&key);
-        if (!active && !own && !review) || !seen.insert((dream, key)) {
-            continue;
+    let mut dreams = 0;
+    let mut last = None;
+    const BATCH: i32 = 64;
+    loop {
+        let rows = t.query_portal(&cursor, BATCH).await?;
+        let done = rows.len() < BATCH as usize;
+        for row in rows {
+            let dream: Uuid = row.get(0);
+            let a: Value = row.get(4);
+            let mut raw = a["cloud"].clone();
+            raw.as_object_mut().ok_or(BAD)?.remove("operation");
+            let spec: Spec = serde_json::from_value(raw).map_err(|_| BAD)?;
+            spec.validate(&a)?;
+            let key = spec.hash(&a);
+            let active: bool = row.get(5);
+            let own = row.get::<_, Vec<String>>(6).contains(&key);
+            let review = row.get::<_, Vec<String>>(7).contains(&key);
+            if (!active && !own && !review) || !seen.insert((dream, key)) {
+                continue;
+            }
+            if last != Some(dream) {
+                if page_size == Some(dreams) {
+                    return Ok(json!({"items": items, "after": last}));
+                }
+                dreams += 1;
+                last = Some(dream);
+            }
+            items.push(json!({"dream":dream,"title":row.get::<_,String>(1),
+                "digest":row.get::<_,String>(2),"version":row.get::<_,String>(3),
+                "name":a["name"],"actionVersion":a["version"],"active":active,
+                "uses":spec.payers,"declared":spec}));
         }
-        items.push(json!({"dream":dream,"title":row.get::<_,String>(1),
-            "digest":row.get::<_,String>(2),"version":row.get::<_,String>(3),
-            "name":a["name"],"actionVersion":a["version"],"active":active,
-            "uses":spec.payers,"declared":spec}));
+        if done {
+            break;
+        }
     }
-    Ok(json!(items))
+    if page_size.is_some() {
+        Ok(json!({"items": items}))
+    } else {
+        Ok(json!(items))
+    }
 }
 
 pub(crate) async fn manage(

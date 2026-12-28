@@ -72,9 +72,9 @@ export function assess(entry: Listing, env: Environment, percent = 49, preferred
   }
   const hint =
     mode === "window"
-      ? "独立窗口打开"
+      ? "独立窗口运行"
       : mode === "fullscreen" && (env.device !== "phone" || !policy.allowed.includes("split"))
-        ? "全屏打开"
+        ? "全屏运行"
         : undefined;
   return { available, mode, hint };
 }

@@ -8,8 +8,12 @@ type Props = {
   input: Ref<HTMLInputElement>;
   disabled: boolean;
   readOnly: boolean;
+  actionsDisabled?: boolean;
   onAction: (id: string, trusted: boolean) => void;
-} & ({ mode: "runtime"; onPrivateInput: () => void } | { mode: "preview" });
+} & (
+  | { mode: "runtime"; onPrivateInput: () => void; onDraftChange: (dirty: boolean) => void }
+  | { mode: "preview" }
+);
 
 /** One renderer for verified views. Only the live host can mark a surface for assistance. */
 export function ProgramSurface(props: Props) {
@@ -35,6 +39,11 @@ export function ProgramSurface(props: Props) {
             ref={input}
             maxLength={screen.input.limit}
             readOnly={readOnly}
+            // A state update during input capture can restore Fluent's old
+            // value before its change handler processes the first character.
+            onChange={
+              props.mode === "runtime" ? (_, data) => props.onDraftChange(!!data.value) : undefined
+            }
             autoComplete="off"
           />
         </Field>
@@ -43,7 +52,7 @@ export function ProgramSurface(props: Props) {
         {screen.actions.map((a) => (
           <Button
             key={a.id}
-            disabled={disabled || readOnly}
+            disabled={disabled || readOnly || props.actionsDisabled}
             onClick={(e) => onAction(a.id, e.nativeEvent.isTrusted)}
           >
             {a.label}

@@ -33,7 +33,14 @@ export function CreatorBuilds({
   run,
   refresh,
   debug,
-}: { project: Current; run: Run; refresh: () => Promise<void>; debug: boolean }) {
+  onQueued,
+}: {
+  onQueued?: () => void;
+  project: Current;
+  run: Run;
+  refresh: () => Promise<void>;
+  debug: boolean;
+}) {
   const { id, current_digest: base, source } = project;
   const [entered, change] = useState("");
   const revision = project.origin?.revision ?? entered;
@@ -41,6 +48,7 @@ export function CreatorBuilds({
   const [failed, fail] = useState(false);
   const [notice, tell] = useState("");
   const [selected, pick] = useState("");
+  const [submitted, track] = useState("");
   const [busy, wait] = useState(false);
   const [attempt, retry] = useState(0);
   const { ask, dialog } = useDecision();
@@ -50,6 +58,7 @@ export function CreatorBuilds({
     mounted.current = true;
     const controller = new AbortController();
     let timer: number | undefined;
+    let misses = 0;
     const load = async () => {
       try {
         const rows = await developer((cmd, data) => rpc(cmd, data, controller.signal)).jobs(id);
@@ -57,7 +66,8 @@ export function CreatorBuilds({
         const current = rows.filter((v) => v.dream_id === id);
         list(current);
         fail(false);
-        if (current.some(pending)) timer = window.setTimeout(load, 5000);
+        const waiting = submitted && !current.some((v) => v.id === submitted) && ++misses < 4;
+        if (waiting || current.some(pending)) timer = window.setTimeout(load, 5000);
       } catch (e) {
         if (!controller.signal.aborted) {
           fail(true);
@@ -74,9 +84,11 @@ export function CreatorBuilds({
       controller.abort();
       clearTimeout(timer);
     };
-  }, [id, attempt, run]);
+  }, [id, attempt, run, submitted]);
   const current = jobs?.find((v) => v.digest && v.digest === base);
   const selectedJob = jobs?.find((v) => v.id === selected);
+  const submittedJob = jobs?.find((v) => v.id === submitted);
+  const matching = jobs?.find((v) => v.revision === revision);
   function reload() {
     retry((v) => v + 1);
   }
@@ -84,8 +96,13 @@ export function CreatorBuilds({
     tell("发布成功。正在同步当前版本。");
     pick("");
     reload();
-    await refresh();
-    tell("已发布。请到梦境大厅核对展示与运行效果。");
+    try {
+      await refresh();
+      tell("已发布。请到梦境大厅核对展示与运行效果。");
+    } catch (error) {
+      tell("已发布，项目记录未刷新。请重新读取当前版本。");
+      throw error;
+    }
   };
   const submit = async () => {
     if (busy || !isRevision(revision)) return;
@@ -94,7 +111,11 @@ export function CreatorBuilds({
     try {
       const queued = await dev.queue(id, revision);
       if (!mounted.current) return;
-      tell("已提交构建。排队和构建期间每 5 秒更新一次。");
+      // Re-queueing a fixed revision can reuse the row id. Do not attach the
+      // previous run's failure or cancellation to the newly queued attempt.
+      list((rows) => rows?.filter((row) => row.id !== queued.id));
+      track(queued.id);
+      onQueued?.();
       pick(queued.id);
       reload();
     } catch (e) {
@@ -117,7 +138,7 @@ export function CreatorBuilds({
       )
         return;
       await dev.cancelBuild(id, job.id, job.runId);
-      tell("构建已取消。");
+      tell("");
     } catch (e) {
       if (e instanceof Error && e.message === "BUILD_CHANGED")
         tell("构建状态已变化，请核对最新结果。");
@@ -180,7 +201,7 @@ export function CreatorBuilds({
       <section className="creatorBuildForm stack">
         <div>
           <h2>源码与构建</h2>
-          <BuilderHint />
+          <BuilderHint job={matching} />
           <p>
             <bdi>{sourceLabel(source)}</bdi>
           </p>
@@ -224,12 +245,18 @@ export function CreatorBuilds({
           </Button>
         </form>
         <small>
-          酒店会从固定提交取得源码并自行构建。{forge ? "私库请先核对下方来源许可。" : ""}
+          酒店会读取该提交的构建输入，核验通过后签名。{forge ? "私库请先核对下方来源许可。" : ""}
           调试内容不会上传或自动发布。
         </small>
         {forge && <ForgePanel dream={id} revision={revision} run={run} />}
       </section>
       {notice && <output>{notice}</output>}
+      {!notice && !failed && submittedJob && pending(submittedJob) && (
+        <output>
+          任务 {submittedJob.id.slice(0, 8)} · {statuses[submittedJob.status]?.[0]}，每 5
+          秒更新一次。
+        </output>
+      )}
       <section className="stack">
         <div className="row">
           <h2>构建记录</h2>
@@ -242,7 +269,7 @@ export function CreatorBuilds({
           <output>记录更新失败。请检查连接后刷新。</output>
         ) : !jobs ? (
           <output>正在读取构建记录…</output>
-        ) : !jobs.length ? (
+        ) : !jobs.length && !submitted ? (
           <p>尚未提交构建。</p>
         ) : null}
         {jobs && jobs.length > 0 && (
@@ -281,6 +308,7 @@ export function CreatorBuilds({
                   </button>
                   {expanded && (
                     <div className="creatorJobBody stack">
+                      <code>任务 {j.id}</code>
                       <code>提交 {j.revision}</code>
                       {j.until_time && !j.revoked && (
                         <p>
@@ -288,10 +316,22 @@ export function CreatorBuilds({
                           {new Date(j.until_time).toLocaleString("zh-CN", { hour12: false })}
                         </p>
                       )}
-                      {j.failure && <code>{j.failure}</code>}
-                      {(buildIssue(j.failure) || statuses[j.status]?.[1]) && (
-                        <p>{buildIssue(j.failure) || statuses[j.status]?.[1]}</p>
+                      {j.failure && !running && <code>{j.failure}</code>}
+                      {!running && j.failure === "INVALID_MODULE" && (
+                        <p>
+                          {j.recipe && Object.keys(j.recipe.layers).length > 0
+                            ? "构建记录中的计算模块见下方。记录没有指出具体出错层，请逐层核对。"
+                            : "没有可用的失败层信息，请逐层核对本地模块与云函数。"}
+                          签名前，计算模块需满足运行时的 WASM 接口要求。
+                        </p>
                       )}
+                      <p>
+                        {(!running && buildIssue(j.failure)) ||
+                          statuses[j.status]?.[1] ||
+                          (done && !j.revoked
+                            ? "构建已完成。请核对签名、条款和发布状态。"
+                            : "请刷新记录，核对该任务的最新状态。")}
+                      </p>
                       <Recipe job={j} />
                       {!!j.attempt && (
                         <p>
@@ -331,8 +371,8 @@ export function CreatorBuilds({
             })}
           </div>
         )}
-        {selected && !selectedJob && jobs && (
-          <output>正在等待该构建出现在记录中，请稍后刷新。</output>
+        {selected && !selectedJob && jobs && !failed && (
+          <output>尚未在记录中查到任务 {selected.slice(0, 8)}，请稍后刷新核对。</output>
         )}
       </section>
     </div>

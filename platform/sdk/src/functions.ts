@@ -33,6 +33,20 @@ export type ConnectorListing = ServiceAction & {
 export function listConnectors(call: Transport, dream?: string) {
   return call<ConnectorListing[]>("listConnectors", dream ? { dream } : {});
 }
+export type ConnectorPage = { items: ConnectorListing[]; after?: string };
+/** Keep all billing scopes of each dream together. Older hotels return the full array. */
+export async function listConnectorPage(
+  call: Transport,
+  dream?: string,
+  after?: string,
+): Promise<ConnectorPage> {
+  const page = await call<ConnectorPage | ConnectorListing[]>("listConnectors", {
+    ...(dream && { dream }),
+    ...(after && { after }),
+    pageSize: 16,
+  });
+  return Array.isArray(page) ? { items: page } : page;
+}
 export interface ServiceBill {
   id: string;
   payer: ServicePayer;

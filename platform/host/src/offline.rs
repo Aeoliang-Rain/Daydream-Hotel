@@ -411,6 +411,9 @@ impl Vault {
         self.forget(&format!("sync-packets-{app}"))
     }
     fn save(&self, name: &str, data: Value) -> Result<()> {
+        self.save_checked(name, data, &|| true)
+    }
+    fn save_checked(&self, name: &str, data: Value, valid: &dyn Fn() -> bool) -> Result<()> {
         let path = self.file(name)?;
         let body = Zeroizing::new(
             serde_json::to_vec(&json!({"name":name,"scope":self.db.label,"data":data}))
@@ -422,18 +425,22 @@ impl Vault {
         }
         fs::create_dir_all(&self.db.dir).map_err(|_| STORAGE)?;
         let tmp = self.db.dir.join(format!("{}.new", Uuid::new_v4()));
-        let mut f = File::create_new(&tmp).map_err(|_| STORAGE)?;
+        let f = File::create_new(&tmp).map_err(|_| STORAGE)?;
         let saved = (|| {
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &path)
+            let mut file = f;
+            file.write_all(&bytes).map_err(|_| STORAGE)?;
+            file.sync_all().map_err(|_| STORAGE)?;
+            drop(file);
+            // Publishing the staged revision is the commit boundary.
+            if !valid() {
+                return Err("DELEGATION_EXPIRED");
+            }
+            fs::rename(&tmp, &path).map_err(|_| STORAGE)
         })();
         if saved.is_err() {
             let _ = fs::remove_file(&tmp);
-            return Err(STORAGE);
         }
-        Ok(())
+        saved
     }
     fn installed(&self) -> Result<Vec<String>> {
         if !self.db.dir.exists() {
@@ -456,6 +463,22 @@ impl Vault {
         ids.sort();
         Ok(ids)
     }
+    fn check_agreement(&self, dream: &str, hash: &str, lease: &Value) -> Result<()> {
+        let doc = &lease["agreement"];
+        let snapshot = &doc["snapshot"];
+        if doc["account"] != self.user
+            || doc["state"]["accepted"] != true
+            || snapshot["instance"] != self.instance
+            || snapshot["scope"] != format!("{dream}@{hash}")
+            || !lease["issue"]
+                .as_str()
+                .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            || snapshot["digest"] != lease["issue"]
+        {
+            return Err("DREAM_TERMS_REQUIRED");
+        }
+        Ok(())
+    }
     pub(crate) fn download(&self, request: &Value, reply: &Value) -> Result<Value> {
         let dream = id(request)?;
         let name = format!("package-{dream}");
@@ -471,6 +494,7 @@ impl Vault {
             return Err(INVALID);
         }
         fresh(reply, now())?;
+        self.check_agreement(&dream, &hash, &reply["offline"])?;
         let mut data = reply.clone();
         data["digest"] = json!(hash);
         self.erase_cache(&dream)?;
@@ -485,6 +509,7 @@ impl Vault {
             return Err(INVALID);
         }
         fresh(&value, now())?;
+        self.check_agreement(dream, field(&value, "digest")?, &value["offline"])?;
         Ok(value)
     }
     pub(crate) fn status(&self, dream: &str) -> Result<Value> {
@@ -551,6 +576,7 @@ impl Vault {
             return Ok(());
         }
         if saved["epoch"] != response["epoch"]
+            || saved["offline"]["issue"] != response["offline"]["issue"]
             || response["offline"]["verifiedAt"].as_u64().is_none()
         {
             return self.discard(&dream);
@@ -588,13 +614,23 @@ impl Vault {
             "catalog" => return Ok(json!(self.catalog()?)),
             "reviews" => return Ok(json!([])),
             "close" => return Ok(json!({"closed":true})),
-            "open" | "permissions" | "check" => {}
+            "open" | "permissions" | "check" | "legalRead" => {}
             _ => return Err("OFFLINE"),
         }
         let dream = id(request)?;
         let mut package = self.read_package(&dream)?;
         if command == "permissions" {
             return Ok(json!(permissions(&package["result"])));
+        }
+        if command == "legalRead" {
+            if request.get("version").is_some() || request["digest"] != package["digest"] {
+                return Err("DREAM_TERMS_REQUIRED");
+            }
+            let doc = &package["offline"]["agreement"];
+            return Ok(
+                json!({"snapshot":doc["snapshot"],"state":doc["state"],"history":[],
+                "readOnly":true,"verifiedAt":package["offline"]["verifiedAt"]}),
+            );
         }
         if package["digest"] != request["digest"]
             || package["result"]["version"] != request["version"]
@@ -606,6 +642,7 @@ impl Vault {
             return Err(INVALID);
         }
         package["offline"]["proof"] = Value::Null;
+        package["offline"]["agreement"] = Value::Null;
         if command == "check" {
             package["result"] = Value::Null
         }
@@ -661,13 +698,23 @@ impl device_runtime::Journal for Vault {
         Ok((v["revision"].as_u64().ok_or(INVALID)?, v["state"].clone()))
     }
     fn commit(&self, key: &str, previous: u64, state: &Value) -> Result<()> {
+        self.commit_checked(key, previous, state, &|| true)
+    }
+    fn commit_checked(
+        &self,
+        key: &str,
+        previous: u64,
+        state: &Value,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let _guard = self.db.lock("records.lock", false).map_err(|_| STORAGE)?;
         if self.read(key)?.0 != previous {
             return Err("LOCAL_WRITE_CONFLICT");
         }
-        self.save(
+        self.save_checked(
             &format!("db-{key}"),
             json!({"user":self.user,"instance":self.instance,"revision":previous+1,"state":state}),
+            valid,
         )
     }
 }
@@ -705,18 +752,24 @@ pub(crate) async fn dispatch(binding: &Binding, cmd: &str, request: Value) -> Ou
         .await;
     }
     if cmd == "offlineStatus" && !binding.can_disconnect() {
-        return Ok(json!({"reason":"CACHE_DISABLED","installed":false}));
+        return Ok(
+            json!({"reason":"CACHE_DISABLED","installed":false,"canStore":binding.vault().is_some()}),
+        );
     }
     let Some(vault) = binding.vault() else {
         return if cmd == "offlineStatus" {
-            Ok(json!({"reason":"CACHE_DISABLED","installed":false}))
+            Ok(json!({"reason":"CACHE_DISABLED","installed":false,"canStore":false}))
         } else {
             Err(unavailable())
         };
     };
     let cmd = cmd.to_owned();
     blocking(move || match cmd.as_str() {
-        "offlineStatus" => vault.status(&id(&request)?),
+        "offlineStatus" => {
+            let mut status = vault.status(&id(&request)?)?;
+            status["canStore"] = json!(true);
+            Ok(status)
+        }
         "clearCloudSnapshot" => {
             let dream = id(&request)?;
             vault.erase_cache(&dream)?;
@@ -820,7 +873,7 @@ pub(crate) async fn denied(binding: &Binding, request: &Value) -> Outcome<()> {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ring::{
         rand::SystemRandom,
@@ -829,6 +882,49 @@ mod tests {
     fn key() -> String {
         Uuid::new_v4().to_string()
     }
+    fn reopen_test_vault(vault: Vault) -> Vault {
+        // The isolated store contains only the directory and scope label.
+        let db = vault.db.clone();
+        let user = vault.user.clone();
+        let instance = vault.instance.clone();
+        drop(vault);
+        Vault { db, user, instance }
+    }
+
+    #[test]
+    fn journal_cancellation_before_publish_keeps_prior_revision() {
+        use crate::device_runtime::Journal;
+        let (vault, _, _) = fixture();
+        let key = "lease-test";
+        let good = json!({"state":"persisted"});
+        assert_eq!(vault.read(key).unwrap(), (0, json!({})));
+        assert_eq!(vault.commit_checked(key, 0, &good, &|| true), Ok(()));
+        let vault = reopen_test_vault(vault);
+        assert_eq!(vault.read(key).unwrap(), (1, good.clone()));
+
+        // Cancellation and expiry both invalidate the publication check.
+        let cancelled = vault.commit_checked(key, 1, &json!({"state":"discarded"}), &|| false);
+        assert_eq!(cancelled, Err("DELEGATION_EXPIRED"));
+        let vault = reopen_test_vault(vault);
+        assert_eq!(vault.read(key).unwrap(), (1, good.clone()));
+
+        // Retrying the accepted write with its old revision is not a second success.
+        let retry = vault.commit_checked(key, 0, &good, &|| true);
+        assert_eq!(retry, Err("LOCAL_WRITE_CONFLICT"));
+        let vault = reopen_test_vault(vault);
+        assert_eq!(vault.read(key).unwrap(), (1, good));
+        assert!(
+            fs::read_dir(&vault.db.dir).unwrap().all(|v| !v
+                .unwrap()
+                .path()
+                .to_string_lossy()
+                .ends_with(".new"))
+        );
+        vault.forget("db-lease-test").unwrap();
+        let _ = fs::remove_file(vault.db.dir.join("records.lock"));
+        fs::remove_dir(vault.db.dir).unwrap();
+    }
+
     #[test]
     fn failed_grant_update_invalidates_old_copy_only() {
         let (vault, _, _) = fixture();
@@ -855,15 +951,25 @@ mod tests {
     fn fixture_with_cloud(private: bool, cloud: bool) -> (Vault, Value, Value) {
         let user = key();
         let instance = key();
-        let dream = key();
         let store = Vault {
             db: Store {
                 dir: std::env::temp_dir().join(format!("ddh-test-{}", key())),
                 label: digest(&json!(key())),
             },
             user,
-            instance: instance.clone(),
+            instance,
         };
+        let (request, response) = signed_notes(&store, private, cloud);
+        (store, request, response)
+    }
+
+    pub(in crate::profiles) fn signed_notes(
+        store: &Vault,
+        private: bool,
+        cloud: bool,
+    ) -> (Value, Value) {
+        let dream = key();
+        let instance = &store.instance;
         let pair = Ed25519KeyPair::from_pkcs8(
             Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
                 .unwrap()
@@ -899,10 +1005,90 @@ mod tests {
         let proof = json!({"source":src,"revision":revision,"key":URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()),
             "signature":URL_SAFE_NO_PAD.encode(pair.sign(message.as_bytes()).as_ref()),"title":"测试便笺","slug":"notes","category":"测试","summary":"验证"});
         let response = json!({"state":"CURRENT","target":hash,"result":manifest,"epoch":1,
-            "offline":{"verifiedAt":now(),"validUntil":now()+604800,"proof":proof,"revision":0}});
+            "offline":{"verifiedAt":now(),"validUntil":now()+604800,"proof":proof,"revision":0,
+                "issue":"a".repeat(64), "agreement":{"account":store.user, "state":{"accepted":true,"choices":{}},
+                    "snapshot":{"instance":instance,"scope":format!("{dream}@{hash}"),"digest":"a".repeat(64)}}}});
         let request = json!({"dream":dream,"version":"0.1.0","sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.1","digest":hash});
-        (store, request, response)
+        (request, response)
     }
+    #[test]
+    fn downloaded_agreement_is_read_only_bound_and_expires_with_the_artifact() {
+        let (vault, q, data) = fixture();
+        let mut bad = data.clone();
+        bad["offline"]["agreement"]["account"] = json!(key());
+        assert!(vault.download(&q, &bad).is_err());
+        bad = data.clone();
+        bad["offline"]["agreement"]["state"]["accepted"] = json!(false);
+        assert!(vault.download(&q, &bad).is_err());
+        vault.download(&q, &data).unwrap();
+        let read = json!({"dream":q["dream"],"digest":q["digest"]});
+        let doc = vault.offline("legalRead", &read).unwrap();
+        assert_eq!(doc["readOnly"], true);
+        assert_eq!(doc["state"]["accepted"], true);
+        assert!(vault.offline("legalChoice", &read).is_err());
+        assert!(
+            vault
+                .offline(
+                    "legalRead",
+                    &json!({"dream":q["dream"],"digest":"b".repeat(64)})
+                )
+                .is_err()
+        );
+        assert!(vault.offline("open", &q).unwrap()["offline"]["agreement"].is_null());
+        let mut changed = data;
+        changed["offline"]["issue"] = json!("b".repeat(64));
+        vault.checked(&q, &changed).unwrap();
+        assert!(vault.offline("legalRead", &read).is_err());
+        assert!(vault.offline("open", &q).is_err());
+        fs::remove_dir(vault.db.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_notes_require_a_live_recheck_and_keep_the_last_local_revision() {
+        let (vault, q, data) = fixture();
+        let app = id(&q).unwrap();
+        let legal = json!({"dream":app,"digest":q["digest"]});
+        assert_eq!(
+            vault.offline("legalRead", &legal).unwrap_err(),
+            "NOT_INSTALLED"
+        );
+        let mut no_consent = data.clone();
+        no_consent["offline"]["agreement"]["state"]["accepted"] = json!(false);
+        assert_eq!(
+            vault.download(&q, &no_consent).unwrap_err(),
+            "DREAM_TERMS_REQUIRED"
+        );
+        assert!(vault.catalog().unwrap().is_empty());
+
+        vault.download(&q, &data).unwrap();
+        let saved = run(&vault, &q, "notes.append", json!({"text":"随行草稿"})).await;
+        assert_eq!(saved["revision"], 1);
+        let mut expired = data.clone();
+        expired["offline"]["validUntil"] = json!(now());
+        vault.checked(&q, &expired).unwrap();
+        assert!(vault.catalog().unwrap().is_empty());
+        assert_eq!(vault.status(&app).unwrap()["reason"], EXPIRED);
+        assert_eq!(vault.offline("legalRead", &legal).unwrap_err(), EXPIRED);
+        assert_eq!(vault.offline("open", &q).unwrap_err(), EXPIRED);
+
+        vault.checked(&q, &data).unwrap();
+        assert_eq!(
+            vault.offline("legalRead", &legal).unwrap()["readOnly"],
+            true
+        );
+        vault.withdraw(Some(&app)).unwrap();
+        assert_eq!(
+            vault.offline("legalRead", &legal).unwrap_err(),
+            "NOT_INSTALLED"
+        );
+        assert_eq!(vault.offline("open", &q).unwrap_err(), "NOT_INSTALLED");
+        vault.download(&q, &data).unwrap();
+        let read = run(&vault, &q, "notes.list", json!({})).await;
+        assert_eq!(read["value"]["lines"], json!(["随行草稿"]));
+        assert_eq!(read["revision"], 1);
+        fs::remove_dir_all(vault.db.dir).unwrap();
+    }
+
     #[test]
     fn cloud_snapshot_expires_without_removing_local_drafts() {
         let (vault, mut q, data) = fixture_with_cloud(true, true);
@@ -982,9 +1168,25 @@ mod tests {
         assert_eq!(vault.download(&r, &data).unwrap_err(), EXPIRED);
         assert!(!vault.db.dir.exists());
     }
-    async fn run(vault: &Vault, r: &Value, name: &str, input: Value) -> Value {
-        let runs = &mut device_runtime::Sessions::default();
-        runs.bind(Arc::new(vault.clone()));
+    pub(in crate::profiles) async fn run(
+        vault: &Vault,
+        r: &Value,
+        name: &str,
+        input: Value,
+    ) -> Value {
+        let (runs, body) = prepare_call(vault, r, name, input, Arc::new(vault.clone())).await;
+        runs.call(body).await.unwrap()
+    }
+
+    async fn prepare_call(
+        vault: &Vault,
+        r: &Value,
+        name: &str,
+        input: Value,
+        storage: Arc<dyn device_runtime::Journal>,
+    ) -> (device_runtime::Sessions, Value) {
+        let mut runs = device_runtime::Sessions::default();
+        runs.bind(storage);
         let mut reply = vault.offline("open", r).unwrap();
         runs.accepted("open", r, &mut reply).await.unwrap();
         let mut body = r.clone();
@@ -1004,8 +1206,62 @@ mod tests {
         assert!(!probe.to_string().contains("旅行草稿"));
         let mut check = vault.offline("check", &probe).unwrap();
         runs.accepted("check", &probe, &mut check).await.unwrap();
-        runs.call(body).await.unwrap()
+        (runs, body)
     }
+
+    #[tokio::test]
+    async fn journal_replays_only_published_notes_and_keeps_one_revision_on_reopen() {
+        use crate::device_runtime::Journal;
+
+        // The runtime checks its own lease first. Expire the write at the
+        // real store's publication boundary, after the staged file is synced.
+        struct Expired(Vault);
+        impl Journal for Expired {
+            fn read(&self, key: &str) -> Result<(u64, Value)> {
+                self.0.read(key)
+            }
+            fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()> {
+                self.0.commit_checked(key, previous, value, &|| false)
+            }
+        }
+
+        let (vault, r, data) = fixture();
+        vault.download(&r, &data).unwrap();
+        {
+            let (runs, body) = prepare_call(
+                &vault,
+                &r,
+                "notes.append",
+                json!({"text":"已保存"}),
+                Arc::new(vault.clone()),
+            )
+            .await;
+            let mut receipt = runs.call(body.clone()).await.unwrap();
+            assert_eq!(receipt["revision"], 1);
+            assert!(receipt.get("replayed").is_none());
+            receipt["replayed"] = json!(true);
+            assert_eq!(runs.call(body).await.unwrap(), receipt);
+        }
+        {
+            let (runs, body) = prepare_call(
+                &vault,
+                &r,
+                "notes.append",
+                json!({"text":"未发布"}),
+                Arc::new(Expired(vault.clone())),
+            )
+            .await;
+            for _ in 0..2 {
+                assert_eq!(runs.call(body.clone()).await, Err("DELEGATION_EXPIRED"));
+            }
+        }
+        let vault = reopen_test_vault(vault);
+        let read = run(&vault, &r, "notes.list", json!({})).await;
+        assert_eq!(read["value"]["lines"], json!(["已保存"]));
+        assert_eq!(read["revision"], 1);
+        fs::remove_dir_all(vault.db.dir).unwrap();
+    }
+
     #[tokio::test]
     async fn signed_private_notes_are_gated_by_native_read_and_frontend_lifetime() {
         let (vault, r, data) = make_fixture(true);

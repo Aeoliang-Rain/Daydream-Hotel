@@ -28,6 +28,7 @@ import {
 } from "react";
 import { type Account, client } from "../../../platform/sdk/src/client";
 import type { Environment } from "../../../platform/sdk/src/index";
+import { useHotelBack } from "./HotelBack";
 import { type Dream, Icon, Landscape, motif } from "./ShelfArtwork";
 import { assess } from "./ShelfCompatibility";
 import { Details, dayText } from "./ShelfDetails";
@@ -43,7 +44,8 @@ type Props = {
   onAccount: (a: Account) => void;
   run: (f: () => Promise<unknown>) => void;
   lobby: boolean;
-  visit: () => void;
+  visit: (query?: string) => void;
+  lobbySearch?: { current: string | undefined };
 };
 const rankings = ["使用榜", "在线榜", "评分榜"];
 const pageSize = 24;
@@ -92,9 +94,20 @@ function jump(container: HTMLElement, key: string, scroll = false) {
   if (scroll) item?.scrollIntoView({ block: "nearest" });
 }
 
-export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Props) {
+export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbySearch }: Props) {
   const [items, set] = useState<Dream[]>([]);
   const [view, go] = useState<View>(first);
+  // A handoff lasts only until the newly mounted lobby consumes it.
+  const followLink = useRef(true);
+  useLayoutEffect(() => {
+    if (!lobby || !lobbySearch) return;
+    const term = lobbySearch.current;
+    lobbySearch.current = undefined;
+    if (term && !account.disconnected) {
+      followLink.current = false;
+      go({ ...first, query: term });
+    }
+  }, [lobby, lobbySearch, account.disconnected]);
   const [read, mark] = useState<"loading" | "ready" | "error">("loading");
   const [notice, tell] = useState("");
   const [saving, wait] = useState(false);
@@ -129,7 +142,8 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
       if (!live.current || seq !== request.current) return;
       set(result.slice().sort(recent));
       mark("ready");
-      if (initial) {
+      if (initial && followLink.current) {
+        followLink.current = false;
         const path = new URLSearchParams(location.search).get("dream");
         if (path) go({ ...first, type: "detail", id: path });
       }
@@ -164,6 +178,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
     tell("");
     go({ ...first, rank: view.rank, only: view.only, type, ...fields });
   }
+  useHotelBack("shelf", back ? returnToList : undefined);
   function returnToList() {
     const last = trail.current.pop();
     nextFocus.current = last ?? { top: 0, focus: "search" };
@@ -417,6 +432,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
           <Icon item={x} />
           <strong dir="auto">{x.title}</strong>
           {condition(x)}
+          <span className="shelfHint">查看详情</span>
         </button>
         {organize && (
           <div className="shelfMove">
@@ -488,9 +504,22 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
     return (
       <div className="shelfEmpty">
         <div className="shelfHeading">
-          <h2>没有符合条件的梦境</h2>
+          <h2 aria-live="polite">
+            {offline
+              ? "已下载的梦境中没有匹配项"
+              : !lobby
+                ? "收藏中没有找到这个梦境"
+                : view.category
+                  ? `「${view.category}」中没有符合条件的梦境`
+                  : "大厅中没有符合条件的梦境"}
+          </h2>
           {lobby && filterOnly}
         </div>
+        {!lobby && !offline && query && (
+          <Button appearance="primary" onClick={() => visit(view.query)}>
+            在大厅搜索
+          </Button>
+        )}
         {(query || view.only) && (
           <Button onClick={() => patch({ only: false, query: "", limit: pageSize })}>
             清除筛选
@@ -516,7 +545,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
               appearance="primary"
               iconPosition="after"
               icon={<ArrowRightRegular />}
-              onClick={visit}
+              onClick={() => visit()}
             >
               去梦境大厅
             </Button>
@@ -528,7 +557,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
       <section className="shelfSection">
         <div className="shelfHeading">
           <h2>
-            {offline ? "已下载的梦境" : query ? "搜索结果" : "收藏的梦境"}{" "}
+            {offline ? "已下载的梦境" : query ? "收藏搜索结果" : "收藏的梦境"}{" "}
             <span className="shelfCount">{mineItems.length}</span>
           </h2>
           {organize && <small>拖动手柄，或使用方向键移动</small>}
@@ -585,7 +614,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         ))}
         {!count && (
           <div className="shelfEmpty">
-            <p>{query ? "没有匹配的类型。" : "暂无可选类型。"}</p>
+            <p aria-live="polite">{query ? "没有匹配的类型或分组。" : "暂无可选类型。"}</p>
             {(query || view.only) && (
               <Button onClick={() => patch({ query: "", only: false })}>清除筛选</Button>
             )}
@@ -699,7 +728,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
         <section className="shelfSection">
           <div className="shelfHeading">
             <h2>
-              {view.category ?? (query ? "搜索结果" : "已下载的梦境")}{" "}
+              {view.category ?? (offline ? "已下载的梦境" : "大厅搜索结果")}{" "}
               <span className="shelfCount">{visible.length}</span>
             </h2>
             {filterOnly}
@@ -751,7 +780,15 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
       </>
     );
   }
-  const placeholder = directory ? "搜索类型或分组" : lobby ? "搜索梦境" : "搜索收藏";
+  const placeholder = directory
+    ? "搜索类型或分组"
+    : offline
+      ? "在已下载的梦境中搜索"
+      : view.category
+        ? `在「${view.category}」中搜索`
+        : lobby
+          ? "在大厅中搜索"
+          : "在收藏中搜索";
   return (
     <div className="dreamShelf" ref={root} data-page={view.type}>
       <div className="shelfTop">
@@ -762,8 +799,8 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit }: Prop
             onChange={(_, v) => updateQuery(v.value)}
             placeholder={placeholder}
             disabled={organize}
-            dismiss={{ title: "清除搜索" }}
-            aria-label="搜索"
+            dismiss={{ title: "清除搜索", "aria-label": "清除搜索" }}
+            aria-label={placeholder}
           />
         )}
         {back || main ? (

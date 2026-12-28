@@ -145,7 +145,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
     const groupIdB64 = groupIdUuidToB64(groupId);
     let cursor = afterEpoch;
     if (cursor === undefined) {
-      const current = await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
+      const current = await groupSummary(groupId);
       cursor = current.epoch;
     }
     let applied = 0;
@@ -175,27 +175,77 @@ export function createMlsHostSession(options: MlsHostOptions) {
     return { epoch: cursor, applied, summary: latestSummary };
   }
 
-  async function syncWelcomes() {
+  let joining: ReturnType<typeof drainWelcomes> | undefined;
+  function syncWelcomes() {
+    joining ??= drainWelcomes().finally(() => {
+      joining = undefined;
+    });
+    return joining;
+  }
+
+  async function drainWelcomes() {
     const welcomes = await mls.fetchWelcomes();
     const joined: { groupId: string; epoch: number; summary: MlsGroupSummary }[] = [];
+    const seen = new Set<string>();
+    let pending = 0;
+    let quarantined = 0;
     for (const welcome of welcomes) {
+      if (
+        !welcome ||
+        typeof welcome.id !== "string" ||
+        !UUID_RE.test(welcome.id) ||
+        typeof welcome.groupId !== "string" ||
+        !UUID_RE.test(welcome.groupId) ||
+        !Number.isSafeInteger(welcome.epoch) ||
+        welcome.epoch < 1 ||
+        typeof welcome.welcomeB64 !== "string" ||
+        !welcome.welcomeB64 ||
+        welcome.welcomeB64.length > 349528
+      ) {
+        quarantined++;
+        continue;
+      }
+      if (seen.has(welcome.id)) continue;
+      seen.add(welcome.id);
       const groupIdB64 = groupIdUuidToB64(welcome.groupId);
-      const summary = await options.localOp<MlsGroupSummary>("mlsJoinFromWelcome", {
-        welcomeB64: welcome.welcomeB64,
-        groupIdB64,
-        epoch: welcome.epoch,
-      });
-      await mls.ackWelcome(welcome.id);
-      noteKeyPackageConsumed();
-      const caughtUp = await syncCommits(welcome.groupId, summary.epoch);
-      joined.push({
-        groupId: welcome.groupId,
-        epoch: caughtUp.epoch,
-        summary: caughtUp.summary ?? summary,
-      });
+      try {
+        // A sealed join may have completed just before losing the connection.
+        // Never consume its one-time package twice. Only ACK after catch-up.
+        let summary = await options
+          .localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 })
+          .catch(() => undefined);
+        if (!summary) {
+          summary = await options.localOp<MlsGroupSummary>("mlsJoinFromWelcome", {
+            welcomeB64: welcome.welcomeB64,
+            groupIdB64,
+            epoch: welcome.epoch,
+          });
+          noteKeyPackageConsumed();
+        }
+        if (summary.epoch < welcome.epoch) {
+          quarantined++;
+          continue;
+        }
+        const caughtUp = await syncCommits(welcome.groupId, summary.epoch);
+        await mls.ackWelcome(welcome.id);
+        joined.push({
+          groupId: welcome.groupId,
+          epoch: caughtUp.epoch,
+          summary: caughtUp.summary ?? summary,
+        });
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          ["MLS_MEMBER_REMOVED", "INVALID_RECORD", "REPLAY", "INTEGRITY"].includes(error.message)
+        ) {
+          quarantined++;
+        } else {
+          pending++;
+        }
+      }
     }
     await ensureKeyPackages();
-    return joined;
+    return { joined, pending, quarantined };
   }
 
   async function addMember(
@@ -261,7 +311,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
     explicitRevokedDeviceIds: readonly string[] = [],
   ): Promise<string[]> {
     const groupIdB64 = groupIdUuidToB64(groupId);
-    let summary = await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
+    let summary = await groupSummary(groupId);
     const [directory, serverStatus] = await Promise.all([
       options.trustedDevices(),
       mls.groupStatus(groupId),
@@ -354,10 +404,20 @@ export function createMlsHostSession(options: MlsHostOptions) {
     }
   }
 
-  function groupSummary(groupId: string) {
-    return options.localOp<MlsGroupSummary>("mlsGroupSummary", {
-      groupIdB64: groupIdUuidToB64(groupId),
-    });
+  async function groupSummary(groupId: string) {
+    const groupIdB64 = groupIdUuidToB64(groupId);
+    try {
+      return await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
+    } catch {
+      // Only the authenticated server can attest a legacy, unscoped snapshot.
+      // Never take epoch, tree or domain from the guest.
+      const state = await mls.groupStatus(groupId);
+      return options.localOp<MlsGroupSummary>("mlsRecoverScope", {
+        groupIdB64,
+        epoch: state.epoch,
+        treeHash: state.treeHash,
+      });
+    }
   }
 
   return Object.freeze({

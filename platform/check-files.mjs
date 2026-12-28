@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID as uuid } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const jpegSource = Buffer.from(
@@ -74,6 +75,11 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   assert.equal(await file("fileCommit", { id, request }, 409), "UPLOAD_EXPIRED");
   request = uuid();
   sample.request = request;
+  const billed = async () => Number((await db.query(
+    "SELECT coalesce(sum(bytes),0) AS bytes FROM billed_size WHERE dream_id=$1 AND traveler_id=(SELECT id FROM traveler WHERE subject='alice')",
+    [dream],
+  )).rows[0].bytes);
+  const baselineBytes = await billed();
   const replacement = await file("fileBegin", sample);
   assert.notEqual(replacement.id, id);
   id = replacement.id;
@@ -87,9 +93,28 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
       writeFileSync(marker, instance);
     }
   }
-  await file("filePart", part(0));
-  await file("fileCommit", { id, request });
+  // Two independent uploads share physical chunks but each owns one logical file.
+  const secondUpload = { ...sample, request: uuid() };
+  const twin = { id: (await file("fileBegin", secondUpload)).id, request: secondUpload.request };
+  assert.notEqual(twin.id, id);
+  await file("filePart", { ...part(1), ...twin });
+  const different = Buffer.alloc(chunks[1].length);
+  assert.equal(await file("filePart", {
+    ...part(1), ...twin, sha256: hash(different), data: different.toString("base64"),
+  }, 409), "IDEMPOTENCY_CONFLICT");
+  const uploads = [{ id, request }, twin];
+  const saved = await Promise.all(uploads.map((item) => file("filePart", { ...part(0), ...item })));
+  assert.deepEqual(saved.map((result) => result.received), [0, 0]);
+  const commits = await Promise.all(uploads.map((item) => file("fileCommit", item)));
+  assert.deepEqual(commits, uploads.map(({ id }) => ({ id, committed: true })));
   assert.equal((await file("fileCommit", { id, request })).committed, true);
+  const refs = await db.query(
+    "SELECT part, count(*)::int AS refs, count(DISTINCT object_key)::int AS objects " +
+      "FROM attachment_chunk WHERE file_id=ANY($1::uuid[]) GROUP BY part ORDER BY part",
+    [[id, twin.id]],
+  );
+  assert.deepEqual(refs.rows, [0, 1].map((part) => ({ part, refs: 2, objects: 1 })));
+  assert.equal(await billed(), baselineBytes + 2 * sample.bytes);
   await file("fileRead", { id, part: 0 }, 404, "bob");
   await file("read", { key: `@file/${id}` }, 400);
   const duplicate = async (v, pieces) => {
@@ -105,7 +130,6 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
     await file("fileCommit", { id, request: v.request });
     return id;
   };
-  await duplicate({ ...sample, request: uuid() }, chunks);
   const pic = await duplicate(
     {
       request: uuid(),
@@ -118,10 +142,13 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   );
   await rpc("revoke", { dream, cap: "fileUpload" });
   assert.equal((await file("fileList")).length, 3);
-  for (const n of [0, 1]) {
-    const part = await file("fileRead", { id, part: n });
-    assert.equal(hash(Buffer.from(part.data, "base64")), hash(chunks[n]));
+  for (const item of uploads) {
+    for (const n of [0, 1]) {
+      const part = await file("fileRead", { id: item.id, part: n });
+      assert.equal(hash(Buffer.from(part.data, "base64")), hash(chunks[n]));
+    }
   }
+  console.log("PASS concurrent identical uploads, two references, one object per part and exact billing", backend);
   const small = await file("fileRead", { id: pic, variant: "thumbnail" });
   assert.equal(small.kind, "image/jpeg");
   assert.equal((await file("fileRead", { id: pic, variant: "preview" })).kind, "image/jpeg");
@@ -136,6 +163,18 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   const summary = await rpc("fileStorage", { dream, traveler: who, includeTables: false }, "admin");
   assert.equal(summary.tables, null);
   assert.equal(summary.logical, report.logical);
+  assert.ok(Number.isSafeInteger(report.metrics.bytes) && report.metrics.bytes >= 0);
+  const interactive = await rpc(
+    "fileStorage",
+    { dream, traveler: who, includeTables: false, allowPendingDatabaseSize: true },
+    "admin",
+  );
+  const latest = interactive.metrics.trend[0];
+  assert.equal(interactive.metrics.bytes, latest?.database ?? null);
+  assert.equal(interactive.metrics.databaseHour, latest?.at ?? null);
+  assert.equal(interactive.logical, report.logical);
+  assert.equal(interactive.files, report.files);
+  assert.equal(interactive.tables, null);
   await rpc("storageTables", {}, "traveler", 403);
   await rpc("storageTables", {}, "studio", 403);
   const tables = await rpc("storageTables", {}, "admin");
@@ -341,4 +380,60 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
     backend,
     "resume, checksum, dedup, consent, isolation, thumbnails, recovery",
   );
+}
+
+// Positive recovery checks only. The fault cases above inspect their own terminal results.
+export async function verifyHealthyPoint(call, point) {
+  async function request(command, data, deadline) {
+    const start = performance.now();
+    const end = Math.min(deadline, start + 12_000);
+    assert(start < end, command + " exceeded verification budget");
+    const controller = new AbortController();
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error(command + " timed out"));
+      }, Math.ceil(end - start));
+    });
+    try {
+      const result = await Promise.race([call(command, data, controller.signal), expired]);
+      assert(performance.now() <= end, command + " exceeded verification budget");
+      assert(result && !Object.hasOwn(result, "error"), command + " returned an error");
+      return result;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let state = await request("verifyPoint", { point }, performance.now() + 12_000);
+  const { jobId } = state;
+  assert(typeof jobId === "string" && jobId.trim(), "missing verification job");
+  const deadline = performance.now() + 60 * 250;
+  let checked = 0;
+  let repairs = 0;
+  for (let polls = 0; ; polls++) {
+    assert(state.jobId === jobId && state.point === point, "verification target changed");
+    assert(Number.isSafeInteger(state.checked) && state.checked >= checked, "invalid progress");
+    assert(Number.isSafeInteger(state.repairs) && state.repairs >= repairs, "invalid repair count");
+    assert.equal(state.problem, null);
+    if (state.pending !== true) {
+      assert.equal(state.pending, false);
+      assert.equal(state.status, "completed");
+      assert.equal(state.valid, true);
+      return state;
+    }
+    assert(state.status === "queued" || state.status === "running", "invalid pending state");
+    assert.equal(state.valid, false);
+    checked = state.checked;
+    repairs = state.repairs;
+    assert(polls < 60 && performance.now() < deadline, "verification still pending");
+    await delay(250);
+    state = await request("verifyPointStatus", { jobId }, deadline);
+  }
+}
+
+export function verifyRecoveryPoint(rpc, point) {
+  const call = (cmd, data, signal) => rpc(cmd, data, "admin", 200, undefined, undefined, undefined, signal);
+  return verifyHealthyPoint(call, point);
 }

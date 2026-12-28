@@ -17,7 +17,7 @@ import pointsGuest from "../../../platform/examples/points/cloud/src/lib.rs?raw"
 import pointsPackage from "../../../platform/examples/points/dream.json?raw";
 import pointsLock from "../../../platform/examples/points/dream.lock.json?raw";
 import pointsFrontend from "../../../platform/examples/points/frontend/main.ts?raw";
-import pointsBridge from "../../../platform/examples/points/local/bridge.js?raw";
+import pointsBridge from "../../../platform/examples/points/local/bridge.policy.json?raw";
 import pointsManifest from "../../../platform/examples/points/manifest.json?raw";
 import guestCargo from "../../../platform/sdk-rust/Cargo.toml?raw";
 import guestLicense from "../../../platform/sdk-rust/LICENSE?raw";
@@ -149,7 +149,7 @@ export function prepare(id: Template) {
     files["sdk-rust/src/lib.rs"] = guest;
     files["sdk-rust/LICENSE"] = guestLicense;
     if ("bridge" in kit) {
-      files["local/bridge.js"] = kit.bridge;
+      files["local/bridge.policy.json"] = kit.bridge;
     }
     const layer = Object.values(
       JSON.parse(kit.pkg).layers as Record<string, { kind: string; body: string }>,

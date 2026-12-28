@@ -19,11 +19,10 @@ function readStyleCss(item: HTMLStyleElement): string {
 
 export function createStyleSync(sourceHead: ParentNode, into: Document): () => void {
   const styleMap = new WeakMap<HTMLStyleElement, HTMLStyleElement>();
-  const linksByHref = new Map<string, HTMLLinkElement>();
+  const links = new WeakMap<HTMLLinkElement, HTMLLinkElement>();
 
   return () => {
     const activeNodes = new Set<HTMLElement>();
-    const activeHrefs = new Set<string>();
     const desiredOrder: HTMLElement[] = [];
 
     for (const item of sourceHead.querySelectorAll<HTMLStyleElement | HTMLLinkElement>(
@@ -32,14 +31,13 @@ export function createStyleSync(sourceHead: ParentNode, into: Document): () => v
       if (item instanceof HTMLLinkElement) {
         const href = item.href;
         if (!href) continue;
-        activeHrefs.add(href);
-        let link = linksByHref.get(href);
-        if (!link) {
+        let link = links.get(item);
+        if (!link || link.href !== href) {
           link = into.createElement("link");
           link.rel = "stylesheet";
           link.href = href;
           link.media = item.media;
-          linksByHref.set(href, link);
+          links.set(item, link);
         } else if (link.media !== item.media) {
           link.media = item.media;
         }
@@ -62,20 +60,17 @@ export function createStyleSync(sourceHead: ParentNode, into: Document): () => v
       }
     }
 
-    for (const [href, link] of linksByHref) {
-      if (!activeHrefs.has(href)) {
-        linksByHref.delete(href);
-        link.remove();
-      }
-    }
     for (const existing of into.head.querySelectorAll<HTMLElement>("style,link[rel=stylesheet]")) {
       if (!activeNodes.has(existing)) existing.remove();
     }
 
-    for (const node of desiredOrder) {
-      if (node.parentNode !== into.head) {
-        into.head.append(node);
-      }
+    // Match the source cascade, including mid-list insertions, moves and
+    // distinct link elements that load the same URL for different media.
+    let next: HTMLElement | null = null;
+    for (const node of desiredOrder.reverse()) {
+      if (node.parentNode !== into.head || node.nextElementSibling !== next)
+        into.head.insertBefore(node, next);
+      next = node;
     }
   };
 }

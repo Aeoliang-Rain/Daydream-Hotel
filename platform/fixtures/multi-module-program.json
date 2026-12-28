@@ -1,0 +1,77 @@
+{
+  "layers": {
+    "ui": {
+      "role": "frontend",
+      "requires": {
+        "first": 1,
+        "other": 1
+      },
+      "allow": [
+        "first.run",
+        "other.run"
+      ]
+    },
+    "first": {
+      "role": "local",
+      "kind": "wasm",
+      "interface": 1
+    },
+    "other": {
+      "role": "local",
+      "kind": "wasm",
+      "interface": 1
+    }
+  },
+  "actions": [
+    {
+      "layer": "first",
+      "name": "first.run",
+      "version": 1,
+      "permission": "compute",
+      "audience": [
+        "ui"
+      ]
+    },
+    {
+      "layer": "other",
+      "name": "other.run",
+      "version": 1,
+      "permission": "compute",
+      "audience": [
+        "ui"
+      ]
+    }
+  ],
+  "capture": [
+    {
+      "layer": "ui",
+      "device": "camera",
+      "processor": {
+        "layer": "first"
+      }
+    },
+    {
+      "layer": "ui",
+      "device": "microphone",
+      "processor": {
+        "layer": "other"
+      }
+    }
+  ],
+  "background": [
+    {
+      "source": "ui",
+      "module": "first",
+      "action": "first.run",
+      "version": 1,
+      "mode": "session"
+    },
+    {
+      "source": "ui",
+      "module": "other",
+      "action": "other.run",
+      "version": 1,
+      "mode": "session"
+    }
+  ]
+}

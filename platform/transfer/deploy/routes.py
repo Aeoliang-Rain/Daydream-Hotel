@@ -34,6 +34,36 @@ def listen(origin):
     return hostname, port
 
 
+# The release archive accepts one generated package and one .js filename.
+# Only imports actually declared in this site's wasm-bindgen loader get routes.
+SNIPPET = re.compile(
+    r"device/snippets/[a-zA-Z0-9_-][a-zA-Z0-9._-]*/[a-zA-Z0-9_-][a-zA-Z0-9._-]*\.js"
+)
+
+
+def device_imports(source):
+    declarations = re.findall(
+        r"""^[ \t]*import[ \t]+(?:[^;\r\n]*?\bfrom[ \t]+)?["']\./(snippets/[^"'\r\n]+)["']""",
+        source,
+        re.MULTILINE,
+    )
+    names = sorted({"device/" + name for name in declarations})
+    demand(all(SNIPPET.fullmatch(name) for name in names))
+    demand(names or "./snippets/" not in source)
+    return names
+
+
+def javascript(conn, name):
+    conn.request("GET", "/" + name)
+    response = conn.getresponse()
+    demand(response.status == 200)
+    mime = response.getheader("Content-Type", "").split(";")[0].strip().lower()
+    demand(mime in ("text/javascript", "application/javascript"))
+    script = response.read(4 * 1024 * 1024 + 1)
+    demand(0 < len(script) <= 4 * 1024 * 1024)
+    return script.decode("utf8")
+
+
 def probe(node):
     conn = http.client.HTTPConnection("127.0.0.1", node["port"], timeout=4)
     try:
@@ -54,7 +84,10 @@ def probe(node):
             and f'data-product="{node["product"]}"' in response.read(262144).decode()
         )
         listen(info["approvalOrigin"])
-        return info["approvalOrigin"]
+        scripts = device_imports(javascript(conn, "device/device.js"))
+        for name in scripts:
+            javascript(conn, name)
+        return info["approvalOrigin"], scripts
     finally:
         conn.close()
 
@@ -78,12 +111,13 @@ def server(origin, body):
 """
 
 
-def target(node):
+def target(node, scripts):
     path = node["path"]
     host = node["origin"][8:]
     # Only web assets and the six browser operations are exposed. Native
     # forwarding and identity routes cannot be reached through this edge.
-    body = f"""  location ~ ^{path}(?:$|index\\.html$|(?:device|assets)/[a-zA-Z0-9_.-]+$|client/(?:info|login|callback|logout|accounts|rpc)$) {{
+    nested = "".join(re.escape(name) + "$|" for name in scripts)
+    body = f"""  location ~ ^{path}(?:$|index\\.html$|(?:device|assets)/[a-zA-Z0-9_.-]+$|{nested}client/(?:info|login|callback|logout|accounts|rpc)$) {{
     rewrite ^{path}(.*)$ /$1 break;
     proxy_pass http://127.0.0.1:{node["port"]};
     proxy_pass_request_headers off;
@@ -160,7 +194,6 @@ def render(config):
         pairs.add(pair)
         upstream.add(node["port"])
         ports.add(port)
-        output.append(target(node))
         label = html.escape(node["label"]).replace("$", "&#36;").replace("\\", "&#92;")
         links.append(
             f'<li><a rel="noreferrer" href="{node["origin"]}{node["path"]}">{label}</a></li>'
@@ -188,7 +221,9 @@ def render(config):
         )
     demand(not ports.intersection(upstream))
     for node in config["sites"]:
-        demand(urlsplit(probe(node)).hostname not in names)
+        approval, scripts = probe(node)
+        demand(urlsplit(approval).hostname not in names)
+        output.append(target(node, scripts))
     defaults = "".join(
         f"server {{ listen 127.0.0.1:{port} ssl default_server; server_name _; access_log off; ssl_reject_handshake on; return 421; }}\n"
         for port in sorted(ports)

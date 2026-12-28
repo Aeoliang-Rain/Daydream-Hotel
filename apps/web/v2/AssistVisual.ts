@@ -11,10 +11,13 @@ import {
 } from "./AssistProtocol";
 
 const owners = new Set<SurfaceOwner>();
+const canvases = new WeakMap<SurfaceOwner, HTMLCanvasElement>();
 export function registerSurface(owner: SurfaceOwner) {
   owners.add(owner);
   return () => {
     owners.delete(owner);
+    canvases.get(owner)?.remove();
+    canvases.delete(owner);
   };
 }
 const obstruction =
@@ -92,33 +95,46 @@ function layout(owner: SurfaceOwner) {
   return { controls, stamp: JSON.stringify(geometry) };
 }
 function visual(owner: SurfaceOwner) {
-  const canvas = document.createElement("canvas");
+  // Inherit the actual Fluent theme. Reuse one hidden canvas for this owner
+  // instead of appending and removing it for each title, paragraph and action.
+  let canvas = canvases.get(owner);
+  if (!canvas || canvas.parentNode !== owner.host) {
+    canvas?.remove();
+    canvas = document.createElement("canvas");
+    canvas.hidden = true;
+    owner.host.append(canvas);
+    canvases.set(owner, canvas);
+  }
+  try {
+    return drawPublicView(owner, canvas);
+  } finally {
+    // No bitmap survives a completed or failed request.
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+function drawPublicView(owner: SurfaceOwner, canvas: HTMLCanvasElement) {
   canvas.width = 720;
   canvas.height = 1080;
   const graphics = canvas.getContext("2d", { alpha: false });
   ensure(graphics);
   const ctx = graphics;
   const palette = getComputedStyle(owner.host);
-  const color = (token: string) => {
-    const value = palette.getPropertyValue(token).trim();
+  const token = (name: string) => {
+    const value = palette.getPropertyValue(name).trim();
     ensure(value);
     return value;
   };
-  ctx.fillStyle = color("--colorNeutralBackground1");
+  ctx.fillStyle = token("--colorNeutralBackground1");
   ctx.fillRect(0, 0, 720, 1080);
   let y = 26;
   const boxes: ButtonBox[] = [];
-  function font(face: string) {
-    canvas.className = face;
-    canvas.hidden = true;
-    owner.host.append(canvas);
-    try {
-      ctx.font = "inherit";
-    } finally {
-      canvas.remove();
-    }
+  type Face = "assistTitle" | "assistBody" | "assistCaption";
+  function font(face: Face) {
+    if (canvas.className !== face) canvas.className = face;
+    ctx.font = "inherit";
   }
-  function write(text: string, face: string, height: number, color: string) {
+  function write(text: string, face: Face, height: number, color: string) {
     font(face);
     ctx.fillStyle = color;
     ctx.textBaseline = "top";
@@ -141,15 +157,15 @@ function visual(owner: SurfaceOwner) {
     y += 14;
   }
   const { model } = owner;
-  write(model.title, "assistTitle", 32, color("--colorNeutralForeground1"));
-  write(model.text, "assistBody", 27, color("--colorNeutralForeground1"));
-  if (model.input) write(model.input.label, "assistBody", 25, color("--colorNeutralForeground2"));
+  write(model.title, "assistTitle", 32, token("--colorNeutralForeground1"));
+  write(model.text, "assistBody", 27, token("--colorNeutralForeground1"));
+  if (model.input) write(model.input.label, "assistBody", 25, token("--colorNeutralForeground2"));
+  if (model.actions.length) font("assistCaption");
   for (const a of model.actions) {
     ensure(y + 52 < 1070);
-    ctx.fillStyle = color("--colorBrandBackground");
+    ctx.fillStyle = token("--colorBrandBackground");
     ctx.fillRect(26, y, 668, 50);
-    ctx.fillStyle = color("--colorNeutralForegroundOnBrand");
-    font("assistCaption");
+    ctx.fillStyle = token("--colorNeutralForegroundOnBrand");
     ctx.textBaseline = "middle";
     ctx.fillText(a.label, 46, y + 25, 628);
     boxes.push({ id: a.id, x: 26, y, w: 668, h: 50 });

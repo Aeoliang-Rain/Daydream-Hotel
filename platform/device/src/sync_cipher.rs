@@ -20,6 +20,11 @@ use aes_gcm::{
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+// The device surface accepts up to 1 MiB before sealing. Keep the same
+// budget on server and restore paths, allowing one authentication tag.
+pub(crate) const MAX_SYNC_ITEM_BYTES: usize = 1024 * 1024;
+const TAG_BYTES: usize = 16;
+
 const ITEM_AAD_DOMAIN: &[u8] = b"daydream-autosync-item-v1\0";
 const KEY_WRAP_AAD_DOMAIN: &[u8] = b"daydream-autosync-keywrap-v1\0";
 
@@ -43,7 +48,8 @@ impl SyncItemScope {
                 && label(&self.dream_id)
                 && label(&self.object_id)
                 && label(&self.item_id)
-                && self.key_version > 0,
+                && self.key_version > 0
+                && self.revision > 0,
             Error::Invalid,
         )
     }
@@ -56,6 +62,25 @@ pub struct SyncCiphertext {
     pub scope: SyncItemScope,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
+}
+
+impl SyncCiphertext {
+    /// Check envelope bounds and routing fields without decoding the body or
+    /// requiring access to an object key (also used by the ciphertext cache).
+    pub fn validate_for(&self, expected: &SyncItemScope) -> Result<()> {
+        expected.validate()?;
+        require(
+            self.format == "daydream.autosync/1" && &self.scope == expected,
+            Error::Untrusted,
+        )?;
+        decode::<12>(&self.nonce_b64)?;
+        require(
+            ((TAG_BYTES.div_ceil(3) * 4)..=((MAX_SYNC_ITEM_BYTES + TAG_BYTES).div_ceil(3) * 4))
+                .contains(&self.ciphertext_b64.len())
+                && self.ciphertext_b64.len().is_multiple_of(4),
+            Error::Invalid,
+        )
+    }
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -109,6 +134,7 @@ impl SyncObjectKey {
 
     pub fn seal_item(&self, scope: SyncItemScope, plaintext: &[u8]) -> Result<SyncCiphertext> {
         scope.validate()?;
+        require(plaintext.len() <= MAX_SYNC_ITEM_BYTES, Error::Invalid)?;
         require(
             scope.object_id == self.object_id && scope.key_version == self.key_version,
             Error::Untrusted,
@@ -133,19 +159,20 @@ impl SyncObjectKey {
         })
     }
 
-    pub fn open_item(&self, packet: &SyncCiphertext) -> Result<Zeroizing<Vec<u8>>> {
-        packet.scope.validate()?;
+    pub fn open_item(
+        &self,
+        packet: &SyncCiphertext,
+        expected: &SyncItemScope,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        packet.validate_for(expected)?;
         require(
-            packet.format == "daydream.autosync/1"
-                && packet.scope.object_id == self.object_id
-                && packet.scope.key_version == self.key_version,
+            expected.object_id == self.object_id && expected.key_version == self.key_version,
             Error::Untrusted,
         )?;
         let nonce = decode::<12>(&packet.nonce_b64)?;
-        let ct = STANDARD
-            .decode(&packet.ciphertext_b64)
-            .map_err(|_| Error::Invalid)?;
-        let aad = input(ITEM_AAD_DOMAIN, &packet.scope)?;
+        let ct = bounded(&packet.ciphertext_b64, MAX_SYNC_ITEM_BYTES + TAG_BYTES)?;
+        require(ct.len() >= TAG_BYTES, Error::Invalid)?;
+        let aad = input(ITEM_AAD_DOMAIN, expected)?;
         let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|_| Error::Invalid)?;
         let plain = cipher
             .decrypt(
@@ -234,6 +261,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn open_requires_the_requested_record_and_revision_and_bounds_the_body() {
+        let scope = SyncItemScope {
+            instance_id: "hotel".into(),
+            user_id: "reader".into(),
+            dream_id: "dream".into(),
+            object_id: "diary".into(),
+            key_version: 1,
+            item_id: "page".into(),
+            revision: 2,
+        };
+        let key = SyncObjectKey::generate("diary", 1).unwrap();
+        let mut packet = key.seal_item(scope.clone(), b"latest").unwrap();
+        for expected in [
+            SyncItemScope {
+                item_id: "other".into(),
+                ..scope.clone()
+            },
+            SyncItemScope {
+                revision: 1,
+                ..scope.clone()
+            },
+            SyncItemScope {
+                user_id: "other".into(),
+                ..scope.clone()
+            },
+            SyncItemScope {
+                dream_id: "other".into(),
+                ..scope.clone()
+            },
+        ] {
+            assert_eq!(
+                key.open_item(&packet, &expected).unwrap_err(),
+                Error::Untrusted
+            );
+        }
+        assert_eq!(
+            key.open_item(&packet, &scope).unwrap().as_slice(),
+            b"latest"
+        );
+        packet.ciphertext_b64 = "A".repeat((MAX_SYNC_ITEM_BYTES + TAG_BYTES).div_ceil(3) * 4 + 4);
+        assert_eq!(packet.validate_for(&scope), Err(Error::Invalid));
+        assert_eq!(key.open_item(&packet, &scope).unwrap_err(), Error::Invalid);
+    }
+
+    #[test]
     fn enforces_per_object_key_isolation_and_post_revocation_rotation() {
         let diary_v1 = SyncObjectKey::generate("obj-diary", 1).unwrap();
         let health_v1 = SyncObjectKey::generate("obj-health", 1).unwrap();
@@ -248,10 +320,16 @@ mod tests {
             revision: 1,
         };
         let pkt = diary_v1.seal_item(diary_scope.clone(), b"dear diary").unwrap();
-        assert_eq!(&*diary_v1.open_item(&pkt).unwrap(), b"dear diary");
+        assert_eq!(
+            &*diary_v1.open_item(&pkt, &diary_scope).unwrap(),
+            b"dear diary"
+        );
 
         // Key for health object cannot decrypt diary object
-        assert_eq!(health_v1.open_item(&pkt).unwrap_err(), Error::Untrusted);
+        assert_eq!(
+            health_v1.open_item(&pkt, &diary_scope).unwrap_err(),
+            Error::Untrusted
+        );
 
         // Rotate on revocation -> new items encrypted with v2 cannot be opened by revoked v1
         let diary_v2 = diary_v1.rotate().unwrap();
@@ -259,9 +337,12 @@ mod tests {
         let mut s2 = diary_scope;
         s2.key_version = 2;
         s2.revision = 2;
-        let pkt2 = diary_v2.seal_item(s2, b"after revoke").unwrap();
-        assert_eq!(diary_v1.open_item(&pkt2).unwrap_err(), Error::Untrusted);
-        assert_eq!(&*diary_v2.open_item(&pkt2).unwrap(), b"after revoke");
+        let pkt2 = diary_v2.seal_item(s2.clone(), b"after revoke").unwrap();
+        assert_eq!(
+            diary_v1.open_item(&pkt2, &s2).unwrap_err(),
+            Error::Untrusted
+        );
+        assert_eq!(&*diary_v2.open_item(&pkt2, &s2).unwrap(), b"after revoke");
 
         // Server-at-rest wrapping binds actor + object + version
         let master = [0x99u8; 32];

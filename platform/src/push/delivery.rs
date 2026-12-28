@@ -108,16 +108,16 @@ pub(crate) async fn secure(
     request: Uuid,
     message: Option<i64>,
     invitee: Option<Uuid>,
-) -> Res<()> {
-    t.execute("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request,room,message)
+) -> Res<Vec<Uuid>> {
+    let rows = t.query("INSERT INTO push_notice(dream,digest,epoch,actor,sender,category,request,room,message)
  SELECT $1,p.digest,h.epoch,m.account,$2,'secure',$3,$4,$5 FROM secure_member m
  JOIN push_setting p ON p.dream=$1 AND p.actor=m.account AND p.category='secure'
  CROSS JOIN hotel_instance h WHERE m.room=$4 AND m.account<>$2
  AND ((m.admitted AND $5::bigint IS NOT NULL) OR (NOT m.admitted AND m.account=$6))
  AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
  AND (SELECT count(*) FROM push_notice n WHERE n.actor=m.account AND n.dream=$1 AND n.category='secure' AND n.created>now()-interval '1 hour')<p.frequency
- ON CONFLICT DO NOTHING",&[&app,&sender,&request,&room,&message,&invitee]).await?;
-    Ok(())
+ ON CONFLICT DO NOTHING RETURNING actor",&[&app,&sender,&request,&room,&message,&invitee]).await?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
 }
 async fn permits(t: &Transaction<'_>, user: Uuid, app: Uuid, cap: &str) -> Res<bool> {
     match control::allowed(t, user, Some(app), cap).await {
@@ -146,7 +146,7 @@ pub(super) async fn pending(
  JOIN grants_v2 sender_grant ON sender_grant.dream_id=n.dream AND sender_grant.traveler_id=n.sender AND sender_grant.cap='open'
  LEFT JOIN push_receipt r ON r.notice=n.id AND r.visit=$2
  WHERE n.actor=$1 AND NOT n.acknowledged AND n.expires>clock_timestamp() AND n.epoch=(SELECT epoch FROM hotel_instance)
- AND (CASE WHEN $3::uuid IS NOT NULL THEN n.id=$3 WHEN $4 THEN coalesce(r.attempts,0)<4 AND (r.notice IS NULL OR r.retry<=clock_timestamp()) ELSE NOT coalesce(r.delivered,false) END)
+ AND (CASE WHEN $3::uuid IS NOT NULL THEN n.id=$3 WHEN $4 THEN r.notice IS NULL OR (NOT r.delivered AND r.attempts<4 AND r.retry<=clock_timestamp()) ELSE NOT coalesce(r.delivered,false) END)
  AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
  AND EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=n.dream AND b.digest=n.digest AND b.revision=e.revision AND b.status='verified' AND b.published)
  AND ((n.room IS NULL AND (n.actor=n.sender OR EXISTS(SELECT 1 FROM app_member a WHERE a.dream=n.dream AND a.account=n.sender AND a.member=ANY(p.senders))))
@@ -239,15 +239,21 @@ pub(crate) async fn inbox(t: &Transaction<'_>, uid: Uuid, visit: Uuid, d: &Value
         }
         return Ok(item.clone());
     }
-    for item in &items {
-        t.execute(
-            "INSERT INTO push_receipt(visit,notice,delivered) VALUES($1,$2,true)
- ON CONFLICT(visit,notice) DO UPDATE SET delivered=true,retry=NULL",
-            &[&visit, &id(item, "id")?],
-        )
-        .await?;
+    let mut delivered = Vec::with_capacity(items.len());
+    for item in items {
+        let accepted = t
+            .execute(
+                "INSERT INTO push_receipt(visit,notice,delivered,retry) VALUES($1,$2,true,NULL)
+             ON CONFLICT(visit,notice) DO UPDATE SET delivered=true,retry=NULL
+             WHERE NOT push_receipt.delivered",
+                &[&visit, &id(&item, "id")?],
+            )
+            .await?;
+        if accepted == 1 {
+            delivered.push(item);
+        }
     }
-    Ok(json!({"items":items}))
+    Ok(json!({"items":delivered}))
 }
 
 #[cfg(test)]
@@ -258,8 +264,14 @@ mod tests {
     async fn watch_wake_never_loses_notification_between_subscribe_and_await() {
         let uid = Uuid::new_v4();
         let mut rx = subscribe(uid);
+        let second = subscribe(uid);
+        let other_uid = Uuid::new_v4();
+        let other = subscribe(other_uid);
+        assert_eq!((*rx.borrow(), *second.borrow(), *other.borrow()), (0, 0, 0));
         // Fire wake_user BEFORE rx.changed() is ever polled (would lose wakeup with Notify).
         wake_user(uid);
+        assert_eq!((*rx.borrow(), *second.borrow(), *other.borrow()), (1, 1, 0));
+        assert!(!other.has_changed().unwrap());
         tokio::time::timeout(Duration::from_millis(200), rx.changed())
             .await
             .expect("wake_user before await must not time out")
@@ -267,11 +279,14 @@ mod tests {
 
         // Fire wake_all before polling as well.
         wake_all();
+        assert_eq!((*rx.borrow(), *second.borrow(), *other.borrow()), (2, 2, 1));
         tokio::time::timeout(Duration::from_millis(200), rx.changed())
             .await
             .expect("wake_all before await must not time out")
             .expect("watch sender alive");
 
+        drop((second, other));
+        wake_user(other_uid);
         drop(rx);
         wake_user(uid);
         let pruned = USER_WAITERS

@@ -1,6 +1,7 @@
 package org.daydream.nativeapp;
 
 import android.app.Activity;
+import android.content.MutableContextWrapper;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -36,7 +37,8 @@ import javax.crypto.spec.GCMParameterSpec;
 public final class HotelActivity extends Activity {
     private static native String start(String root, String product, String receipt, long generation);
     private static native void stop(long generation);
-    private WebView browser;
+    private static native long windowSession(long generation, int port);
+    private HotelView browser;
     private FrameLayout browserHost;
     private LocationPermission location;
     private long activityGeneration;
@@ -243,16 +245,25 @@ public final class HotelActivity extends Activity {
     private static volatile HotelActivity owner;
     private volatile boolean foreground;
     // JNI only. The activation is never passed through the business WebView.
-    private static boolean openLogin(String url,int callback,boolean tunnel) {
+    private volatile long loginAttempt;
+    private static int loginRequest(long attempt) {
+        return 0x7000 | ((int) attempt & 0xfff);
+    }
+
+    private static boolean openLogin(String url,int callback,boolean tunnel,long attempt) {
         HotelActivity activity=owner;
         if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
             url==null||!LoginActivity.valid(Uri.parse(url))||callback<1024||callback>65535)return false;
         try{
-            activity.startActivity(new Intent(activity, LoginActivity.class)
+            activity.loginAttempt = attempt;
+            activity.startActivityForResult(new Intent(activity, LoginActivity.class)
                 .putExtra("target",url).putExtra("callback",callback)
-                .putExtra("tunnel",tunnel?callback:0));
+                .putExtra("tunnel",tunnel?callback:0), loginRequest(attempt));
             return true;
-        }catch(RuntimeException e){return false;}
+        } catch (RuntimeException unavailable) {
+            if (activity.loginAttempt == attempt) activity.loginAttempt = 0;
+            return false;
+        }
     }
     private static boolean openApproval(String url,String token,int tunnel) {
         HotelActivity activity=owner;
@@ -275,7 +286,7 @@ public final class HotelActivity extends Activity {
     private static final int LOCAL_CONSENT_REQUEST = 0x4448;
     private static final int LOCAL_PASSWORD_REQUEST = 0x4449;
     private static final int LOCAL_LOGIN_REQUEST = 0x444A;
-    private static final class PendingConsent {
+    static final class PendingConsent {
         final String requestId;
         final boolean privacy;
         final long until;
@@ -287,11 +298,13 @@ public final class HotelActivity extends Activity {
             this.until = until;
             this.result = new java.util.concurrent.atomic.AtomicInteger(privacy ? 0 : -1);
         }
-        void complete(int choice) {
+        synchronized void complete(int choice) {
+            if (done.getCount() == 0) return;
             result.set(choice);
             done.countDown();
         }
-        void cancel() {
+        synchronized void cancel() {
+            result.set(privacy ? 0 : -1);
             done.countDown();
         }
     }
@@ -322,6 +335,19 @@ public final class HotelActivity extends Activity {
         PendingPassword(String requestId, long until) {
             this.requestId = requestId;
             this.until = until;
+        }
+        // A late reply to a previous dialog must not cancel its successor.
+        // Missing IDs (including Android cancellation) cannot approve a prompt.
+        boolean receiveResult(String id, boolean approved, long now, byte[] secret) {
+            if (approved && requestId.equals(id) && now < until &&
+                    secret != null && secret.length > 0 && secret.length <= 1024) {
+                complete(secret);
+                return true;
+            }
+            if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
+            if (id != null && !requestId.equals(id)) return false;
+            cancel();
+            return true;
         }
         synchronized void complete(byte[] secret) {
             if (done.getCount() == 0) {
@@ -416,8 +442,10 @@ public final class HotelActivity extends Activity {
             Thread.currentThread().interrupt();
             return null;
         } finally {
-            if (activity.pendingPassword == pending) activity.pendingPassword = null;
             pending.cancel();
+            activity.runOnUiThread(() -> {
+                if (activity.pendingPassword == pending) activity.pendingPassword = null;
+            });
         }
     }
 
@@ -477,8 +505,10 @@ public final class HotelActivity extends Activity {
             Thread.currentThread().interrupt();
             return null;
         } finally {
-            if (activity.pendingLoginDecision == pending) activity.pendingLoginDecision = null;
             pending.cancel();
+            activity.runOnUiThread(() -> {
+                if (activity.pendingLoginDecision == pending) activity.pendingLoginDecision = null;
+            });
         }
     }
     private static int chooseForRead(String summary){return ask(summary,true);}
@@ -532,40 +562,52 @@ public final class HotelActivity extends Activity {
             Thread.currentThread().interrupt();
             return cancelled;
         } finally {
-            if (activity.pendingConsent == pending) activity.pendingConsent = null;
             pending.cancel();
+            activity.runOnUiThread(() -> {
+                if (activity.pendingConsent == pending) activity.pendingConsent = null;
+            });
         }
     }
     @Override
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (location != null && location.files.receive(requestCode, resultCode, data)) {
+            if (foreground) location.resumeFiles();
+            return;
+        }
+        long attempt = loginAttempt;
+        if (attempt != 0 && requestCode == loginRequest(attempt)) {
+            loginAttempt = 0;
+            if (resultCode != RESULT_OK && browser != null && !isFinishing() && !isDestroyed()) {
+                // Only a generation number crosses into the app. The authorization
+                // URL and all credential material stay inside the login process.
+                browser.evaluateJavascript("window.dispatchEvent(new CustomEvent('hotel-login-ended',"
+                    + "{detail:'" + Long.toUnsignedString(attempt) + "'}))", null);
+            }
+            return;
+        }
+        if (requestCode != LOCAL_PASSWORD_REQUEST && requestCode != LOCAL_LOGIN_REQUEST
+                && requestCode != LOCAL_CONSENT_REQUEST) return;
+        String returnedId = data == null ? null : data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID);
         if (requestCode == LOCAL_PASSWORD_REQUEST) {
             PendingPassword current = pendingPassword;
-            pendingPassword = null;
             byte[] secret = data != null ? data.getByteArrayExtra(LocalConsentActivity.EXTRA_PASSWORD) : null;
             if (data != null) data.removeExtra(LocalConsentActivity.EXTRA_PASSWORD);
             if (current == null) {
                 if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
-                return;
+            } else if (current.receiveResult(returnedId, resultCode == RESULT_OK,
+                    android.os.SystemClock.elapsedRealtime(), secret)) {
+                pendingPassword = null;
             }
-            if (resultCode == RESULT_OK && data != null &&
-                    current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
-                    android.os.SystemClock.elapsedRealtime() < current.until &&
-                    secret != null && secret.length > 0 && secret.length <= 1024) {
-                current.complete(secret);
-                return;
-            }
-            if (secret != null) java.util.Arrays.fill(secret, (byte) 0);
-            current.cancel();
             return;
         }
         if (requestCode == LOCAL_LOGIN_REQUEST) {
             PendingLoginDecision current = pendingLoginDecision;
+            if (current == null || (returnedId != null && !current.requestId.equals(returnedId))) return;
             pendingLoginDecision = null;
-            if (current == null) return;
             if (resultCode == RESULT_OK && data != null &&
-                    current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
+                    current.requestId.equals(returnedId) &&
                     android.os.SystemClock.elapsedRealtime() < current.until) {
                 String json = data.getStringExtra(LocalConsentActivity.EXTRA_DECISION_JSON);
                 if (json != null && !json.isEmpty() && json.length() <= 16384) {
@@ -576,12 +618,11 @@ public final class HotelActivity extends Activity {
             current.cancel();
             return;
         }
-        if (requestCode != LOCAL_CONSENT_REQUEST) return;
         PendingConsent current = pendingConsent;
+        if (current == null || (returnedId != null && !current.requestId.equals(returnedId))) return;
         pendingConsent = null;
-        if (current == null) return;
         if (resultCode == RESULT_OK && data != null &&
-                current.requestId.equals(data.getStringExtra(LocalConsentActivity.EXTRA_REQUEST_ID)) &&
+                current.requestId.equals(returnedId) &&
                 android.os.SystemClock.elapsedRealtime() < current.until) {
             int choice = data.getIntExtra(LocalConsentActivity.EXTRA_CHOICE, current.privacy ? 0 : -1);
             if (choice >= 0 && choice <= 3) {
@@ -594,9 +635,12 @@ public final class HotelActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         foreground = true;
+        pausedSession = -1;
+        if (location != null) location.resumeFiles();
     }
     @Override protected void onPause() {
         foreground = false;
+        sampleSession();
         super.onPause();
     }
     private NoticeGate.Launch launch;
@@ -607,20 +651,180 @@ public final class HotelActivity extends Activity {
     private TextView splashStatus;
     private boolean splashError;
 
+    // A live view moves only between two incarnations of this Activity. Do not
+    // place the page, any draft or a temporary acknowledgment in saved state.
+    private static final class HotelView extends WebView {
+        final MutableContextWrapper context;
+        final Uri origin;
+
+        HotelView(MutableContextWrapper context, Uri origin) {
+            super(context);
+            this.context = context;
+            this.origin = origin;
+            setSaveEnabled(false);
+        }
+
+        void detach(HotelActivity host) {
+            clearFocus();
+            onPause();
+            setWebChromeClient(null);
+            setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest request) {
+                    return true;
+                }
+            });
+            host.browserHost.removeView(this);
+            context.setBaseContext(host.getApplicationContext());
+        }
+    }
+
+    // Main thread only. Taking the page disarms the timeout and clears the
+    // retained object's reference. A refused or unclaimed page is released once.
+    static final class Handoff<T> implements Runnable {
+        final long generation, session, until;
+        private final java.util.function.Consumer<T> dispose;
+        private T page;
+
+        Handoff(long generation, long session, long until, T page, java.util.function.Consumer<T> dispose) {
+            this.generation = generation;
+            this.session = session;
+            this.until = until;
+            this.page = page;
+            this.dispose = dispose;
+        }
+
+        boolean eligible(long current, boolean vacant, long now) {
+            return page != null && vacant && now < until && isCurrentGeneration(generation, current);
+        }
+
+        T take(long current, boolean vacant, long actualSession, long now) {
+            if (!eligible(current, vacant, now) || session <= 0 || actualSession != session) {
+                run();
+                return null;
+            }
+            T live = page;
+            page = null;
+            return live;
+        }
+
+        @Override public void run() {
+            T old = page;
+            page = null;
+            if (old != null) dispose.accept(old);
+        }
+    }
+
+    private static final class RetainedWindow {
+        final android.os.Handler timer = new android.os.Handler(android.os.Looper.getMainLooper());
+        final NoticeGate.Launch launch;
+        final String notice;
+        final int port;
+        final Handoff<HotelView> handoff;
+
+        RetainedWindow(NoticeGate.Launch launch, long gen, long session, HotelView view) {
+            this.launch = launch;
+            notice = launch.approvedNotice();
+            port = view.origin.getPort();
+            handoff = new Handoff<>(gen, session, android.os.SystemClock.elapsedRealtime() + 2000, view,
+                    old -> releasePage(old, gen));
+        }
+
+        void discard() {
+            timer.removeCallbacksAndMessages(null);
+            handoff.run();
+        }
+    }
+
+    private RetainedWindow offered, claiming;
+    private long pausedSession = -1;
+
+    static long sample(long previous, long current) {
+        if (current == -1) return previous;
+        return previous == -1 || current == previous ? current : 0;
+    }
+
+    private void sampleSession() {
+        if (browser == null || owner != this || !"traveler".equals(BuildConfig.PRODUCT)) {
+            pausedSession = 0;
+            return;
+        }
+        pausedSession = sample(pausedSession, windowSession(activityGeneration, browser.origin.getPort()));
+    }
+
     @Override public Object onRetainNonConfigurationInstance() {
-        // Never serialize a temporary acknowledgment into Android's saved instance state.
-        return launch;
+        if (!isChangingConfigurations() || isFinishing()
+                || activeNotice != null || launch.approvedNotice() == null) return launch;
+        if (claiming != null && claiming.handoff.eligible(runtimeGeneration.get(), owner == null,
+                android.os.SystemClock.elapsedRealtime())) {
+            // A second configuration change interrupted a busy retry. Only
+            // cancel this Activity's callback, not the original timeout.
+            RetainedWindow pending = claiming;
+            pending.timer.removeCallbacksAndMessages(this);
+            claiming = null;
+            return pending;
+        }
+        if (owner != this || browser == null || !isCurrentGeneration(activityGeneration, runtimeGeneration.get())
+                || loginAttempt != 0 || pendingConsent != null || pendingLoginDecision != null
+                || pendingPassword != null) return launch;
+        sampleSession();
+        if (pausedSession <= 0 || !releasePrompts()) return launch;
+        try {
+            browser.detach(this);
+            RetainedWindow retained = new RetainedWindow(launch, activityGeneration, pausedSession, browser);
+            if (!retained.timer.postDelayed(retained.handoff, 2000)) return launch;
+            owner = null;
+            activityGeneration = 0;
+            browser = null;
+            browserHost = null;
+            return retained;
+        } catch (RuntimeException unavailable) {
+            return launch; // Normal onDestroy still owns and releases the page.
+        }
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
+        }
         DaydreamUi.applySystemBars(this, DaydreamUi.isNight(this));
         if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }
         Object previous = getLastNonConfigurationInstance();
-        launch = previous instanceof NoticeGate.Launch ? (NoticeGate.Launch)previous : new NoticeGate.Launch();
+        if (previous instanceof RetainedWindow retained) {
+            offered = retained;
+            launch = retained.launch;
+        } else {
+            launch = previous instanceof NoticeGate.Launch ? (NoticeGate.Launch)previous : new NoticeGate.Launch();
+        }
         activeNotice = NoticeGate.enter(this, launch, this::openHotel);
+        // Notice review or failure did not synchronously approve a continuation.
+        if (offered != null) {
+            offered.discard();
+            offered = null;
+        }
     }
+    private boolean backPending;
+
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() { navigateBack(); }
+
+    private void navigateBack() {
+        if (activeNotice != null && activeNotice.backToSummary()) return;
+        WebView current = browser;
+        if (current == null) {
+            finish();
+            return;
+        }
+        if (backPending || !activeHotel(current)) return;
+        backPending = true;
+        current.evaluateJavascript("window.dispatchEvent(new Event('hotel-back',{cancelable:true}))", result -> {
+            backPending = false;
+            if (activeHotel(current) && "true".equals(result)) moveTaskToBack(true);
+        });
+    }
+
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         boolean night = DaydreamUi.isNight(newConfig);
@@ -628,6 +832,7 @@ public final class HotelActivity extends Activity {
         if (activeNotice != null && !activeNotice.isComplete()) {
             activeNotice.refreshTheme(night);
         } else if (browser != null) {
+            browser.getSettings().setTextZoom(Math.round(100 * newConfig.fontScale));
             int bg = DaydreamUi.canvas(night);
             if (browserHost != null) {
                 browserHost.setBackgroundColor(bg);
@@ -715,6 +920,67 @@ public final class HotelActivity extends Activity {
     private void openHotel(String receipt) {
         activeNotice = null;
         System.loadLibrary("daydream_native");
+        if (offered != null) {
+            RetainedWindow previous = offered;
+            offered = null;
+            if (previous.notice != null && previous.notice.equals(launch.approvedNotice())) {
+                claiming = previous;
+                resumeWindow(receipt, 8);
+                return;
+            }
+            previous.discard();
+            if (owner != null || !isCurrentGeneration(previous.handoff.generation, runtimeGeneration.get())) {
+                finish();
+                return;
+            }
+        }
+        startHotel(receipt);
+    }
+
+    private void resumeWindow(String receipt, int retries) {
+        RetainedWindow previous = claiming;
+        if (previous == null) return;
+        Handoff<HotelView> ticket = previous.handoff;
+        if (isDestroyed() || isFinishing() || owner != null
+                || !isCurrentGeneration(ticket.generation, runtimeGeneration.get())) {
+            claiming = null;
+            previous.discard();
+            if (!isDestroyed() && !isFinishing()) finish();
+            return;
+        }
+        long session = windowSession(ticket.generation, previous.port);
+        if (session == -1 && retries > 0
+                && ticket.eligible(runtimeGeneration.get(), owner == null, android.os.SystemClock.elapsedRealtime())) {
+            if (retries == 8) showSplash();
+            if (previous.timer.postDelayed(() -> resumeWindow(receipt, retries - 1), this, 32)) return;
+        }
+        claiming = null;
+        previous.timer.removeCallbacksAndMessages(null);
+        HotelView page = ticket.take(runtimeGeneration.get(), owner == null, session,
+                android.os.SystemClock.elapsedRealtime());
+        if (page != null) {
+            try {
+                activityGeneration = ticket.generation;
+                owner = this;
+                SystemVerification.install(this, foreground);
+                page.context.setBaseContext(this);
+                browser = page;
+                mountBrowser();
+                page.onResume();
+                acceptShortcut(getIntent());
+                return;
+            } catch (RuntimeException unavailable) {
+                owner = null;
+                activityGeneration = 0;
+                releasePrompts();
+                clearContainer();
+                releasePage(page, ticket.generation);
+            }
+        }
+        startHotel(receipt);
+    }
+
+    private void startHotel(String receipt) {
         final long gen = runtimeGeneration.incrementAndGet();
         activityGeneration = gen;
         owner = this;
@@ -763,20 +1029,26 @@ public final class HotelActivity extends Activity {
     private boolean isDebugBuild() {
         return (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
     }
-    private void show(String url){
+    private void show(String url) {
+        if (isDebugBuild()) WebView.setWebContentsDebuggingEnabled(true);
+        Uri entry = Uri.parse(url);
+        Uri origin = new Uri.Builder().scheme(entry.getScheme()).encodedAuthority(entry.getEncodedAuthority()).build();
+        browser = new HotelView(new MutableContextWrapper(this), origin);
+        mountBrowser();
+        browser.loadUrl(url);
+    }
+
+    private void mountBrowser() {
         splashRoot = null;
         splashTitle = null;
         splashSpinner = null;
         splashStatus = null;
         boolean night = DaydreamUi.isNight(this);
-        Uri entry=Uri.parse(url);
+        Uri entry = browser.origin;
         SystemVerification.bind(this, entry.getPort());
-        if (isDebugBuild()) {
-            WebView.setWebContentsDebuggingEnabled(true);
-        }
-        browser=new WebView(this);
         browser.setBackgroundColor(DaydreamUi.canvas(night));
         WebSettings s=browser.getSettings();
+        s.setTextZoom(Math.round(100 * getResources().getConfiguration().fontScale));
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
         s.setJavaScriptEnabled(true);
@@ -788,6 +1060,9 @@ public final class HotelActivity extends Activity {
             browser.setWebChromeClient(location);
         }
         browser.setWebViewClient(new WebViewClient(){
+            @Override public void onPageStarted(WebView w, String target, android.graphics.Bitmap icon) {
+                if (location != null) location.files.cancel();
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req){
                 Uri u=req.getUrl();
                 if(entry.getScheme().equals(u.getScheme()) && entry.getAuthority().equals(u.getAuthority())) return false;
@@ -812,9 +1087,9 @@ public final class HotelActivity extends Activity {
         DaydreamUi.applySafeInsetsPadding(browserHost, true);
         setContentView(browserHost);
         DaydreamUi.applySystemBars(this, night);
-        browser.loadUrl(url);
     }
     @Override protected void onStop(){
+        sampleSession();
         CaptureConsent.pause(this);
         if (location != null) {
             location.cancel();
@@ -822,9 +1097,51 @@ public final class HotelActivity extends Activity {
         }
         super.onStop();
     }
-    @Override protected void onDestroy(){
+    // A platform callback can already be invalid after a window goes
+    // away. Always finish independent cleanup, never transfer on failure.
+    private static boolean release(Runnable action) {
+        try {
+            action.run();
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+    private boolean releasePrompts() {
         cancelPendingPrompts();
-        CaptureConsent.release(this);
+        boolean ok = release(() -> CaptureConsent.release(this));
+        if (location != null) {
+            ok &= release(location.files::cancel);
+            ok &= release(location::cancel);
+            location = null;
+        }
+        return ok;
+    }
+    private void clearContainer() {
+        if (browserHost != null) release(browserHost::removeAllViews);
+        browserHost = null;
+        browser = null;
+    }
+    private static void releasePage(HotelView page, long abandonedGeneration) {
+        try {
+            if (page != null) {
+                release(page::stopLoading);
+                release(page::destroy);
+            }
+        } finally {
+            if (abandonedGeneration > 0) {
+                // Never claimed. The native slot rejects superseded generations.
+                kernel.execute(() -> awaitBoundedShutdown(
+                        () -> stop(abandonedGeneration), null, STOP_TIMEOUT_MS));
+            }
+        }
+    }
+    @Override protected void onDestroy(){
+        if (claiming != null) {
+            claiming.discard();
+            claiming = null;
+        }
+        releasePrompts();
         if(owner==this) {
             final long stoppingGen = activityGeneration;
             owner=null;
@@ -835,9 +1152,9 @@ public final class HotelActivity extends Activity {
                     STOP_TIMEOUT_MS));
             }
         }
-        if(location!=null) location.cancel();
-        if(browserHost!=null){browserHost.removeAllViews();browserHost=null;}
-        if(browser!=null){browser.stopLoading();browser.destroy();}
+        HotelView old = browser;
+        clearContainer();
+        releasePage(old, 0);
         super.onDestroy();
     }
 }

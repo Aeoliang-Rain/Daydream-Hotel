@@ -37,6 +37,7 @@ fn allows_cached_custody_verification(op: &str) -> bool {
             | "reopen"
             | "mlsGenerateKeyPackage"
             | "mlsGenerateKeyPackages"
+            | "mlsRecoverScope"
             | "mlsCreateGroup"
             | "mlsPrepareAddMember"
             | "mlsPrepareRemoveMember"
@@ -80,6 +81,7 @@ impl VaultSessionCache {
         let entry = self.entry.take()?;
         if entry.label == label
             && entry.file_len == file_len
+            && modified.is_some()
             && entry.modified == modified
             && entry.last_used.elapsed() < Duration::from_secs(60)
         {
@@ -101,6 +103,16 @@ impl VaultSessionCache {
 }
 
 static PASSWORD_PROMPT_GATE: StdMutex<()> = StdMutex::new(());
+
+fn reserve_password_prompt(
+    gate: &StdMutex<()>,
+) -> Result<std::sync::MutexGuard<'_, ()>, CustodyError> {
+    match gate.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => Err(CustodyError::PromptBusy),
+        Err(std::sync::TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+    }
+}
 
 fn current_unix_secs() -> Safe<u64> {
     SystemTime::now()
@@ -155,8 +167,10 @@ type Safe<T> = Result<T, ()>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CustodyError {
     Unavailable,
+    RecoveryResourceLimit,
     PasswordLocked { retry_after_secs: u64 },
     PasswordCancelled,
+    PromptBusy,
 }
 
 impl From<()> for CustodyError {
@@ -168,6 +182,9 @@ impl From<()> for CustodyError {
 fn map_custody_error(err: CustodyError) -> (StatusCode, Json<Value>) {
     match err {
         CustodyError::Unavailable => fail(StatusCode::CONFLICT, "DEVICE_UNAVAILABLE"),
+        CustodyError::RecoveryResourceLimit => {
+            fail(StatusCode::CONFLICT, "RECOVERY_RESOURCE_LIMIT")
+        }
         CustodyError::PasswordLocked { retry_after_secs } => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({
@@ -175,6 +192,7 @@ fn map_custody_error(err: CustodyError) -> (StatusCode, Json<Value>) {
                 "retryAfterSecs": retry_after_secs
             })),
         ),
+        CustodyError::PromptBusy => fail(StatusCode::CONFLICT, "ALREADY_RUNNING"),
         CustodyError::PasswordCancelled => fail(StatusCode::CONFLICT, "PASSWORD_CANCELLED"),
     }
 }
@@ -800,6 +818,7 @@ where
             }
             Ok(PendingOutput::SecretBytes(unwrapped).into_value()?)
         }
+        Err(daydream_device::Error::ResourceLimit) => Err(CustodyError::RecoveryResourceLimit),
         Err(_) => {
             if !guards.contains_key(&key) && guards.len() >= MAX_GUARD_ENTRIES {
                 guards.retain(|_, g| g.consecutive_failures > 0 || g.locked_until_unix > now_unix);
@@ -875,9 +894,6 @@ where
     let (scope, _vault_scope_json, guard_scope_json) =
         parse_validated_password_scope(args, instance, user)?;
     let path = root.join(label);
-    let _prompt_serial = PASSWORD_PROMPT_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let summary = {
         let lock_file = OpenOptions::new()
             .create(true)
@@ -1033,6 +1049,7 @@ where
             let text = String::from_utf8(plain.to_vec()).map_err(|_| CustodyError::Unavailable)?;
             Ok(json!({ "text": text, "bytes": base64::engine::general_purpose::STANDARD.encode(&*plain) }))
         }
+        Err(daydream_device::Error::ResourceLimit) => Err(CustodyError::RecoveryResourceLimit),
         Err(_) => {
             if !guards.contains_key(&key) && guards.len() >= MAX_GUARD_ENTRIES {
                 guards.retain(|_, g| g.consecutive_failures > 0 || g.locked_until_unix > now_unix);
@@ -1055,6 +1072,7 @@ fn is_mls_or_password_op(op: &str) -> bool {
         op,
         "mlsGenerateKeyPackage"
             | "mlsGenerateKeyPackages"
+            | "mlsRecoverScope"
             | "mlsCreateGroup"
             | "mlsPrepareAddMember"
             | "mlsPrepareRemoveMember"
@@ -1159,6 +1177,20 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
             .ok_or(())
     };
     let gid = || string_arg("groupIdB64", 172);
+    if op.starts_with("mls")
+        && !matches!(
+            op,
+            "mlsRecoverScope"
+                | "mlsCreateGroup"
+                | "mlsJoinFromWelcome"
+                | "mlsGenerateKeyPackage"
+                | "mlsGenerateKeyPackages"
+        )
+    {
+        vault
+            .mls_require_dream(gid()?, string_arg("dream", 36)?)
+            .map_err(|_| ())?;
+    }
     let commit = || string_arg("commitB64", 349_528);
     let tree = || {
         args["treeHash"]
@@ -1180,7 +1212,10 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
                 .ok_or(())? as u32;
             parse_json(vault.mls_generate_key_packages(count))
         }
-        "mlsCreateGroup" => parse_json(vault.mls_create_group(gid()?)),
+        "mlsRecoverScope" => {
+            parse_json(vault.mls_recover_scope(gid()?, string_arg("dream", 36)?, epoch()?, tree()?))
+        }
+        "mlsCreateGroup" => parse_json(vault.mls_create_scoped(gid()?, string_arg("dream", 36)?)),
         "mlsPrepareAddMember" => {
             parse_json(vault.mls_prepare_add_member(gid()?, string_arg("packageB64", 87_384)?))
         }
@@ -1203,10 +1238,11 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
                 .map_err(|_| ())?;
             Ok(PendingOutput::Json(Value::Null))
         }
-        "mlsJoinFromWelcome" => parse_json(vault.mls_join_from_welcome(
+        "mlsJoinFromWelcome" => parse_json(vault.mls_join_scoped(
             string_arg("welcomeB64", 349_528)?,
             gid()?,
             epoch()?,
+            string_arg("dream", 36)?,
         )),
         "mlsProcessCommit" => parse_json(vault.mls_process_commit(gid()?, commit()?, tree()?)),
         "mlsEncryptApplication" => {
@@ -1286,6 +1322,31 @@ async fn read_account_snapshot(
     }
     parse(response).await
 }
+fn verify_custody_access(
+    c: &Connection,
+    h: &HeaderMap,
+    local_only: bool,
+    needs_export: bool,
+) -> Outcome<()> {
+    c.binding.verify(h)?;
+    if !c.binding.policy.keys {
+        return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
+    }
+    if needs_export
+        && !c
+            .choices
+            .allows_local_permission(login_policy::LoginPermission::KeyExport)
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+    }
+    if (c.disconnected && !(local_only && c.binding.can_disconnect()))
+        || (!local_only && c.session.is_none())
+    {
+        return Err(signed_out());
+    }
+    Ok(())
+}
+
 pub(super) async fn handle(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -1361,6 +1422,10 @@ pub(super) async fn handle(
         _ => false,
     };
 
+    let needs_export = matches!(
+        op,
+        "mlsExportSecret" | "passwordWrapKeyPrompt" | "passwordUnwrapKeyPrompt"
+    );
     // Snapshot routing/auth state under a brief lock and DROP `s.connection` before any
     // upstream HTTP `.await` or `spawn_blocking` DPAPI/disk I/O.
     let (
@@ -1376,26 +1441,7 @@ pub(super) async fn handle(
     ) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(signed_out)?;
-        c.binding.verify(&h)?;
-        if !c.binding.policy.keys {
-            return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
-        }
-        if matches!(
-            op,
-            "mlsExportSecret" | "passwordWrapKeyPrompt" | "passwordUnwrapKeyPrompt"
-        ) && !c
-            .choices
-            .allows_local_permission(login_policy::LoginPermission::KeyExport)
-        {
-            return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
-        }
-        if local_only {
-            if c.disconnected && !c.binding.can_disconnect() {
-                return Err(signed_out());
-            }
-        } else if c.disconnected {
-            return Err(signed_out());
-        }
+        verify_custody_access(c, &h, local_only, needs_export)?;
         let cookie = if local_only {
             c.session.clone().unwrap_or_default()
         } else {
@@ -1430,6 +1476,21 @@ pub(super) async fn handle(
         )
     };
 
+    // A new connection can have the same generation counter. Bind responses,
+    // cached identity and transport failures to this exact connection.
+    let same_connection = |c: &Connection| {
+        c.session_gen == session_gen
+            && c.binding.generation == context_gen
+            && Arc::ptr_eq(&c.custody_cache, &custody_vault)
+    };
+    let revalidate = |c: &Connection| {
+        check(&s, &h)?;
+        if !same_connection(c) {
+            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
+        }
+        verify_custody_access(c, &h, local_only, needs_export)
+    };
+
     let user = if let Some(owner) = cached_owner {
         let parsed = Uuid::parse_str(&owner).map_err(|_| upstream())?.to_string();
         if v["instance"] != instance || v["user"] != parsed {
@@ -1443,7 +1504,7 @@ pub(super) async fn handle(
                 if err.0 == StatusCode::UNAUTHORIZED {
                     let mut lock = s.connection.lock().await;
                     if let Some(c) = lock.as_mut()
-                        && c.session_gen == session_gen
+                        && same_connection(c)
                     {
                         c.verified_custody = None;
                         c.sync_keys.discard_all();
@@ -1470,10 +1531,10 @@ pub(super) async fn handle(
         // Commit verified custody identity only if session generation is still unchanged.
         let mut lock = s.connection.lock().await;
         let c = lock.as_mut().ok_or_else(signed_out)?;
-        if c.session_gen != session_gen || c.binding.generation != context_gen {
+        revalidate(c)?;
+        if c.binding.owner.as_deref() != Some(user.as_str()) {
             return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
         }
-        c.binding.verify(&h)?;
         c.verified_custody = Some(VerifiedCustody {
             instance: instance.clone(),
             owner: user.clone(),
@@ -1491,7 +1552,7 @@ pub(super) async fn handle(
                 if err.0 == StatusCode::UNAUTHORIZED {
                     let mut lock = s.connection.lock().await;
                     if let Some(c) = lock.as_mut()
-                        && c.session_gen == session_gen
+                        && same_connection(c)
                     {
                         c.verified_custody = None;
                         c.sync_keys.discard_all();
@@ -1516,6 +1577,7 @@ pub(super) async fn handle(
     if prompted_password {
         let result = tokio::task::spawn_blocking(move || {
             let label = namespace(&entry, &instance, &user)?;
+            let prompt = reserve_password_prompt(&PASSWORD_PROMPT_GATE)?;
             perform_prompted_password_op_with_clock(
                 &directory()?,
                 &label,
@@ -1524,7 +1586,9 @@ pub(super) async fn handle(
                 &v,
                 current_unix_secs,
                 &crypt,
-                |summary, create| {
+                move |summary, create| {
+                    // Release the UI slot before post-prompt file I/O.
+                    let _prompt = prompt;
                     if create {
                         crate::choices::prompt_password_create(summary)
                     } else {
@@ -1534,15 +1598,9 @@ pub(super) async fn handle(
             )
         })
         .await;
-        // Re-check session generation after blocking modal returns.
         {
             let lock = s.connection.lock().await;
-            let Some(c) = lock.as_ref() else {
-                return Err(signed_out());
-            };
-            if c.session_gen != session_gen || c.binding.generation != context_gen {
-                return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
-            }
+            revalidate(lock.as_ref().ok_or_else(signed_out)?)?;
         }
         return result
             .unwrap_or(Err(CustodyError::Unavailable))
@@ -1552,7 +1610,7 @@ pub(super) async fn handle(
 
     // Serialize per-connection vault access via the dedicated `custody_vault` mutex (never
     // holding `s.connection` across `spawn_blocking` DPAPI/disk I/O).
-    let mut cache_guard = custody_vault.lock_owned().await;
+    let mut cache_guard = custody_vault.clone().lock_owned().await;
     let result = tokio::task::spawn_blocking(move || {
         let label = namespace(&entry, &instance, &user)?;
         let now_unix = current_unix_secs().map_err(|_| CustodyError::Unavailable)?;
@@ -1568,16 +1626,9 @@ pub(super) async fn handle(
         )
     })
     .await;
-    // Re-check session generation after blocking vault I/O returns so an in-flight
-    // decrypt/sign cannot return output after a concurrent logout or account switch.
     {
         let lock = s.connection.lock().await;
-        let Some(c) = lock.as_ref() else {
-            return Err(signed_out());
-        };
-        if c.session_gen != session_gen || c.binding.generation != context_gen {
-            return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
-        }
+        revalidate(lock.as_ref().ok_or_else(signed_out)?)?;
     }
     result
         .unwrap_or(Err(CustodyError::Unavailable))
@@ -1709,7 +1760,7 @@ mod tests {
             alice_call(json!({
                 "op": "mlsCreateGroup",
                 "generation": alice_gen,
-                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+                "args": {"deviceId": bob_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
             }))
             .is_err()
         );
@@ -1718,14 +1769,23 @@ mod tests {
         let g0 = alice_call(json!({
             "op": "mlsCreateGroup",
             "generation": alice_gen,
-            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
         }))
         .unwrap();
         assert_eq!(g0["epoch"], 0);
+        for other in [Value::Null, json!("22222222-2222-4222-8222-222222222222")] {
+            assert!(
+                alice_call(json!({
+                    "op": "mlsGroupSummary", "generation": alice_gen,
+                    "args": {"deviceId": alice_gen, "dream": other, "groupIdB64": gid}
+                }))
+                .is_err()
+            );
+        }
         let summary0 = alice_call(json!({
             "op": "mlsGroupSummary",
             "generation": alice_gen,
-            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
         }))
         .unwrap();
         assert_eq!(summary0["treeHashHex"], g0["treeHashHex"]);
@@ -1740,7 +1800,7 @@ mod tests {
         let add_bob = alice_call(json!({
             "op": "mlsPrepareAddMember",
             "generation": alice_gen,
-            "args": {"deviceId": alice_gen, "groupIdB64": gid, "packageB64": kp_bob["packageB64"]}
+            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid, "packageB64": kp_bob["packageB64"]}
         }))
         .unwrap();
         let g1 = alice_call(json!({
@@ -1748,7 +1808,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "commitB64": add_bob["commitB64"],
                 "epoch": 1,
                 "treeHash": add_bob["nextTreeHashHex"]
@@ -1763,7 +1823,7 @@ mod tests {
             "generation": bob_gen,
             "args": {
                 "deviceId": bob_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "welcomeB64": add_bob["welcomeB64"],
                 "epoch": 1
             }
@@ -1777,7 +1837,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "plaintext": b"hello native mls".to_vec(),
                 "aad": b"room-aad".to_vec()
             }
@@ -1788,7 +1848,7 @@ mod tests {
             "generation": bob_gen,
             "args": {
                 "deviceId": bob_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "ciphertextB64": ct
             }
         }))
@@ -1802,7 +1862,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "label": b"sync-key".to_vec(),
                 "context": b"ctx-1".to_vec(),
                 "len": 32
@@ -1814,7 +1874,7 @@ mod tests {
             "generation": bob_gen,
             "args": {
                 "deviceId": bob_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "labelB64": STANDARD.encode(b"sync-key"),
                 "contextB64": STANDARD.encode(b"ctx-1"),
                 "len": 32
@@ -1828,7 +1888,7 @@ mod tests {
         let pending_upd = bob_call(json!({
             "op": "mlsPrepareSelfUpdate",
             "generation": bob_gen,
-            "args": {"deviceId": bob_gen, "groupIdB64": gid}
+            "args": {"deviceId": bob_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
         }))
         .unwrap();
         assert!(
@@ -1837,7 +1897,7 @@ mod tests {
                 "generation": bob_gen,
                 "args": {
                     "deviceId": bob_gen,
-                    "groupIdB64": gid,
+                    "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                     "commitB64": pending_upd["commitB64"]
                 }
             }))
@@ -1847,7 +1907,7 @@ mod tests {
         let alice_upd = alice_call(json!({
             "op": "mlsPrepareSelfUpdate",
             "generation": alice_gen,
-            "args": {"deviceId": alice_gen, "groupIdB64": gid}
+            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
         }))
         .unwrap();
         let g2 = alice_call(json!({
@@ -1855,7 +1915,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "commitB64": alice_upd["commitB64"],
                 "epoch": 2,
                 "treeHash": alice_upd["nextTreeHashHex"]
@@ -1867,7 +1927,7 @@ mod tests {
             "generation": bob_gen,
             "args": {
                 "deviceId": bob_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "commitB64": alice_upd["commitB64"],
                 "treeHash": g2["treeHashHex"]
             }
@@ -1880,7 +1940,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "target": {
                     "instanceId": instance,
                     "userId": bob_user,
@@ -1894,7 +1954,7 @@ mod tests {
             "generation": alice_gen,
             "args": {
                 "deviceId": alice_gen,
-                "groupIdB64": gid,
+                "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid,
                 "commitB64": rm_bob["commitB64"],
                 "epoch": 3,
                 "treeHash": rm_bob["nextTreeHashHex"]
@@ -1906,7 +1966,7 @@ mod tests {
             bob_call(json!({
                 "op": "mlsLeaveLocal",
                 "generation": bob_gen,
-                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+                "args": {"deviceId": bob_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
             }))
             .unwrap()
             .is_null()
@@ -1915,7 +1975,7 @@ mod tests {
             bob_call(json!({
                 "op": "mlsGroupSummary",
                 "generation": bob_gen,
-                "args": {"deviceId": bob_gen, "groupIdB64": gid}
+                "args": {"deviceId": bob_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid}
             }))
             .is_err()
         );
@@ -2144,6 +2204,15 @@ mod tests {
                 }
             })
         };
+
+        // A work budget refusal cannot consume a password attempt.
+        let mut unsupported = unwrap_req(b"correct-secret-passphrase");
+        unsupported["args"]["wrapped"]["mCostKib"] = json!(524289);
+        let exhausted = call_at(1000, unsupported).unwrap_err();
+        assert_eq!(exhausted, CustodyError::RecoveryResourceLimit);
+        let (status, Json(reply)) = map_custody_error(exhausted);
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(reply["error"], "RECOVERY_RESOURCE_LIMIT");
 
         // 3 consecutive wrong passwords trigger 5s persistent lockout.
         for t in [1000u64, 1001, 1002] {
@@ -2520,6 +2589,10 @@ mod tests {
                 .set_local_permission(LoginPermission::KeyExport, true)
                 .unwrap();
             c.choices.apply_unified_policy(policy);
+            assert!(verify_custody_access(c, &h, false, true).is_ok());
+            c.disconnected = true;
+            assert!(verify_custody_access(c, &h, false, true).is_err());
+            c.disconnected = false;
         }
         let err = handle(State(host.clone()), h.clone(), Json(req.clone()))
             .await
@@ -2531,12 +2604,71 @@ mod tests {
             let mut guard = host.connection.lock().await;
             let c = guard.as_mut().unwrap();
             assert!(c.choices.close("keyExport"));
+            // Revalidate the previously allowed operation before returning a result.
+            let err = verify_custody_access(c, &h, false, true).unwrap_err();
+            assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+            assert!(verify_custody_access(c, &h, false, false).is_ok());
             assert!(!c.choices.allows_local_permission(LoginPermission::KeyExport));
             assert!(c.choices.allows_local_permission(LoginPermission::Notifications));
         }
         let err = handle(State(host), h, Json(req)).await.unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+    }
+
+    #[test]
+    fn duplicate_password_prompt_is_busy_until_cancellation() {
+        let gate = StdMutex::new(());
+        let first = reserve_password_prompt(&gate).unwrap();
+        let busy = reserve_password_prompt(&gate).unwrap_err();
+        assert_eq!(busy, CustodyError::PromptBusy);
+        assert_eq!(map_custody_error(busy).1.0["error"], "ALREADY_RUNNING");
+        drop(first);
+        assert!(reserve_password_prompt(&gate).is_ok());
+    }
+
+    #[test]
+    fn vault_reopens_same_identity_after_transient_storage_contention() {
+        let root = std::env::temp_dir().join(format!("ddh-vault-resume-{}", Uuid::new_v4()));
+        let instance = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        let label = tag("stable", "https://example.invalid", &instance, &user);
+        let mut cache = VaultSessionCache::default();
+        let mut open = |op: &str| {
+            local_at_cached(
+                &root,
+                &label,
+                &instance,
+                &user,
+                &json!({"op": op}),
+                1000,
+                crypt,
+                Some(&mut cache),
+            )
+        };
+        let created = open("create").unwrap();
+        let busy = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.join(&label).with_extension("lock"))
+            .unwrap();
+        busy.try_lock().unwrap();
+        assert_eq!(open("status").unwrap_err(), CustodyError::Unavailable);
+        drop(busy);
+        assert_eq!(open("status").unwrap(), created);
+        cache.clear();
+        let reopened = local_at(
+            &root,
+            &label,
+            &instance,
+            &user,
+            &json!({"op": "status"}),
+            1001,
+            crypt,
+        )
+        .unwrap();
+        assert_eq!(reopened, created);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2621,7 +2753,7 @@ mod tests {
             &label,
             &instance,
             &user,
-            &json!({"op":"mlsCreateGroup","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid}}),
+            &json!({"op":"mlsCreateGroup","generation":generation,"args":{"deviceId":generation,"dream":"11111111-1111-4111-8111-111111111111", "groupIdB64":gid}}),
             1002,
             counting_seal,
         )
@@ -2632,7 +2764,7 @@ mod tests {
             &label,
             &instance,
             &user,
-            &json!({"op":"mlsGroupSummary","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid}}),
+            &json!({"op":"mlsGroupSummary","generation":generation,"args":{"deviceId":generation,"dream":"11111111-1111-4111-8111-111111111111", "groupIdB64":gid}}),
             1003,
             counting_seal,
         )
@@ -2643,7 +2775,7 @@ mod tests {
             &label,
             &instance,
             &user,
-            &json!({"op":"mlsExportSecret","generation":generation,"args":{"deviceId":generation,"groupIdB64":gid,"label":[1,2,3],"len":32}}),
+            &json!({"op":"mlsExportSecret","generation":generation,"args":{"deviceId":generation,"dream":"11111111-1111-4111-8111-111111111111", "groupIdB64":gid,"label":[1,2,3],"len":32}}),
             1004,
             counting_seal,
         )

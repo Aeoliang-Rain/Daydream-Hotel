@@ -46,6 +46,7 @@ final class NoticeGate {
     static final class Launch {
         private String key, receipt;
         private boolean once, full;
+        String approvedNotice() { return receipt == null ? null : key; }
     }
 
     private final Launch launch;
@@ -178,6 +179,12 @@ final class NoticeGate {
 
     boolean isComplete() {
         return complete;
+    }
+
+    boolean backToSummary() {
+        if (complete || !launch.full) return false;
+        display(false);
+        return true;
     }
 
     void refreshTheme(boolean nextNight) {

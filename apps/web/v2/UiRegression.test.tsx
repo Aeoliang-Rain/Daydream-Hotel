@@ -144,7 +144,9 @@ describe("Web UI, Performance & Requirement regressions", () => {
       render(
         <LoginMethods policy={null} available={["external"]} onChange={vi.fn()} reset={vi.fn()} />,
       );
-      expect(screen.getByText(/此酒店尚未完成条款初始化，请联系管理员/)).toBeTruthy();
+      expect(screen.getByText("酒店暂未开放")).toBeTruthy();
+      expect(screen.getAllByText(/发布酒店使用条款/)).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "重新连接" })).toBeTruthy();
       expect(screen.queryByRole("button", { name: "外部认证" })).toBeNull();
     } finally {
       import.meta.env.VITE_PRODUCT = prevProduct;
@@ -308,6 +310,11 @@ describe("Web UI, Performance & Requirement regressions", () => {
       expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(greeting);
       const proceed = screen.getByRole("button", { name: "我已知悉，继续" });
       expect(proceed.className).toContain("fui-Button");
+      expect(screen.getByText(/向下阅读，末尾可选择继续或退出/)).toBeTruthy();
+      expect(
+        (screen.getByRole("checkbox", { name: "仅本次知悉，不保存记录" }) as HTMLInputElement)
+          .checked,
+      ).toBe(false);
       expect(screen.getByRole("button", { name: "阅读完整声明及隐私说明" })).toBeTruthy();
       expect(screen.getByRole("button", { name: "保存全文" })).toBeTruthy();
       cleanup();
@@ -318,79 +325,163 @@ describe("Web UI, Performance & Requirement regressions", () => {
     expect(screen.getByRole("option", { name: "个人" })).toBeTruthy();
   });
 
-  it("StoragePanel renders Chinese labels for verifyPointQueued and cancelVerifyPoint (REQ-05)", async () => {
-    rpcMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "fileStorage") {
-        return {
-          thresholds: null,
-          reclamation: {
-            redundancy: 0,
-            quarantined: 0,
-            reserved: 0,
-            pending: 0,
-            problems: 0,
-            recent: [],
-          },
-          backend: "local",
-          available: true,
-          free: 10_000_000,
-          reserve: 0,
-          warning: 2_000_000,
-          total: 20_000_000,
-          sampled: 0,
-          files: 0,
-          logical: 0,
-          physical: 0,
-          thumbnails: 0,
-          groups: [],
-          places: 0,
-          references: 0,
-          reclaimable: 0,
-          target: null,
-          previewCache: { bytes: 0, entries: 0, maxBytes: 1024, hits: 0 },
-          metrics: {
-            database: 0,
-            bytes: 0,
-            metadata: 0,
-            historical: 0,
-            staged: 0,
-            audit: 0,
-            source: 0,
-            packages: 0,
-            current: 0,
-            pressure: null,
-            recent: [
-              { at: "2026-12-22T00:00:00Z", actor: null, action: "verifyPointQueued", detail: {} },
-              { at: "2026-12-22T00:01:00Z", actor: null, action: "cancelVerifyPoint", detail: {} },
-            ],
-            trend: [],
-          },
-          tables: null,
-        };
-      }
-      if (cmd === "sdkPolicy") {
-        return {
-          revision: 1,
-          self: baseAccount.id,
-          modes: [],
-          access: [],
-          people: [],
-          dreams: [],
-          policies: [],
-          memberships: [],
-          quotas: [],
-          audit: [],
-          management: { policy: true, quota: true, owner: true },
-        };
-      }
-      throw Error(`unexpected ${cmd}`);
-    });
-    render(<StoragePanel />);
-    await waitFor(() => {
-      expect(screen.getByText(/入队恢复点校验/)).toBeTruthy();
-      expect(screen.getByText(/取消恢复点校验/)).toBeTruthy();
-    });
-  });
+  it.each([
+    { size: null, hour: null, expected: "暂无采样" },
+    { size: 0, hour: null, expected: "0 B" },
+    { size: 2048, hour: "2026-12-22T01:00:00Z", expected: "2 KiB" },
+  ])(
+    "StoragePanel keeps audit details accessible with database size $size (REQ-05)",
+    async ({ size, hour, expected }) => {
+      rpcMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "fileStorage") {
+          return {
+            thresholds: null,
+            reclamation: {
+              redundancy: 0,
+              quarantined: 0,
+              reserved: 0,
+              pending: 0,
+              problems: 0,
+              recent: [],
+            },
+            backend: "local",
+            available: true,
+            free: 10_000_000,
+            reserve: 0,
+            warning: 2_000_000,
+            total: 20_000_000,
+            sampled: 0,
+            files: 0,
+            logical: 0,
+            physical: 0,
+            thumbnails: 0,
+            groups: [],
+            places: 0,
+            references: 0,
+            reclaimable: 0,
+            target: null,
+            previewCache: { bytes: 0, entries: 0, maxBytes: 1024, hits: 0 },
+            metrics: {
+              database: 0,
+              bytes: size,
+              databaseHour: hour,
+              metadata: 0,
+              historical: 0,
+              staged: 0,
+              audit: 0,
+              source: 0,
+              packages: 0,
+              current: 0,
+              pressure: null,
+              recent: [
+                {
+                  at: "2026-12-22T00:00:00Z",
+                  actor: null,
+                  action: "verifyPointQueued",
+                  detail: {
+                    point: "point-a",
+                    jobId: "job-1",
+                    status: "queued",
+                    valid: false,
+                    checked: 0,
+                    repairs: 0,
+                  },
+                },
+                {
+                  at: "2026-12-22T00:01:00Z",
+                  actor: "operator",
+                  action: "cancelVerifyPoint",
+                  detail: {
+                    point: "point-a",
+                    jobId: "job-1",
+                    status: "cancelled",
+                    valid: false,
+                    checked: 9,
+                    repairs: 0,
+                  },
+                },
+                {
+                  at: "2026-12-22T00:02:00Z",
+                  actor: null,
+                  action: "verifyPoint",
+                  detail: {
+                    point: "point-a",
+                    jobId: "job-2",
+                    valid: true,
+                    checked: 15,
+                    repairs: 2,
+                  },
+                },
+                {
+                  at: "2026-12-22T00:03:00Z",
+                  actor: null,
+                  action: "verifyPoint",
+                  detail: { point: "legacy", valid: false, problem: "CHECK_FAILED", repairs: 0 },
+                },
+                {
+                  at: "2026-12-22T00:04:00Z",
+                  actor: null,
+                  action: "verifyPoint",
+                  detail: { point: "unknown" },
+                },
+                {
+                  at: "2026-12-22T00:05:00Z",
+                  actor: null,
+                  action: "checkpoint",
+                  detail: { point: "other", jobId: "unrelated", valid: true, checked: 1 },
+                },
+              ],
+              trend: [],
+            },
+            tables: null,
+          };
+        }
+        if (cmd === "sdkPolicy") {
+          return {
+            revision: 1,
+            self: baseAccount.id,
+            modes: [],
+            access: [],
+            people: [],
+            dreams: [],
+            policies: [],
+            memberships: [],
+            quotas: [],
+            audit: [],
+            management: { policy: true, quota: true, owner: true },
+          };
+        }
+        throw Error(`unexpected ${cmd}`);
+      });
+      render(<StoragePanel />);
+      const queued = (await screen.findByText("入队恢复点校验")).closest(".panel")?.textContent;
+      const database = screen.getByText("业务数据库").closest(".panel");
+      expect(database?.querySelector("h3")?.textContent).toBe(expected);
+      expect(database?.textContent?.includes("每小时采样")).toBe(hour !== null);
+      expect(rpcMock.mock.calls.find(([c]) => c === "fileStorage")?.[1]).toMatchObject({
+        includeTables: false,
+        allowPendingDatabaseSize: true,
+      });
+      expect(queued).toContain(
+        "恢复点 point-a · 任务号 job-1 · 已入队 · 已核对 0 项 · 已修复 0 项",
+      );
+      expect(queued).not.toMatch(/系统|校验未通过|校验通过/);
+      const cancelled = screen.getByText("取消恢复点校验").closest(".panel")?.textContent;
+      expect(cancelled).toContain("operator");
+      expect(cancelled).toContain("任务号 job-1 · 已取消 · 已核对 9 项 · 已修复 0 项");
+      expect(cancelled).not.toMatch(/校验未通过|校验通过/);
+      expect(screen.getByText(/任务号 job-2/).textContent).toContain(
+        "校验通过 · 已核对 15 项 · 已修复 2 项",
+      );
+      expect(screen.getByText(/恢复点 legacy/).textContent).toBe(
+        "恢复点 legacy · 校验未通过 · 已修复 0 项 · CHECK_FAILED",
+      );
+      expect(screen.getByText("恢复点 unknown")).toBeTruthy();
+      const other = screen.getByText("新建保护点").closest(".panel")?.textContent;
+      expect(other).toContain("other");
+      expect(other).not.toMatch(/任务号|校验通过|已核对/);
+    },
+  );
 
   it("RecoveryPanel hydrates activeVerifyJobs from checkpointStatus on mount (REQ-10)", async () => {
     const pointId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

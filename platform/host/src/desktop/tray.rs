@@ -126,6 +126,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             return LRESULT(0);
         }
+        WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => super::theme_changed(),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ if msg != 0 && msg == RESTART.get() => {
             // SAFETY: structure is copied by value and owned by this thread.

@@ -1,5 +1,5 @@
 import { Button, Field, Input, Select, Spinner } from "@fluentui/react-components";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useDecision } from "./Decision";
 import { bytes } from "./byteSize";
 import { rpc } from "./connection";
@@ -19,7 +19,7 @@ type Health = {
   activeVerifyJobs?: VerifyReply[];
 };
 type Point = {
-  automatic: boolean;
+  automatic?: boolean;
   id: string;
   captured: string | null;
   locked: boolean | null;
@@ -30,6 +30,16 @@ type Point = {
   guard?: boolean;
   problem: string | null;
 };
+
+// The server omits provenance for delegated views. A retention tier or a lock
+// never identifies who created a point, and an absent directory has no slot.
+function pointSource(point: Point) {
+  if (point.guard) return "回档前保护";
+  if (!point.captured || typeof point.automatic !== "boolean") return "来源未记录";
+  return point.automatic ? "自动备份" : "手动保护点";
+}
+
+const retentionTiers = ["小时档", "日档", "七日档", "三十日档", "年度档"];
 
 type Conflict = {
   id: string;
@@ -335,6 +345,38 @@ export function History({
   const [nonce, refresh] = useState(0);
   const [failed, fail] = useState(false);
   const [verifyJob, setVerifyJob] = useState<VerifyReply>();
+  const tracking = useRef<VerifyReply | undefined>(undefined);
+  // A start request can reach the hotel even if its reply is lost. Keep the
+  // requested point until we can bind it to the server's job id.
+  const unconfirmed = useRef<string | undefined>(undefined);
+  const [verificationPoint, showPoint] = useState("");
+  const [verification, report] = useState("");
+  const revision = useRef(0);
+  const acceptJob = useCallback((job: VerifyReply) => {
+    if (!job.jobId || !job.point) throw Error("VERIFY_STATUS_MISSING");
+    const running = job.status === "queued" || job.status === "running";
+    const complete =
+      job.status === "completed" || job.status === "failed" || job.status === "cancelled";
+    if ((!running && !complete) || job.pending !== running) throw Error("VERIFY_STATUS_UNKNOWN");
+    revision.current++;
+    unconfirmed.current = undefined;
+    showPoint(job.point);
+    tracking.current = running ? job : undefined;
+    setVerifyJob(tracking.current);
+    if (running) {
+      report(`正在校验恢复点（已核对 ${job.checked ?? 0} 项，已修复 ${job.repairs} 项）…`);
+    } else {
+      report(
+        job.status === "cancelled"
+          ? "已取消恢复点校验。"
+          : job.status === "completed" && job.valid === true
+            ? `恢复点校验通过，已修复 ${job.repairs} 项。`
+            : "校验未通过。请核对存储连接并使用独立备份修复。",
+      );
+      refresh((n) => n + 1);
+    }
+    return running;
+  }, []);
   const [review, set] = useState<{ at: Point; value: Review }>();
   const { ask, dialog } = useDecision();
   const heading = useRef<HTMLHeadingElement>(null);
@@ -344,6 +386,8 @@ export function History({
   const invalid = (scope !== "hotel" && !valid(target)) || !!(from && to && from >= to);
   const reload = () => refresh((n) => n + 1);
   useEffect(() => {
+    // A manual refresh restarts status checks after the transient retry limit.
+    void nonce;
     if (!verifyJob?.pending || !verifyJob.jobId) return;
     const jobId = verifyJob.jobId;
     let failures = 0;
@@ -351,40 +395,29 @@ export function History({
       async (signal) => {
         try {
           const next = await rpc<VerifyReply>("verifyPointStatus", { jobId }, signal);
+          if (signal.aborted) return false;
+          if (tracking.current?.jobId !== jobId) return false;
+          if (next.jobId !== jobId || next.point !== tracking.current.point)
+            throw Error("VERIFY_STATUS_MISMATCH");
+          if (!acceptJob(next)) return false;
           failures = 0;
-          if (signal.aborted) return false;
-          if (next.pending) {
-            setVerifyJob(next);
-            tell(`正在校验恢复点（已核对 ${next.checked ?? 0} 项，已修复 ${next.repairs} 项）…`);
-          } else {
-            setVerifyJob(undefined);
-            tell(
-              next.status === "cancelled"
-                ? "已取消恢复点校验。"
-                : next.valid
-                  ? `恢复点校验通过，已修复 ${next.repairs} 项。`
-                  : "校验未通过。请核对存储连接并使用独立备份修复。",
-            );
-            refresh((n) => n + 1);
-            return false;
-          }
         } catch {
-          if (signal.aborted) return false;
+          if (signal.aborted || tracking.current?.jobId !== jobId) return false;
           failures += 1;
           if (failures >= 5) {
-            setVerifyJob(undefined);
-            tell("暂无法查询校验任务状态，请稍后刷新恢复点核对。");
+            report("暂时无法确认校验结果，请刷新恢复点继续查询。");
             return false;
           }
-          tell(`查询校验进度波动（重试 ${failures}/5），任务仍在后台运行…`);
+          report(`暂时无法确认校验进度（重试 ${failures}/5）…`);
         }
       },
       { intervalMs: 2000, immediate: false },
     );
     return () => poller.stop();
-  }, [verifyJob?.pending, verifyJob?.jobId]);
+  }, [verifyJob?.pending, verifyJob?.jobId, acceptJob, nonce]);
   useEffect(() => {
     const stop = new AbortController();
+    const initial = revision.current;
     list(undefined);
     if (nonce > 0) setStatus(undefined);
     fail(false);
@@ -402,20 +435,26 @@ export function History({
           if (!stop.signal.aborted) {
             list(p);
             setStatus(h);
-            const active = h?.activeVerifyJobs?.find((j) => j.pending && j.jobId);
-            if (active) {
-              setVerifyJob((prev) => prev ?? active);
-              tell(
-                `正在校验恢复点（已核对 ${active.checked ?? 0} 项，已修复 ${active.repairs} 项）…`,
-              );
-            }
+            if (initial !== revision.current) return;
+            const known = tracking.current;
+            const point = unconfirmed.current;
+            const jobs = h?.activeVerifyJobs?.filter((j) => j.pending && j.jobId && j.point) ?? [];
+            const active = known
+              ? jobs.find((j) => j.jobId === known.jobId && j.point === known.point)
+              : point
+                ? jobs.find((j) => j.point === point)
+                : initial === 0 && jobs.length === 1
+                  ? jobs[0]
+                  : undefined;
+            if (active) acceptJob(active);
+            else if (point) report("尚未确认校验结果。请刷新恢复点或核对审计记录后再试。");
           }
         })
         .catch(() => {
           if (!stop.signal.aborted) fail(true);
         });
     return () => stop.abort();
-  }, [dream, app, person, invalid, from, to, nonce]);
+  }, [dream, app, person, invalid, from, to, nonce, acceptJob]);
   const action = (fn: () => Promise<void>) => {
     if (busy) return;
     wait(true);
@@ -427,8 +466,10 @@ export function History({
       }
     });
   };
+  const jobAt = (point: string) =>
+    health?.activeVerifyJobs?.find((job) => job.pending && job.jobId && job.point === point);
   const label = (p: Point) =>
-    `${scope === "hotel" ? "全酒店" : scope === "dream" ? `梦境 ${target}` : `旅者 ${target}`} · ${p.captured ? date(p.captured) : p.id}`;
+    `${scope === "hotel" ? "全酒店" : scope === "dream" ? `梦境 ${target}` : `旅者 ${target}`} · ${pointSource(p)} · ${p.captured ? date(p.captured) : p.id}`;
   const data = (p: Point) => ({ scope, dream: app, traveler: person, point: p.id });
   const close = () => {
     set(undefined);
@@ -470,6 +511,12 @@ export function History({
       </h2>
       {dialog}
       <output>{notice}</output>
+      {verification && (
+        <output aria-live="polite">
+          <span>{verification}</span>
+          <small> 恢复点编号 {verificationPoint}</small>
+        </output>
+      )}
       {review ? (
         <Resolve
           busy={busy}
@@ -603,13 +650,12 @@ export function History({
                 <div className="panel row" key={p.id}>
                   <div>
                     <strong>
-                      {p.captured ? date(p.captured) : "恢复点目录缺失"} ·{" "}
-                      {p.guard
-                        ? "回档前保护"
-                        : p.tier !== undefined
-                          ? ["小时档", "日档", "七日档", "三十日档", "年度档"][p.tier]
-                          : "待核对"}
+                      {p.captured ? date(p.captured) : "恢复点目录缺失"} · {pointSource(p)}
                     </strong>
+                    <p>
+                      保留分档 · {p.tier != null ? (retentionTiers[p.tier] ?? "待核对") : "待核对"}
+                      {p.locked && " · 已锁定"}
+                    </p>
                     {!dream && (
                       <p>
                         {p.problem
@@ -617,7 +663,6 @@ export function History({
                           : p.checked
                             ? `已校验 ${date(p.checked)}`
                             : "未校验"}
-                        {p.locked && " · 已锁定"}
                         {p.repaired > 0 && ` · 已修复 ${p.repaired} 项`}
                       </p>
                     )}
@@ -631,26 +676,31 @@ export function History({
                       disabled={busy || Boolean(verifyJob?.pending)}
                       onClick={() =>
                         action(async () => {
-                          const r = await rpc<VerifyReply>("verifyPoint", {
-                            point: p.id,
-                          });
-                          if (r.pending && r.jobId) {
-                            setVerifyJob({ ...r, point: p.id });
-                            tell(
-                              `校验任务已入队（已核对 ${r.checked ?? 0} 项，已修复 ${r.repairs} 项），正在后台继续…`,
-                            );
+                          revision.current++;
+                          tell("");
+                          const existing = jobAt(p.id);
+                          if (existing) {
+                            acceptJob(existing);
                             return;
                           }
-                          tell(
-                            r.valid
-                              ? `恢复点校验通过，已修复 ${r.repairs} 项。`
-                              : "校验未通过。请核对存储连接并使用独立备份修复。",
-                          );
-                          refresh((n) => n + 1);
+                          showPoint(p.id);
+                          unconfirmed.current = p.id;
+                          report("正在提交校验任务…");
+                          try {
+                            const r = await rpc<VerifyReply>("startVerifyPoint", { point: p.id });
+                            if (r.point !== p.id) throw Error("VERIFY_STATUS_MISMATCH");
+                            acceptJob(r);
+                          } catch {
+                            // A lost response does not imply failure. Reconcile with
+                            // checkpointStatus without submitting the work again.
+                            revision.current++;
+                            report("尚未确认校验任务是否已提交。请刷新恢复点并核对审计记录。");
+                            reload();
+                          }
                         })
                       }
                     >
-                      校验与修复
+                      {jobAt(p.id) ? "查看校验进度" : "校验与修复"}
                     </Button>
                   )}
                   {!dream && verifyJob?.pending && verifyJob.point === p.id && verifyJob.jobId && (
@@ -664,10 +714,18 @@ export function History({
                         onClick={() =>
                           action(async () => {
                             const jobId = verifyJob.jobId;
-                            await rpc("cancelVerifyPoint", { jobId });
-                            setVerifyJob(undefined);
-                            tell("已请求取消校验任务。");
-                            refresh((n) => n + 1);
+                            try {
+                              const result = await rpc<VerifyReply>("cancelVerifyPoint", { jobId });
+                              if (tracking.current?.jobId !== jobId) return;
+                              if (result.jobId !== jobId || result.point !== p.id)
+                                throw Error("VERIFY_STATUS_MISMATCH");
+                              acceptJob(result);
+                            } catch {
+                              if (tracking.current?.jobId === jobId) {
+                                report("尚未确认是否取消，正在继续查询。");
+                                reload();
+                              }
+                            }
                           })
                         }
                       >
@@ -683,14 +741,14 @@ export function History({
                           if (
                             p.locked &&
                             !(await ask(
-                              "解除锁定后，此档将按自动分档规则保留，超出的历史点会在校验后清理。",
+                              `确认解除 ${label(p)} 的锁定？恢复点编号 ${p.id}。此后按自动分档规则保留，超出期限的历史点会在校验后清理。`,
                             ))
                           )
                             return;
                           await rpc("setPointLock", {
                             point: p.id,
                             locked: !p.locked,
-                            releaseManual: !!p.locked && !p.automatic,
+                            releaseManual: !!p.locked && p.automatic === false,
                           });
                           tell(p.locked ? "已恢复自动分档。" : "已锁定恢复点。");
                           refresh((n) => n + 1);

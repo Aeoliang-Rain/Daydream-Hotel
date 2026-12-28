@@ -1,5 +1,5 @@
 import { Button, Field, Input, ProgressBar, Select, makeStyles } from "@fluentui/react-components";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { bytes } from "./byteSize";
 import { post, windowsClient } from "./connection";
 import "./transfer.css";
@@ -33,6 +33,7 @@ const useStyles = makeStyles({
 });
 
 type Snapshot = {
+  digest?: string;
   package: string;
   instance: string;
   checkpoints: number;
@@ -58,6 +59,8 @@ type Ticket = {
   source: string;
 };
 type Progress = {
+  digest?: string;
+  history?: boolean;
   phase: string;
   busy: boolean;
   done?: number;
@@ -70,6 +73,7 @@ type Progress = {
 const label: Record<string, string> = {
   idle: "尚未选择任务",
   ready: "等待核对服务器身份",
+  selected: "已选择副本，尚未完成校验",
   confirm: "请在 Windows 确认框中核对任务",
   connecting: "正在建立专用 SSH 通道",
   snapshot: "服务器正在生成一致副本",
@@ -155,7 +159,7 @@ function Transport({ offline }: { offline: boolean }) {
   const [device, setDevice] = useState("");
   const [ticket, select] = useState<Ticket>();
   const [folder, location] = useState("");
-  const [archive, open] = useState<{ archive: string; summary: Snapshot }>();
+  const [archive, open] = useState<{ archive: string; summary: Snapshot; digest: string }>();
   const [available, space] = useState<number>();
   const [proof, enter] = useState("");
   const [error, fail] = useState("");
@@ -163,32 +167,43 @@ function Transport({ offline }: { offline: boolean }) {
   const [progress, show] = useState<Progress>({ phase: "idle", busy: false });
   const [history, list] = useState<{ list: Snapshot[]; total: number }>();
   const [keep, retain] = useState(3);
+  const request = useRef(0);
   const busy = selecting || progress.busy;
+  const receipt =
+    progress.phase !== "verified" ||
+    progress.history ||
+    (archive?.digest &&
+      archive.digest === progress.digest &&
+      archive.summary.package === progress.result?.package);
+  const verified = progress.phase === "verified" && receipt && !progress.history;
   const restore = ticket?.action === "restore";
   useEffect(() => {
     let live = true;
+    const ticket = request.current;
     void post("transfer", { action: "status" })
       .then((v) => {
-        if (live) show(v);
+        if (live && ticket === request.current) show(v);
       })
       .catch(() => {
-        if (live) fail("未能连接 Windows 本机模块。");
+        if (live && ticket === request.current) fail("未能连接 Windows 本机模块。");
       });
     return () => {
       live = false;
     };
   }, []);
   useEffect(() => {
-    if (!progress.busy) return;
+    if (!progress.busy || selecting) return;
     let live = true;
+    const ticket = request.current;
     const timer = setTimeout(
       () =>
         void post("transfer", { action: "status" })
           .then((v) => {
-            if (live) show(v);
+            if (live && ticket === request.current) show(v);
           })
           .catch(() => {
-            if (live) show({ phase: "failed", busy: false, error: "REMOTE_UNAVAILABLE" });
+            if (live && ticket === request.current)
+              show({ phase: "failed", busy: false, error: "REMOTE_UNAVAILABLE" });
           }),
       550,
     );
@@ -196,12 +211,15 @@ function Transport({ offline }: { offline: boolean }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [progress]);
+  }, [progress, selecting]);
   async function invoke(action: string, params: Record<string, unknown> = {}) {
+    const sequence = ++request.current;
     pending(true);
     fail("");
+    if (action === "verify") show({ phase: "selected", busy: false });
     try {
       const result = await post("transfer", { action, ...params });
+      if (request.current !== sequence) return;
       switch (action) {
         case "identity":
           setDevice(result.device);
@@ -223,6 +241,8 @@ function Transport({ offline }: { offline: boolean }) {
           space(result.free);
           break;
         case "import":
+          show({ phase: "selected", busy: false });
+          list(undefined);
           open(result);
           break;
         case "reset":
@@ -238,9 +258,11 @@ function Transport({ offline }: { offline: boolean }) {
           show(result);
       }
     } catch (e) {
+      if (request.current !== sequence) return;
+      if (action === "verify") show({ phase: "failed", busy: false });
       fail(message(e instanceof Error ? e.message : ""));
     } finally {
-      pending(false);
+      if (request.current === sequence) pending(false);
     }
   }
   const keyMatches = Boolean(proof.trim() && ticket && proof.trim() === ticket.fingerprint);
@@ -322,7 +344,10 @@ function Transport({ offline }: { offline: boolean }) {
             {restore ? "选择待恢复的整包" : "导入已有副本"}
           </Button>
           {archive && (
-            <Button disabled={busy} onClick={() => void invoke("verify")}>
+            <Button
+              disabled={busy}
+              onClick={() => void invoke("verify", { digest: archive.digest })}
+            >
               校验此副本
             </Button>
           )}
@@ -336,6 +361,7 @@ function Transport({ offline }: { offline: boolean }) {
         {archive && (
           <>
             <small>{archive.archive}</small>
+            <span>{verified ? "当前副本已通过校验" : "当前副本无有效校验结果"}</span>
             <Coverage item={archive.summary} />
           </>
         )}
@@ -382,7 +408,8 @@ function Transport({ offline }: { offline: boolean }) {
           </div>
         )}
         <div aria-live="polite" className="transfer-state">
-          {label[progress.phase]}
+          {progress.phase === "verified" && progress.history && "历史副本 · "}
+          {label[receipt ? progress.phase : "selected"]}
           {progress.busy && (
             <ProgressBar
               aria-label="任务进度"
@@ -399,7 +426,7 @@ function Transport({ offline }: { offline: boolean }) {
               本次预计需 {bytes(progress.need)}，开始时可用 {bytes(progress.free)}
             </small>
           )}
-          {progress.result && <Coverage item={progress.result} />}
+          {receipt && progress.result && <Coverage item={progress.result} />}
         </div>
         {(error || progress.error) && <p role="alert">{error || message(progress.error ?? "")}</p>}
       </section>
@@ -440,7 +467,9 @@ function Transport({ offline }: { offline: boolean }) {
               <small>{item.protected ? "保留" : "可归档"}</small>
               <Button
                 disabled={busy}
-                onClick={() => void invoke("verify", { package: item.package })}
+                onClick={() =>
+                  void invoke("verify", { package: item.package, digest: item.digest })
+                }
               >
                 重新校验
               </Button>

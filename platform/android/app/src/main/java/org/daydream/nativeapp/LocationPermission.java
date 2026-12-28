@@ -16,12 +16,14 @@ final class LocationPermission extends WebChromeClient {
     private final HotelActivity activity;
     private final WebView browser;
     private final String origin;
+    final DocumentPicker files;
     private GeolocationPermissions.Callback pending;
     private String source;
 
     LocationPermission(HotelActivity activity, WebView browser, Uri entry) {
         this.activity = activity;
         this.browser = browser;
+        files = new DocumentPicker(activity);
         this.origin = "http://127.0.0.1:" + entry.getPort();
     }
 
@@ -37,6 +39,13 @@ final class LocationPermission extends WebChromeClient {
         String path = uri.buildUpon().clearQuery().fragment(null).build().toString();
         return (origin + "/").equals(path) || (origin + "/index.html").equals(path);
     }
+
+    @Override public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> callback,
+            FileChooserParams params) {
+        return view == browser && trusted(origin) && files.open(callback, params);
+    }
+
+    void resumeFiles() { files.resume(trusted(origin)); }
 
     @Override public void onPermissionRequest(PermissionRequest request) {
         if (!trusted(request.getOrigin().toString())) { request.deny(); return; }

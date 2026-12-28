@@ -3,6 +3,53 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { notificationPreferences, notifications, pushDelivery } from "./sdk/dist/push.js";
 import { signedExample } from "./verify-sessions.mjs";
+import { agreement } from "./verify-legal.mjs";
+
+// In the disposable database each inbox check takes a share lock on its
+// binding. Holding those two bindings lets us count actual refresh queries,
+// without polling production statistics or adding a diagnostic endpoint.
+async function verifyWakeScope(db, sender, recipient, send) {
+  const hold = async () => {
+    await db.query("BEGIN");
+    await db.query("SELECT actor FROM push_binding WHERE actor IN ($1,$2) FOR UPDATE",
+      [sender.uid, recipient.uid]);
+  };
+  const waiting = async () => (await db.query(
+    "SELECT DISTINCT pid FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+  )).rowCount;
+  const waitFor = async (expected) => {
+    for (let n = 0; n < 150 && await waiting() < expected; n++) await delay(10);
+    assert.equal(await waiting(), expected);
+  };
+  const waitMs = 2000;
+  const poll = async (who) => {
+    const start = performance.now();
+    const { pending } = await who.call("pushInbox", { op: "wake", waitMs });
+    return { pending, elapsed: performance.now() - start };
+  };
+  let polls;
+  try {
+    await hold();
+    polls = Promise.allSettled([poll(sender), poll(recipient)]);
+    await waitFor(2); // Both subscribed before entering the first inbox query.
+    await db.query("ROLLBACK");
+    await hold(); // Wait for both initial reads to release their share locks.
+    await Promise.all([sender.api.list(), recipient.api.list()]);
+    await delay(40);
+    assert.equal(await waiting(), 0, "reading preferences woke an inbox");
+    await send();
+    await waitFor(1);
+  } finally {
+    await db.query("ROLLBACK");
+  }
+  const replies = await polls;
+  for (const reply of replies) if (reply.status === "rejected") throw reply.reason;
+  const [other, target] = replies.map((reply) => reply.value);
+  assert.equal(other.pending, false);
+  assert.ok(other.elapsed >= waitMs - 20, "unrelated inbox woke before its timeout");
+  assert.equal(target.pending, true);
+  console.log("PASS inbox queries: 2 initial, 0 after preference lists, 1 after targeted notification");
+}
 
 export async function verifyPush(args) {
   const { rpc, db } = args;
@@ -10,15 +57,27 @@ export async function verifyPush(args) {
   const { dream, digest } = ctx;
   const session = randomUUID();
   const device2 = randomUUID();
+  let legal = agreement((await rpc("legalRead")).snapshot);
   const actor = async (subject, visit) => {
     await db.query("INSERT INTO traveler(subject,name) VALUES($1,$1) ON CONFLICT DO NOTHING", [
       subject,
     ]);
+    // Use this login's actual acceptance sequence. Concurrent polls then need
+    // no competing lookups on the fixture's single database connection.
+    const confirm = () => rpc("me", { legal }, "traveler", 200, subject, undefined, visit, true);
+    const { id: uid, legalSequence: initial } = await confirm();
+    assert.ok(Number.isSafeInteger(initial) && initial > 0);
+    let legalSequence = initial;
+    const reconfirm = async () => {
+      const refreshed = await confirm();
+      assert.equal(refreshed.id, uid);
+      assert.ok(Number.isSafeInteger(refreshed.legalSequence) && refreshed.legalSequence > legalSequence);
+      legalSequence = refreshed.legalSequence;
+    };
     const call = (command, data, status = 200) =>
-      rpc(command, data, "traveler", status, subject, undefined, visit);
+      rpc(command, data, "traveler", status, subject, undefined, visit, false, legalSequence);
     await call("allowProgram", { dream, digest, allow: ["localCompute"] });
     ctx.epoch = (await call("open", ctx)).epoch;
-    const uid = (await call("me")).id;
     const member = (
       await db.query("SELECT member FROM app_member WHERE dream=$1 AND account=$2", [dream, uid])
     ).rows[0].member;
@@ -26,6 +85,7 @@ export async function verifyPush(args) {
       call,
       member,
       uid,
+      reconfirm,
       api: notificationPreferences(call, ctx),
       inbox: pushDelivery(call),
     };
@@ -33,6 +93,17 @@ export async function verifyPush(args) {
   const a = await actor("push-a", session);
   const b = await actor("push-b", randomUUID());
   const b2 = await actor("push-b", device2);
+  const confirmRouteChange = async () => {
+    // The isolated fixture publishes revised terms for each new recipient.
+    // Confirm the old login is stale before submitting the new agreement.
+    const current = agreement((await rpc("legalRead")).snapshot);
+    if (current.issue === legal.issue) return;
+    const stale = await b.call("pushDevice", { op: "list" }, 401);
+    assert.equal(stale.error, "LEGAL_LOGIN_REQUIRED");
+    legal = current;
+    for (const who of [a, b, b2]) await who.reconfirm();
+    console.log("PASS push recipient change rejected stale login, three sessions reconfirmed");
+  };
   const request = (kind, input = {}, status = 200) =>
     a.call(
       "notifications",
@@ -122,7 +193,7 @@ export async function verifyPush(args) {
   await b2.call("pushInbox", { op: "click", id: event }, 403);
   await b.inbox.read(event);
   assert.deepEqual(await items(b2), []);
-  await remote();
+  await verifyWakeScope(db, a, b, remote);
   const dropped = (await items())[0].id;
   await control("notifyRemote", "disabled");
   await b.call("pushInbox", { op: "click", id: dropped }, 403);
@@ -140,6 +211,31 @@ export async function verifyPush(args) {
   await remote();
   await remote();
   assert.equal((await items()).length, 1);
+  // A peer reminder and the recipient's own reminder share one preference.
+  // All three sends have valid sender budgets. Count actual inbox arrivals.
+  const limited = await b.api.save("timer", { ...peer, perHour: 2 });
+  assert.equal(limited.preference.perHour, 2);
+  const peerRequest = randomUUID();
+  const ownRequest = randomUUID();
+  assert.equal((await remote(peerRequest)).accepted, true);
+  const own = await b.call("notifications", {
+    ...ctx, op: "send", kind: "remote", category: "timer", member: b.member, request: ownRequest,
+  });
+  assert.equal(own.accepted, true);
+  assert.equal((await remote()).accepted, true);
+  const received = await items();
+  assert.equal(received.length, 2);
+  const senders = (await db.query(
+    "SELECT request,sender FROM push_notice WHERE dream=$1 AND actor=$2 AND id=ANY($3::uuid[])",
+    [dream, b.uid, received.map((item) => item.id)],
+  )).rows;
+  assert.deepEqual(new Map(senders.map(({ request, sender }) => [request, sender])),
+    new Map([[peerRequest, a.uid], [ownRequest, b.uid]]));
+  assert.deepEqual(await items(), []);
+  console.log("PASS recipient frequency", {
+    requests: 3, senders: new Set(senders.map((row) => row.sender)).size,
+    perHour: limited.preference.perHour, delivered: received.length,
+  });
   await b.api.save("timer", peer);
   await remote();
   await db.query("UPDATE push_notice SET expires=now()-interval '1 hour' WHERE dream=$1", [dream]);
@@ -150,7 +246,7 @@ export async function verifyPush(args) {
   await remote();
   if (args.pushGateway) {
     await b.api.save("timer", peer);
-    await args.pushGateway.verify({ b, rpc, remote });
+    await args.pushGateway.verify({ b, rpc, remote, db, dream, confirmRouteChange });
   }
   await b.call("revoke", { dream, cap: "open" });
   assert.deepEqual(await items(), []);
@@ -268,6 +364,7 @@ export function testGateway() {
   const system = randomBytes(36).toString("hex");
   const hosted = randomBytes(36).toString("hex");
   const receipts = [];
+  let unavailable = false;
   return {
     config: ({ testOrigin, certificate }) => ({
       PUSH_ADAPTER_CA: certificate,
@@ -285,10 +382,31 @@ export function testGateway() {
         body: JSON.parse(Buffer.concat(data)),
         headers: req.headers,
       });
-      res.writeHead(200);
+      res.writeHead(unavailable ? 503 : 200);
       res.end();
     },
-    async verify({ b, rpc, remote }) {
+    async verify({ b, rpc, remote, db, dream, confirmRouteChange }) {
+      const snapshot = async (request) =>
+        (
+          await db.query(
+            "SELECT b.xmin::text AS binding, r.xmin::text AS receipt, r.attempts, r.delivered, " +
+              "r.retry IS NULL AS completed, r.retry > clock_timestamp() AS waiting " +
+              "FROM push_binding b JOIN push_notice n ON n.actor=b.actor " +
+              "JOIN push_receipt r ON r.visit=b.visit AND r.notice=n.id " +
+              "WHERE b.actor=$1 AND n.dream=$2 AND n.request=$3 AND b.channel<>'hotel'",
+            [b.uid, dream, request],
+          )
+        ).rows[0];
+      const expectStable = async (request, state) => {
+        await delay(5400); // Keep the notification unread across another sweep.
+        assert.equal(receipts.length, 0);
+        assert.deepEqual(await snapshot(request), state);
+      };
+      const nextWake = async () => {
+        for (let i = 0; i < 100 && !receipts.length; i++) await delay(250);
+        assert.equal(receipts.length, 1);
+        return receipts.pop();
+      };
       for (const [channel, path, key] of [
         ["system", "/wake/system", system],
         ["selfHosted", "/wake/hosted", hosted],
@@ -298,11 +416,28 @@ export function testGateway() {
           b.call("pushDevice", { op: "bind", channel, registration }, code);
         await register(403);
         await rpc("pushChannel", { channel, enabled: true }, "admin");
+        await confirmRouteChange();
         await register(200);
-        await remote();
-        for (let i = 0; i < 80 && !receipts.length; i++) await delay(250);
-        assert.equal(receipts.length, 1);
-        const got = receipts.pop();
+        const request = randomUUID();
+        unavailable = channel === "selfHosted";
+        await remote(request);
+        if (unavailable) {
+          assert.equal((await nextWake()).path, path);
+          const waiting = await snapshot(request);
+          assert.equal(waiting.attempts, 1);
+          assert.equal(waiting.waiting, true);
+          await expectStable(request, waiting);
+          unavailable = false;
+          // Advance only the disposable fixture's retry deadline, never the system clock.
+          const due = await db.query(
+            "UPDATE push_receipt r SET retry=clock_timestamp()-interval '1 second' " +
+              "FROM push_notice n WHERE n.id=r.notice AND n.actor=$1 AND n.dream=$2 " +
+              "AND n.request=$3 AND NOT r.delivered AND r.attempts=1 AND r.retry IS NOT NULL",
+            [b.uid, dream, request],
+          );
+          assert.equal(due.rowCount, 1);
+        }
+        const got = await nextWake();
         assert.equal(got.method, "POST");
         assert.equal(got.path, path);
         assert.deepEqual(got.body, { registration, wake: true });
@@ -316,9 +451,23 @@ export function testGateway() {
           "origin",
         ])
           assert(!got.headers[name]);
+        let state = await snapshot(request);
+        for (let i = 0; i < 60 && !state?.completed; i++) {
+          await delay(100);
+          state = await snapshot(request);
+        }
+        assert.equal(state.completed, true);
+        assert.equal(state.attempts, channel === "system" ? 1 : 2);
+        assert.equal(state.delivered, false);
+        await expectStable(request, state);
         await b.call("pushInbox", { op: "wake" }, 403);
         const { items } = await b.inbox.pull();
         assert.equal(items.length, 1);
+        const delivered = await snapshot(request);
+        assert.equal(delivered.delivered, true);
+        assert.equal(delivered.completed, true);
+        assert.deepEqual((await b.inbox.pull()).items, []);
+        await expectStable(request, delivered);
         await b.inbox.read(items[0].id);
         await rpc("pushChannel", { channel, enabled: false }, "admin");
         assert.equal((await b.inbox.device()).selected, null);
@@ -328,7 +477,7 @@ export function testGateway() {
       assert.equal(receipts.length, 0);
       await b.inbox.local();
       console.log(
-        "HTTPS system and self-hosted gateways: default denial, channel choice, credential isolation, opaque wake, pull, read, admin shutdown, no fallback OK",
+        "HTTPS system and self-hosted gateways: default denial, channel choice, credential isolation, opaque wake, bounded retry, no unread rewrites, pull, read, admin shutdown, no fallback OK",
       );
     },
   };

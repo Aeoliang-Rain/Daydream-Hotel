@@ -533,6 +533,15 @@ pub(super) async fn gate(
     Ok(false)
 }
 pub(super) async fn package(t: &Transaction<'_>, uid: Option<Uuid>, app: Uuid, h: &str) -> Res<()> {
+    package_issue(t, uid, app, h).await.map(|_| ())
+}
+
+pub(super) async fn package_issue(
+    t: &Transaction<'_>,
+    uid: Option<Uuid>,
+    app: Uuid,
+    h: &str,
+) -> Res<String> {
     let target = format!("{app}@{h}");
     let stmt = t
         .prepare_cached(
@@ -551,7 +560,23 @@ pub(super) async fn package(t: &Transaction<'_>, uid: Option<Uuid>, app: Uuid, h
     {
         return Err(Fault(403, "DREAM_TERMS_REQUIRED"));
     }
-    Ok(())
+    Ok(row.get(0))
+}
+
+/// Issued only for a verified download, never a new source of permission.
+pub(super) async fn download_agreement(
+    t: &Transaction<'_>,
+    uid: Uuid,
+    app: Uuid,
+    digest: &str,
+    issue: &str,
+) -> Res<Value> {
+    let snapshot = current(t, &format!("{app}@{digest}")).await?;
+    let state = events(t, uid, issue).await?;
+    if snapshot["digest"] != issue || state["accepted"] != true {
+        return Err(STALE);
+    }
+    Ok(json!({"account":uid, "snapshot":snapshot, "state":state}))
 }
 
 /// Live legal re-check for multi-phase out-of-transaction execution (e.g. cloud

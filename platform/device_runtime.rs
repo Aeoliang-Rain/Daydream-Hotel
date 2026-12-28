@@ -217,6 +217,20 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 pub(crate) trait Journal: Send + Sync {
     fn read(&self, key: &str) -> Result<(u64, Value)>;
     fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
+    // Durable implementations repeat the check after staging, just before
+    // publishing. In-memory implementations commit in this same critical section.
+    fn commit_checked(
+        &self,
+        key: &str,
+        previous: u64,
+        value: &Value,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if !valid() {
+            return Err(DENIED);
+        }
+        self.commit(key, previous, value)
+    }
     fn read_file(&self, _key: &str) -> Result<(Value, Vec<u8>)> {
         Err("LOCAL_STORAGE_UNAVAILABLE")
     }
@@ -236,7 +250,25 @@ mod local_attachments;
 pub(crate) mod vault_rules;
 #[path = "local_objects.rs"]
 mod local_objects;
-type Registry = Arc<Mutex<BTreeMap<String, Arc<Mutex<Running>>>>>;
+// The registry owns the lifetime, including all outstanding clones queued
+// behind the per-dream lock. Replacing or removing a slot retires the old run.
+type Live = Arc<std::sync::atomic::AtomicBool>;
+struct RunSlot {
+    run: Arc<Mutex<Running>>,
+    live: Live,
+}
+impl std::ops::Deref for RunSlot {
+    type Target = Arc<Mutex<Running>>;
+    fn deref(&self) -> &Self::Target {
+        &self.run
+    }
+}
+impl Drop for RunSlot {
+    fn drop(&mut self) {
+        self.live.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+type Registry = Arc<Mutex<BTreeMap<String, RunSlot>>>;
 #[derive(Clone, Default)]
 pub(crate) struct Sessions(Registry, Option<Arc<dyn Journal>>, Arc<Mutex<delegated::Peers>>);
 struct LocalModule {
@@ -245,6 +277,7 @@ struct LocalModule {
     revision: u64,
 }
 struct Running {
+    live: Live,
     _capacity: Option<OwnedSemaphorePermit>,
     modules: BTreeMap<String, LocalModule>,
     tasks: computation::Tasks,
@@ -396,6 +429,7 @@ impl Running {
             module.revision = revision;
         }
         Ok(Self {
+            live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             _capacity: capacity,
             vault_policy: body["vaultPolicy"].clone(),
             modules,
@@ -447,7 +481,13 @@ impl Running {
             .flatten()
             .filter(|a| self.permitted(a))
     }
+    fn is_live(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::Acquire)
+    }
     fn identity(&self, v: &Value) -> Result<()> {
+        if !self.is_live() {
+            return Err(CLOSED);
+        }
         if v["digest"] != self.hash || v["epoch"] != self.epoch || v["session"] != self.session {
             return Err(CLOSED);
         }
@@ -560,7 +600,9 @@ impl Running {
             .ok_or(DENIED)?;
         self.execute(v, &a, &|| true)
     }
-    fn execute(&mut self, v: &Value, a: &Value, valid: &dyn Fn() -> bool) -> Result<Value> {
+    fn execute(&mut self, v: &Value, a: &Value, caller_valid: &dyn Fn() -> bool) -> Result<Value> {
+        let live = self.live.clone();
+        let valid = || live.load(std::sync::atomic::Ordering::Acquire) && caller_valid();
         let name = text(a, "name")?;
         if !valid() {
             return Err(DENIED);
@@ -645,7 +687,7 @@ impl Running {
                 return Err("STATE_LIMIT");
             }
             if let Some((key, journal)) = &self.journal {
-                journal.commit(key, revision, next)?;
+                journal.commit_checked(key, revision, next, &valid)?;
             }
             let m = self.modules.get_mut(id_layer).ok_or(DENIED)?;
             m.state = next.clone();
@@ -728,7 +770,12 @@ impl Sessions {
     #[allow(dead_code)]
     pub(crate) fn resume_playing(&self, request:&Value, response:&mut Value)->bool{
         let Some(id)=canonical_dream_opt(&request["dream"]) else {return false};
-        let Some(run) = self.0.lock().ok().and_then(|s| s.get(&id).cloned()) else {
+        let Some(run) = self
+            .0
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&id).map(|r| r.run.clone()))
+        else {
             return false;
         };
         let Ok(mut active)=run.lock() else {return false};
@@ -749,7 +796,7 @@ impl Sessions {
     #[allow(dead_code)]
     pub(crate) fn revoke_capture(&self, request: &Value) -> Option<Value> {
         let id = canonical_dream_opt(&request["dream"])?;
-        let run = self.0.lock().ok()?.get(&id).cloned()?;
+        let run = self.0.lock().ok()?.get(&id).map(|r| r.run.clone())?;
         let mut run = run.lock().ok()?;
         let probe = request.get("captureProbe")?;
         if request["digest"] != run.hash || request["epoch"] != run.epoch
@@ -771,11 +818,11 @@ impl Sessions {
         else {
             return;
         };
-        if let Ok(mut broker) = self.2.lock() {
-            broker.close(&id);
-        }
         if let Ok(mut sessions) = self.0.lock() {
             sessions.remove(&id);
+            if let Ok(mut broker) = self.2.lock() {
+                broker.close(&id);
+            }
         }
     }
     pub(crate) async fn accepted(
@@ -789,8 +836,9 @@ impl Sessions {
                 let app = Uuid::parse_str(dream.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
                 self.forget(&json!(app.to_string()));
             } else {
+                let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+                sessions.clear();
                 self.2.lock().map_err(|_| CLOSED)?.clear_all();
-                self.0.lock().map_err(|_| CLOSED)?.clear();
             }
             return Ok(());
         }
@@ -813,7 +861,7 @@ impl Sessions {
                 .lock()
                 .map_err(|_| CLOSED)?
                 .get(&id)
-                .cloned();
+                .map(|r| r.run.clone());
             let Some(run) = run else {
                 return Ok(());
             };
@@ -844,6 +892,7 @@ impl Sessions {
                 let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
                 if sessions.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &run)) {
                     sessions.remove(&id);
+                    self.2.lock().map_err(|_| CLOSED)?.close(&id);
                 }
                 return Err("DATA_GENERATION_CHANGED");
             }
@@ -859,8 +908,12 @@ impl Sessions {
                 .as_object()
                 .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
         {
-            if let Ok(mut sessions)=self.0.lock(){sessions.remove(&id);}
-            self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
+            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+            let mut broker = self.2.lock().map_err(|_| CLOSED)?;
+            if sessions.remove(&id).is_some() {
+                broker.close(&id);
+            }
+            broker.opened(request, response);
             return Ok(());
         }
         let mut context = request.clone();
@@ -883,11 +936,14 @@ impl Sessions {
             return Err("SESSION_LIMIT");
         }
         response["local"] = json!({"session":run.session,"owner":run.owner});
+        let live = run.live.clone();
         let run = Arc::new(Mutex::new(run));
         computation::collect_idle(Arc::downgrade(&run));
-        sessions.insert(id, run);
-        drop(sessions);
-        self.2.lock().map_err(|_|CLOSED)?.opened(request,response);
+        let mut broker = self.2.lock().map_err(|_| CLOSED)?;
+        if sessions.insert(id.clone(), RunSlot { run, live }).is_some() {
+            broker.close(&id);
+        }
+        broker.opened(request, response);
         Ok(())
     }
     // Derive the online policy probe from the installed artifact. Never
@@ -902,7 +958,7 @@ impl Sessions {
             .lock()
             .map_err(|_| CLOSED)?
             .get(&id)
-            .cloned()
+            .map(|r| r.run.clone())
             .ok_or(CLOSED)?;
         let run = run.lock().map_err(|_| CLOSED)?;
         run.identity(v)?;
@@ -928,7 +984,7 @@ impl Sessions {
             .lock()
             .map_err(|_| CLOSED)?
             .get(&id)
-            .cloned()
+            .map(|r| r.run.clone())
             .ok_or(CLOSED)?;
         run.lock().map_err(|_| CLOSED)?.request(v)
     }
@@ -947,19 +1003,31 @@ impl Sessions {
         &self, v:Value, permit:Option<(Value,bool)>, verification: Option<vault_rules::Proof>,
     )->Result<Value>{
         let id = canonical_dream(text(&v, "dream")?)?;
-        let run = {
-            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-            let run = sessions.get(&id).cloned().ok_or(CLOSED)?;
-            if v["method"] == "release" {
-                let active = run.lock().map_err(|_| CLOSED)?;
-                if v["owner"] != active.owner || v["session"] != active.session {
-                    return Err(DENIED);
-                }
-                sessions.remove(&id);
-                return Ok(json!({}));
+        let run = self
+            .0
+            .lock()
+            .map_err(|_| CLOSED)?
+            .get(&id)
+            .map(|r| r.run.clone())
+            .ok_or(CLOSED)?;
+        if v["method"] == "release" {
+            // Never wait for a busy machine while holding the global registry.
+            let active = run.lock().map_err(|_| CLOSED)?;
+            if v["owner"] != active.owner || v["session"] != active.session {
+                return Err(DENIED);
             }
-            run
-        };
+            drop(active);
+            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+            if !sessions
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &run))
+            {
+                return Err(CLOSED);
+            }
+            sessions.remove(&id);
+            self.2.lock().map_err(|_| CLOSED)?.close(&id);
+            return Ok(json!({}));
+        }
         let capacity = self.budget()?.slot().await?;
         let registry = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -1083,7 +1151,9 @@ mod module_tests {
             runs.call(v.clone()).await.unwrap();
         }
         assert_eq!(runs.call(first_status).await.unwrap_err(), "REPLAY");
-        let active = runs.0.lock().unwrap()[v["dream"].as_str().unwrap()].clone();
+        let active = runs.0.lock().unwrap()[v["dream"].as_str().unwrap()]
+            .run
+            .clone();
         active.lock().unwrap().checked = Instant::now() - Duration::from_secs(100);
         assert_eq!(runs.call(v.clone()).await.unwrap_err(), "RECHECK_REQUIRED");
         let probe = runs.probe(&v).unwrap().unwrap();
