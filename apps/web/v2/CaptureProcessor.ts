@@ -1,9 +1,10 @@
 import { captureScope } from "../../../platform/sdk/src/capture";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import type { CaptureDriver } from "./CaptureBridge";
+import { browserBackend } from "./browser/connection";
 import { native, rpc } from "./connection";
 
-// Only the installed client can keep a recording on the user's device.
+// Use a processor only when the runtime stays on the user's device.
 // Do not send chunks to a standalone browser deployment or to the UI guest.
 export function processorHost(
   driver: CaptureDriver,
@@ -13,10 +14,11 @@ export function processorHost(
   return {
     ...driver,
     available: (intent) =>
-      (!intent.processor || Boolean(native && binding())) && driver.available(intent),
-    async prepare({ processor, device, background }, signal) {
+      (!intent.processor || Boolean((native || browserBackend()) && binding())) &&
+      driver.available(intent),
+    async prepare({ processor, device, background }, signal, dreamCall?: string) {
       const ticket = binding();
-      if (!native || !ticket || !processor) throw Error("NATIVE_REQUIRED");
+      if ((!native && !browserBackend()) || !ticket || !processor) throw Error("NATIVE_REQUIRED");
       const active = () =>
         !signal.aborted && driver.active() && binding()?.channel === ticket.channel;
       const invoke = (operation: string, input: Record<string, unknown>) =>
@@ -25,6 +27,7 @@ export function processorHost(
           ...ticket,
           method: "compute",
           operation,
+          ...(operation === "compute.load" && dreamCall ? { dreamCall } : {}),
           input,
           ...(operation === "compute.cancel"
             ? {}

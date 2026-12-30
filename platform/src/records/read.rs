@@ -71,7 +71,7 @@ impl View {
 // SHA-256 is checked on each copy before converting UTF-8 to jsonb.
 const VISIBLE:&str="
  WITH readable AS (
-  SELECT m.id,m.owner,m.readers,m.writers,m.grant_version,a.member,j.change_id,
+  SELECT m.id,a.member,j.change_id,
    CASE WHEN encode(sha256(b.payload),'hex')=j.digest THEN convert_from(b.payload,'UTF8')::jsonb
         WHEN encode(sha256(b.replica),'hex')=j.digest THEN convert_from(b.replica,'UTF8')::jsonb
         ELSE NULL END AS doc
@@ -83,21 +83,21 @@ const VISIBLE:&str="
   ) j ON j.digest IS NOT NULL
   LEFT JOIN record_blob b ON b.digest=j.digest
   WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-    AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+    AND (m.owner=$4 OR ($5::boolean AND EXISTS(
        SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
         WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
           AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
-    AND ($7::uuid IS NULL OR m.id=$7)
-    AND ($8::uuid IS NULL OR m.id>$8)
+    AND ($6::uuid IS NULL OR m.id=$6)
+    AND ($7::uuid IS NULL OR m.id>$7)
  ), visible AS (
   SELECT * FROM readable x WHERE x.doc IS NULL OR
-    (x.doc @> $9::jsonb AND ($10::text IS NULL OR EXISTS(
+    (x.doc @> $8::jsonb AND ($9::text IS NULL OR EXISTS(
      SELECT 1 FROM managed_item y
       JOIN live_record_size live ON live.traveler_id=y.owner AND live.dream_id=y.dream AND live.k=y.ledger
       JOIN app_member am ON am.dream=y.dream AND am.account=y.owner
-      WHERE y.dream=$1 AND y.resource=$2 AND y.collection=$10
-       AND y.id=(x.doc->>$11::text)::uuid
-       AND (y.owner=$4 OR ($5::uuid=ANY(y.readers) AND $12::boolean AND EXISTS(
+      WHERE y.dream=$1 AND y.resource=$2 AND y.collection=$9
+       AND y.id=(x.doc->>$10::text)::uuid
+       AND (y.owner=$4 OR ($11::boolean AND EXISTS(
        SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
         WHERE p.id=y.owner AND p.enabled AND g.dream_id=y.dream AND g.cap='open'
           AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
@@ -111,24 +111,29 @@ fn is_unfiltered(joined: Option<&str>, filter: &Value) -> bool {
 async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
     let s = q.selection;
     let table = ctx.table(&s.table)?;
+    if !table.permission.can_read(true) {
+        return Err(DENY);
+    }
     table.filter(&s.filter)?;
     if q.count && q.after.is_some() {
         return Err(BAD);
     }
     let (ref_field, joined, allow_join) = if let Some((key, other)) = q.join {
         let another = ctx.table(&other)?;
-        (Some(key), Some(other), another.share != Sharing::Personal)
+        if !another.permission.can_read(true) {
+            return Err(DENY);
+        }
+        (Some(key), Some(other), another.permission.all_members())
     } else {
         (None, None, false)
     };
-    let share = table.share != Sharing::Personal;
+    let share = table.permission.all_members();
     let unfiltered = is_unfiltered(joined.as_deref(), &s.filter);
     let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
         &ctx.app,
         &ctx.db,
         &s.table,
         &ctx.actor,
-        &ctx.member,
         &share,
         &s.id,
         &q.after,
@@ -147,24 +152,16 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
               JOIN app_member a ON a.dream=m.dream AND a.account=m.owner
               JOIN live_record_size l ON l.traveler_id=m.owner AND l.dream_id=m.dream AND l.k=m.ledger
               WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+                AND (m.owner=$4 OR ($5::boolean AND EXISTS(
        SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
         WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
           AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
-                AND ($7::uuid IS NULL OR m.id=$7)";
+                AND ($6::uuid IS NULL OR m.id=$6)";
             let stmt = t.prepare_cached(sql).await?;
             let count: i64 = t
                 .query_one(
                     &stmt,
-                    &[
-                        &ctx.app,
-                        &ctx.db,
-                        &s.table,
-                        &ctx.actor,
-                        &ctx.member,
-                        &share,
-                        &s.id,
-                    ],
+                    &[&ctx.app, &ctx.db, &s.table, &ctx.actor, &share, &s.id],
                 )
                 .await?
                 .get(0);
@@ -184,7 +181,7 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
         // and computing SHA-256 so large collections only hash the returned page.
         let sql = format!(
             "WITH page AS (
-              SELECT m.id,m.owner,m.readers,m.writers,m.grant_version,a.member,j.change_id,j.digest
+              SELECT m.id,a.member,j.change_id,j.digest
               FROM managed_item m
               JOIN app_member a ON a.dream=m.dream AND a.account=m.owner
               JOIN LATERAL (
@@ -192,16 +189,16 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
                 ORDER BY change_id DESC LIMIT 1
               ) j ON j.digest IS NOT NULL
               WHERE m.dream=$1 AND m.resource=$2 AND m.collection=$3
-                AND (m.owner=$4 OR ($5::uuid=ANY(m.readers) AND $6::boolean AND EXISTS(
+                AND (m.owner=$4 OR ($5::boolean AND EXISTS(
        SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
         WHERE p.id=m.owner AND p.enabled AND g.dream_id=m.dream AND g.cap='open'
           AND NOT EXISTS(SELECT 1 FROM legal_restriction r WHERE r.account=p.id))))
-                AND ($7::uuid IS NULL OR m.id=$7)
-                AND ($8::uuid IS NULL OR m.id>$8)
+                AND ($6::uuid IS NULL OR m.id=$6)
+                AND ($7::uuid IS NULL OR m.id>$7)
               ORDER BY m.id
               LIMIT {}
             )
-            SELECT p.id,p.owner,p.member,p.readers,p.writers,p.change_id,p.grant_version,
+            SELECT p.id,p.member,p.change_id,
               CASE WHEN encode(sha256(b.payload),'hex')=p.digest THEN convert_from(b.payload,'UTF8')::jsonb
                    WHEN encode(sha256(b.replica),'hex')=p.digest THEN convert_from(b.replica,'UTF8')::jsonb
                    ELSE NULL END AS doc
@@ -214,39 +211,26 @@ async fn select(t: &Transaction<'_>, ctx: &Context<'_>, q: View) -> Res<Value> {
         t.query(
             &stmt,
             &[
-                &ctx.app,
-                &ctx.db,
-                &s.table,
-                &ctx.actor,
-                &ctx.member,
-                &share,
-                &s.id,
-                &q.after,
+                &ctx.app, &ctx.db, &s.table, &ctx.actor, &share, &s.id, &q.after,
             ],
         )
         .await?
     } else {
         let sql = format!(
-            "{VISIBLE} SELECT id,owner,member,readers,writers,change_id,grant_version,doc FROM visible ORDER BY id LIMIT {}",
+            "{VISIBLE} SELECT id,member,change_id,doc FROM visible ORDER BY id LIMIT {}",
             PAGE + 1
         );
         let stmt = t.prepare_cached(&sql).await?;
         t.query(&stmt, args).await?
     };
-    let hidden = table.hidden();
     let mut items = Vec::with_capacity(PAGE);
     for r in rows.iter().take(PAGE) {
         let id: Uuid = r.get(0);
-        let own = r.get::<_, Uuid>(1) == ctx.actor;
-        let mut doc = r.get::<_, Option<Value>>(7).ok_or(CORRUPT)?;
-        doc.as_object_mut().ok_or(CORRUPT)?.retain(|k, _| {
-            (own || !hidden.contains(k)) && (q.fields.is_empty() || q.fields.contains(k))
-        });
-        let mut entry = json!({"id":id,"owner":r.get::<_,Uuid>(2),"revision":revision(id,r.get(5),r.get(6)),"values":doc});
-        if own {
-            entry["readers"] = json!(r.get::<_, Vec<Uuid>>(3));
-            entry["writers"] = json!(r.get::<_, Vec<Uuid>>(4));
-        }
+        let mut doc = r.get::<_, Option<Value>>(3).ok_or(CORRUPT)?;
+        doc.as_object_mut()
+            .ok_or(CORRUPT)?
+            .retain(|k, _| q.fields.is_empty() || q.fields.contains(k));
+        let entry = json!({"id":id,"owner":r.get::<_,Uuid>(1),"revision":revision(id,r.get(2)),"values":doc});
         items.push(entry);
     }
     let mut response = json!({"rows":items});
@@ -334,6 +318,7 @@ async fn subscriptions(
         .keys()
         .filter(|k| !next.contains_key(k))
         .collect::<Vec<_>>();
+    let meter = crate::control::Meter::lock(t, ctx.actor, ctx.app, crate::control::Unit::Subscription).await?;
     let new_cursor: Uuid = t
         .query_one(
             "INSERT INTO managed_subscription(actor,dream,scope,generation,known,binding,stream_id)
@@ -350,7 +335,7 @@ async fn subscriptions(
         )
         .await?
         .get(0);
-    crate::control::enforce(t, ctx.actor, ctx.app, crate::control::Unit::Subscription).await?;
+    meter.check(t).await?;
     Ok(
         json!({"cursor":new_cursor,"intervalMs":ctx.cfg.interval_ms,"reset":cursor.is_none(),"rows":changes,"removed":removed}),
     )
@@ -404,7 +389,7 @@ pub(super) async fn dispatch(t: &Transaction<'_>, ctx: &Context<'_>, op: &Value)
                 )
                 .await?;
                 return Ok(
-                    json!({"value":value["value"],"revision":revision(r.get(0),value["revision"].as_i64().ok_or(BAD)?,0)}),
+                    json!({"value":value["value"],"revision":revision(r.get(0),value["revision"].as_i64().ok_or(BAD)?)}),
                 );
             }
             return Ok(json!({"value":null}));

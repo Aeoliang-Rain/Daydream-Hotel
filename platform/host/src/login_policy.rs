@@ -178,14 +178,14 @@ impl LoginPermission {
             Self::BackgroundRun => "后台运行",
             Self::ForegroundCamera => "前台摄像",
             Self::ForegroundMicrophone => "前台麦克风",
-            Self::SingleLocation => "单次定位",
+            Self::SingleLocation => "单次粗略定位",
             Self::ClipboardWrite => "写入剪贴板",
             Self::CloudPrivacyRead => "云端隐私读取",
             Self::LocalPrivacyRead => "本地隐私读取",
             Self::BackgroundCamera => "后台摄像",
             Self::BackgroundMicrophone => "后台麦克风",
             Self::ScreenCapture => "屏幕采集",
-            Self::ContinuousLocation => "连续定位",
+            Self::ContinuousLocation => "前台连续粗略定位",
             Self::ClipboardRead => "读取剪贴板",
             Self::LanAndLocalhost => "局域网与本机服务",
             Self::PlaintextNetwork => "明文 HTTP/WS 网络",
@@ -331,6 +331,21 @@ impl UnifiedLoginPolicy {
             cloud_allowed: BTreeSet::new(),
             local_allowed,
         })
+    }
+
+    // The preset seeds the local form. Applying the signed cloud choices
+    // changes its label without replacing the other, still unconfirmed fields.
+    pub fn for_local_review(
+        initial: LoginPreset,
+        product: &str,
+        cloud_granted: BTreeSet<LoginPermission>,
+    ) -> Result<Self, &'static str> {
+        let mut policy = Self::from_preset(initial, product)?;
+        for perm in cloud_granted {
+            policy.set_cloud_permission(perm, true)?;
+        }
+        policy.validate()?;
+        Ok(policy)
     }
 
     /// Applies a traveler edit during local confirmation:
@@ -487,11 +502,7 @@ impl HandshakeState {
         else {
             return Err("INVALID_HANDSHAKE_TRANSITION");
         };
-        let mut policy = UnifiedLoginPolicy::from_preset(chosen_preset, &product)?;
-        for perm in cloud_granted {
-            policy.set_cloud_permission(perm, true)?;
-        }
-        policy.validate()?;
+        let policy = UnifiedLoginPolicy::for_local_review(chosen_preset, &product, cloud_granted)?;
         Ok(Self::AwaitingLocalConfirmation {
             operation_id,
             cloud_session_id,
@@ -583,6 +594,36 @@ mod tests {
             .set_local_permission(LoginPermission::ForegroundCamera, false)
             .unwrap();
         assert_eq!(script.preset, LoginPreset::Custom);
+    }
+
+    #[test]
+    fn cloud_edits_preserve_unconfirmed_retention_and_local_choices() {
+        for initial in [
+            LoginPreset::Personal, LoginPreset::Temporary, LoginPreset::Incognito,
+            LoginPreset::Script, LoginPreset::Custom,
+        ] {
+            let base = UnifiedLoginPolicy::from_preset(initial, "traveler").unwrap();
+            for cloud in [BTreeSet::new(), BTreeSet::from([LoginPermission::CloudPrivacyRead])] {
+                let state = HandshakeState::start("review", "traveler")
+                    .complete_cloud("session".into(), initial, cloud.clone(), 1000, 120)
+                    .unwrap();
+                let HandshakeState::AwaitingLocalConfirmation { staged_policy, .. } = &state else {
+                    panic!("local review required");
+                };
+                assert_eq!(staged_policy.preset, if cloud.is_empty() { initial } else { LoginPreset::Custom });
+                assert_eq!(staged_policy.cloud_allowed, cloud);
+                assert_eq!(staged_policy.retention, base.retention);
+                assert_eq!(staged_policy.local_allowed, base.local_allowed);
+                let mut selected = staged_policy.clone();
+                selected.set_local_permission(LoginPermission::Notifications, false).unwrap();
+                let HandshakeState::Active { policy, .. } = state.confirm_local(selected, 1010).unwrap() else {
+                    panic!("local confirmation required");
+                };
+                assert!(!policy.local_allowed.contains(&LoginPermission::Notifications));
+                assert_eq!(policy.cloud_allowed, cloud);
+                assert_eq!(policy.retention, base.retention);
+            }
+        }
     }
 
     #[test]

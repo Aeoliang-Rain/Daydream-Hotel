@@ -1,31 +1,131 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Daydream Hotel · 宿主交互原型</title>
-<style>
-*{box-sizing:border-box}body{margin:0;font:14px/1.6 system-ui;color:var(--ink);background:var(--bg);--ink:#18181b;--bg:#fafafa;--card:white;--line:#dedee3}
-body.dark{--ink:#fafafa;--bg:#121214;--card:#1c1c20;--line:#34343b}
-main{max-width:1040px;margin:4vh auto;padding:20px}header,nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-header{justify-content:space-between}h1{letter-spacing:-.03em}button,article,dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:inherit;padding:16px}
-button{cursor:pointer;font:inherit;padding:8px 12px;min-height:44px}button:hover,button:focus-visible{outline:2px solid #678ed5}section{display:grid;grid-template-columns:200px 1fr 240px;gap:16px;margin-top:24px}
-dialog{width:min(640px,95%);min-height:50vh;color:var(--ink)}dialog::backdrop{background:#10101970}dialog nav{margin-left:auto;height:32px;border:1px solid var(--line);border-radius:16px}dialog button{padding:0 10px;background:transparent;border:0}
-svg{vertical-align:middle;margin-right:8px}main.small{max-width:400px}main.small section{display:block}main.small article{margin:12px 0}
-@media(max-width:740px){section{display:block}article{margin:12px 0}}
-</style>
-<main><header><h1>Daydream Hotel</h1><nav><button id="theme">切换主题</button><button id="size">切换宽度</button></nav></header>
-可自托管的跨平台创意小程序平台 · 宿主交互原型
-<section><article>测试管理员<br>成员管理<p>邀请码注册<br>口令与 Passkey 登录</p></article>
-<article><h2>灵感大堂</h2><p>下面的卡片仅供预览宿主控件。</p>
-<button id="open"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 12h6m-3-3v6"/></svg>打开容器预览</button></article>
-<article><h2>最近动态</h2><p id="feed">暂时没有更新</p></article></section>
-<dialog><header>预览<nav><button id="star" aria-pressed="false">收藏</button><button id="talk">互动</button><button id="back">返回</button></nav></header>
-<p>宿主胶囊固定在右上角。</p><form hidden><label>留言 <input required maxlength="120"></label> <button>发送</button></form></dialog></main>
-<script>
-const el=id=>document.getElementById(id), modal=document.querySelector('dialog'), form=document.querySelector('form')
-el('theme').onclick=()=>document.body.classList.toggle('dark')
-el('size').onclick=()=>document.querySelector('main').classList.toggle('small')
-el('open').onclick=()=>modal.showModal()
-el('back').onclick=()=>modal.close()
-el('talk').onclick=()=>{form.hidden=!form.hidden;if(!form.hidden)form.elements[0].focus()}
-el('star').onclick=event=>{const b=event.currentTarget, on=b.getAttribute('aria-pressed')==='true';b.setAttribute('aria-pressed',String(!on));b.textContent=on?'收藏':'已收藏'}
-form.onsubmit=event=>{event.preventDefault();el('feed').textContent='测试管理员 · '+form.elements[0].value;form.reset();modal.close()}
-</script></html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>白日梦酒店 · 宿主交互示意</title>
+  <link rel="stylesheet" href="../../apps/web/v2/art/daydream.css">
+  <style>
+    * { box-sizing: border-box }
+    body {
+      margin: 0;
+      --ink: #1a3147; --dim: #425972; --bg: #f1f6fc; --panel: #fff;
+      --line: #c6d8e8; --accent: #00538a; --focus: #004d80;
+      --scene: url("../../apps/web/v2/art/day.svg");
+      font: 16px/1.6 var(--ddh-family-body);
+      background: var(--bg); color: var(--ink);
+    }
+    body.dark {
+      color-scheme: dark;
+      --ink: #f2f7ff; --dim: #c1d3e6; --bg: #121b2e; --panel: #1c2b40;
+      --line: #445875; --accent: #a8d6ff; --focus: #e5f3ff;
+      --scene: url("../../apps/web/v2/art/night.svg");
+    }
+    main { max-width: 920px; margin: 4vh auto; padding: 20px }
+    main.narrow { max-width: 400px }
+    header, nav, .brand, .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
+    header { justify-content: space-between }
+    h1, h2, h3, p { margin: 0 }
+    h1 { font: 600 24px/1.5 var(--ddh-family-display) }
+    h2 { font-size: 22px; margin-block: 20px 8px }
+    h3 { font-size: 18px }
+    p { color: var(--dim) }
+    button, input, article, dialog {
+      background: var(--panel); color: inherit; border: 1px solid var(--line);
+      border-radius: var(--ddh-radius-control); font: inherit; padding: 8px 14px;
+    }
+    button, input { min-height: var(--ddh-target-touch) }
+    button { cursor: pointer }
+    button:hover { border-color: var(--accent) }
+    button.primary, button[aria-pressed="true"] { background: var(--accent); color: var(--panel) }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px }
+    .scene {
+      height: clamp(120px, 22vh, 240px); margin-block: 20px;
+      background: var(--scene) center / cover; border-radius: var(--ddh-radius-feature);
+    }
+    article, dialog { border-radius: var(--ddh-radius-layer); padding: 20px }
+    .actions { margin-top: 16px }
+    dialog { width: min(560px, 94%); max-height: 90dvh; overflow: auto }
+    dialog::backdrop { background: rgb(12 31 49 / 55%) }
+    dialog header { justify-content: flex-end }
+    dialog button.close { border-radius: 24px }
+    dialog h2 { margin-top: 4px }
+    input { display: block; width: 100%; margin-block: 5px 12px }
+    label { display: block; margin-top: 12px }
+    ul { overflow-wrap: anywhere; padding-inline-start: 22px }
+    [role="status"] { margin-top: 12px; min-height: 1.6em }
+    @media (forced-colors: active) {
+      button[aria-pressed="true"] { outline: 2px solid Highlight }
+    }
+  </style>
+</head>
+<body data-ddh>
+  <main>
+    <header>
+      <div class="brand">
+        <img src="../../apps/web/v2/art/icon.svg" width="48" height="48" alt="星轨云鲸">
+        <h1>白日梦酒店</h1>
+      </div>
+      <nav aria-label="示意页选项">
+        <button id="theme" aria-pressed="false">深色主题</button>
+        <button id="size" aria-pressed="false">窄屏预览</button>
+      </nav>
+    </header>
+    <div class="scene" aria-hidden="true"></div>
+    <p>宿主交互示意。此页不连接酒店，刷新后清空演示数据。请使用虚构内容。</p>
+    <h2>梦境大厅</h2>
+    <article>
+      <h3>窗边便笺</h3>
+      <p>试写一条短笺，关闭后再打开，查看本页保留的内容。</p>
+      <div class="actions">
+        <button id="open" class="primary" aria-haspopup="dialog">打开预览</button>
+        <button id="star" aria-pressed="false">收藏</button>
+      </div>
+    </article>
+    <p id="feedback" role="status"></p>
+    <dialog aria-labelledby="title">
+      <header><button id="back" class="close">关闭梦境</button></header>
+      <h2 id="title">窗边便笺</h2>
+      <p>右上角的退出胶囊由宿主管理。</p>
+      <form>
+        <label>便笺内容<input required maxlength="120" autocomplete="off" autofocus></label>
+        <button class="primary">加入列表</button>
+      </form>
+      <ul aria-live="polite" aria-label="本页便笺"></ul>
+    </dialog>
+  </main>
+  <script>
+    const find = selector => document.querySelector(selector)
+    const modal = find("dialog")
+    const input = find("input")
+    const openButton = find("#open")
+    function toggle(selector, apply) {
+      const button = find(selector)
+      button.onclick = () => {
+        const next = button.getAttribute("aria-pressed") !== "true"
+        button.setAttribute("aria-pressed", String(next))
+        apply(next)
+      }
+    }
+    toggle("#theme", dark => document.body.classList.toggle("dark", dark))
+    toggle("#size", narrow => find("main").classList.toggle("narrow", narrow))
+    toggle("#star", saved => {
+      find("#feedback").textContent = saved ? "已收藏窗边便笺" : "已取消收藏"
+    })
+    openButton.onclick = () => modal.showModal()
+    find("#back").onclick = () => modal.close()
+    modal.onclose = () => openButton.focus()
+    find("form").onsubmit = event => {
+      event.preventDefault()
+      const text = input.value.trim()
+      if (text) {
+        const item = document.createElement("li")
+        item.textContent = text
+        find("ul").append(item)
+        input.value = ""
+      }
+      input.focus()
+    }
+  </script>
+</body>
+</html>

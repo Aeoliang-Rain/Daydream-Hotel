@@ -51,11 +51,7 @@ pub(crate) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value
     let expected_sha = layer["sha256"].as_str().ok_or(BAD)?;
     let memory = m["requirements"]["memoryMiB"].as_u64().ok_or(BAD)?;
     let timeout = Duration::from_millis(a["timeoutMs"].as_u64().ok_or(BAD)?.min(3000));
-    let cache_key = (
-        expected_sha.to_owned(),
-        digest(body_b64.as_bytes()),
-        memory,
-    );
+    let cache_key = (expected_sha.to_owned(), digest(body_b64.as_bytes()), memory);
     let cached = cache_get(&cache_key);
     let code = if cached.is_some() {
         None
@@ -85,6 +81,32 @@ pub(crate) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value
         .map_err(|_| Fault(408, "FUNCTION_TIMEOUT"))?
         .map_err(|_| Fault(503, "FUNCTION_FAILED"))?
         .map_err(|code| Fault(422, code))?;
+    checked_output(a, output, used)
+}
+
+fn checked_output(a: &Value, output: Value, used: u64) -> Res<(Value, u64)> {
+    // A record action may decline the business request. Its guest cannot
+    // supply an actor, a different table, an alternate verb or a revision.
+    if matches!(a["cloud"]["operation"].as_str(), Some("record" | "merge"))
+        && output == json!({"error":"BUSINESS_DENIED"})
+    {
+        return Err(Fault(403, "BUSINESS_DENIED"));
+    }
+    if a["cloud"]["operation"] == "record" && a["cloud"]["verb"] != "read" {
+        if a["cloud"]["verb"] == "delete" {
+            if output != json!({"delete":true}) {
+                return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+            }
+            return Ok((Value::Null, used));
+        }
+        if output.as_object().is_none_or(|o| o.len() != 1)
+            || !output["values"].is_object()
+            || output.to_string().len() > 8192
+        {
+            return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
+        }
+        return Ok((output["values"].clone(), used));
+    }
     // Merge guests return only a proposed patch. The public action receipt
     // is created by the records module after validation and a successful CAS.
     if a["cloud"]["operation"] == "merge" {
@@ -106,4 +128,45 @@ pub(crate) async fn execute(m: &Value, a: &Value, envelope: Value) -> Res<(Value
         return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
     }
     Ok((output["value"].clone(), used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_can_only_propose_values_on_its_own_table() {
+        let create = json!({"cloud":{"operation":"record","verb":"create"}});
+        let values = json!({"title":"公告"});
+        let result = checked_output(&create, json!({"values":values}), 10).unwrap();
+        assert_eq!(result, (values.clone(), 10));
+        for invalid in [
+            json!({"delete":true}),
+            json!({"values":values,"table":"staff"}),
+            json!({"values":values,"operation":"delete"}),
+            json!({"values":values,"id":"another-record"}),
+            json!({"values":values,"actor":"editor"}),
+            json!({"values":[]}),
+        ] {
+            assert_eq!(
+                checked_output(&create, invalid, 10).unwrap_err().1,
+                "FUNCTION_RESULT_DENIED"
+            );
+        }
+        assert_eq!(
+            checked_output(&create, json!({"error":"BUSINESS_DENIED"}), 10)
+                .unwrap_err()
+                .1,
+            "BUSINESS_DENIED"
+        );
+    }
+
+    #[test]
+    fn delete_must_be_an_explicit_business_result() {
+        let delete = json!({"cloud":{"operation":"record","verb":"delete"}});
+        assert!(checked_output(&delete, json!({"delete":true}), 10).is_ok());
+        assert!(checked_output(&delete, json!({"delete":false}), 10).is_err());
+        assert!(checked_output(&delete, json!({"delete":true,"table":"posts"}), 10).is_err());
+        assert!(checked_output(&delete, json!({"values":{}}), 10).is_err());
+    }
 }

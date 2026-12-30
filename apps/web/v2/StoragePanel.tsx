@@ -188,6 +188,7 @@ type Usage = {
   places: number;
   references: number;
   reclaimable: number;
+  stagingOverlap: number;
   target: string | null;
   previewCache: {
     bytes: number;
@@ -203,6 +204,7 @@ type Usage = {
     metadata: number;
     historical: number;
     staged: number;
+    reservedChunks: number;
     audit: number;
     source: number;
     packages: number;
@@ -223,7 +225,7 @@ const states: Record<string, string> = {
   live: "使用中",
   protected: "历史保护",
   upload: "上传中",
-  expired: "已过期",
+  expired: "已过期或取消",
   unreferenced: "无引用",
   unknown: "未知归属",
   all: "全部状态",
@@ -330,7 +332,6 @@ export function StoragePanel({
         "fileStorage",
         {
           includeTables: false,
-          allowPendingDatabaseSize: true,
           traveler: filter.traveler || null,
           dream: filter.dream || null,
           kind: filter.kind || null,
@@ -541,6 +542,11 @@ export function StoragePanel({
               </div>
             ))}
           </div>
+          {view.stagingOverlap > 0 && (
+            <small>
+              其中 {bytes(view.stagingOverlap)} 仍有上传暂存引用，已排除在可清理空间之外。
+            </small>
+          )}
           <small>
             显示 {view.groups.length} / {view.places}{" "}
             个组合，按逻辑大小降序。筛选只影响此处统计，容量与清理针对全酒店。
@@ -610,7 +616,31 @@ type CleanupPlan = {
   expired: number;
   references: number;
   objects: number;
-  protected: { file: string; point: string; bytes: number; captured: string; locked: boolean }[];
+  staged: number;
+  candidates: {
+    id: string;
+    traveler: string;
+    dream: string;
+    bytes: number;
+    estimated: number;
+    shared: number;
+    staged: number;
+    quarantined: boolean;
+    references: {
+      file: string;
+      part: number;
+      kind: string;
+      room: string | null;
+      reason: string;
+    }[];
+  }[];
+  protected: {
+    file: string;
+    point: string | null;
+    bytes: number;
+    captured: string | null;
+    locked: boolean | null;
+  }[];
 };
 function Cleanup({
   report,
@@ -698,19 +728,51 @@ function Cleanup({
         <>
           <p>
             过期或取消 {plan.expired} 条 · 历史无引用 {plan.references - plan.expired} 条 · 仍共享{" "}
-            {plan.shared} 个对象
+            {plan.shared} 个对象 · 仍有上传暂存引用 {plan.staged} 个对象
           </p>
           <strong>
             预计可移除 {plan.objects} 个对象，共 {bytes(plan.estimated)}
           </strong>
+          {plan.candidates.map((item) => (
+            <details key={item.id} style={{ overflowWrap: "anywhere" }}>
+              <summary>
+                对象 {item.id.slice(0, 12)} · {bytes(item.bytes)} · 本批移除{" "}
+                {item.references.length} 条引用 · 可回收 {bytes(item.estimated)}
+              </summary>
+              <p>对象编号 {item.id}</p>
+              <p>
+                旅者 {item.traveler} · 梦境 {item.dream}
+              </p>
+              {item.shared > 0 && <p>仍有 {item.shared} 条其他附件引用。</p>}
+              {item.staged > 0 && <p>仍有 {item.staged} 条上传暂存引用。</p>}
+              {item.quarantined && <p>已隔离，等待复核。</p>}
+              <ul>
+                {item.references.map((ref) => (
+                  <li key={`${ref.file}/${ref.part}`}>
+                    附件 {ref.file} · {ref.kind} ·{" "}
+                    {ref.part === -1 ? "基础缩略图" : `分片 ${ref.part}`} ·{" "}
+                    {states[ref.reason] ?? ref.reason}
+                    {ref.room && ` · 会话 ${ref.room}`}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ))}
           {plan.protected.length > 0 && (
             <>
-              <h4>恢复点正在保护的附件</h4>
+              <h4>受保护的附件</h4>
               <small>按大小展示前 20 份，每份列出一个保留原因。可回收空间为零。</small>
               {plan.protected.map((x) => (
                 <p key={x.file}>
-                  附件 {x.file.slice(0, 8)} · {bytes(x.bytes)} · {x.locked ? "锁定" : "自动"} ·{" "}
-                  {formatDateTime(new Date(x.captured))} · 恢复点 {x.point}
+                  附件 {x.file} · {bytes(x.bytes)} ·{" "}
+                  {x.point && x.captured ? (
+                    <>
+                      {x.locked ? "锁定" : "自动"} · {formatDateTime(new Date(x.captured))} · 恢复点{" "}
+                      {x.point}
+                    </>
+                  ) : (
+                    "受保留规则保护"
+                  )}
                 </p>
               ))}
             </>
@@ -1059,7 +1121,8 @@ function Overview({ view, refresh }: { view: Usage; refresh: () => void }) {
           记录及附件计费: m.current,
           非现用历史内容: m.historical,
           备份与版本索引: m.metadata,
-          暂存上传分片: m.staged,
+          上传中的分片: m.staged,
+          暂存对象去重后: m.reservedChunks,
           构建源码: m.source,
           已登记版本: m.packages,
           操作审计: m.audit,

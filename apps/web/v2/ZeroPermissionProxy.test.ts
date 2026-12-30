@@ -1,36 +1,22 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import vm from "node:vm";
 import { describe, expect, it, vi } from "vitest";
-import {
-  type Action,
-  type Invocation,
-  type Program,
-  bytes,
-} from "../../../platform/sdk/src/program";
+import { resolveBusiness } from "../../../platform/sdk/src/local-business";
+import type { Action, Invocation, Program } from "../../../platform/sdk/src/program";
 import { findRequiredLocalLayers, resolveLocalProxyCall } from "./LocalProxy";
 
 function loadExample(name: string): Program {
-  const full = resolve(__dirname, "../../../platform/examples", name, "dream.json");
+  const full = resolve(__dirname, "../../../platform/fixtures/programs", name, "dream.json");
   return JSON.parse(readFileSync(full, "utf8")) as Program;
 }
 
 function makeBridgeRunner(program: Program) {
-  const cache = new Map<string, (call: Invocation) => unknown>();
-  return async (layerId: string, call: Invocation) => {
-    let fn = cache.get(layerId);
-    if (!fn) {
-      const layer = program.layers[layerId];
-      if (!layer) throw Error(`Missing layer ${layerId}`);
-      const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes(layer));
-      const sandbox: Record<string, unknown> = {};
-      vm.runInNewContext(`${source}\n;globalThis.__Dream = Dream;`, sandbox, { timeout: 200 });
-      const dream = sandbox.__Dream as { invoke: (c: Invocation) => unknown };
-      fn = (c) => dream.invoke(c);
-      cache.set(layerId, fn);
-    }
-    return fn(call);
-  };
+  return async (intent: Invocation) => ({
+    ...(await resolveBusiness(program, "main", intent, async () => {
+      throw Error("UNEXPECTED_WASM");
+    })),
+    ticket: crypto.randomUUID(),
+  });
 }
 
 describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", () => {
@@ -107,7 +93,7 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
     expect(decision).toEqual({ allowed: false, error: "LOCAL_BACKEND_REQUIRED" });
   });
 
-  it("routes all 11 JS-bridge examples through their compiled local bridge and blocks cross-capability calls", async () => {
+  it("runs signed JS policies for eleven examples and rejects direct transport requests", async () => {
     const cases: {
       example: string;
       allowed: Invocation;
@@ -218,9 +204,39 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
     for (const tc of cases) {
       const pkg = loadExample(tc.example);
       const runner = makeBridgeRunner(pkg);
-      const ok = await resolveLocalProxyCall(pkg, "main", tc.allowed, pkg.actions, runner);
+      const names: Record<string, string> = {
+        capture: "share.microphone",
+        clipboard: "paste.text",
+        conductor: "assistant.find",
+        courier: "chat.device",
+        keepsake: "open.journal",
+        location: "journey.once",
+        points: "visit.checkIn",
+        reminder: "timer.status",
+        satchel: "bag.privateNotes.get",
+        tandem: "trip.advance",
+        weather: "weather.developer",
+      };
+      const intent = {
+        name: names[tc.example]!,
+        version: 1,
+        input:
+          tc.example === "tandem"
+            ? tc.allowed.input
+            : tc.example === "capture"
+              ? { background: false }
+              : {},
+      };
+      const ok = await resolveLocalProxyCall(pkg, "main", intent, pkg.actions, runner);
+      if (ok.allowed) {
+        expect(ok.module).toBe("bridge");
+        expect(ok.ticket).toBeTruthy();
+        expect(ok.call.name).toBe(tc.example === "courier" ? "secure.mls.device" : tc.allowed.name);
+      }
+      expect(
+        await resolveLocalProxyCall(pkg, "main", tc.allowed, pkg.actions, runner),
+      ).toMatchObject({ allowed: false });
       expect(ok.allowed, `${tc.example} should allow ${tc.allowed.name}`).toBe(true);
-      if (ok.allowed) expect(ok.viaLayer).toBe("bridge");
       for (const bad of tc.denied) {
         const denied = await resolveLocalProxyCall(pkg, "main", bad, pkg.actions, runner);
         expect(denied, `${tc.example} should deny ${bad.name}`).toEqual({
@@ -270,13 +286,13 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
         { name: "compute.load", version: 1, input: { mode: "session", module: "compass" } },
         [],
       ),
-    ).toMatchObject({ allowed: true, viaLayer: "compass" });
+    ).toMatchObject({ allowed: true, call: { name: "compute.load" } });
 
     // Declared WASM local actions (notes) remain allowed, while direct host calls fail closed.
     const notes = loadExample("notes");
     expect(
       await resolveLocalProxyCall(notes, "main", { name: "notes.list", version: 1, input: {} }, []),
-    ).toMatchObject({ allowed: true, viaLayer: "notebook" });
+    ).toMatchObject({ allowed: true, call: { name: "notes.list" } });
     expect(
       await resolveLocalProxyCall(
         notes,
@@ -286,7 +302,7 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
       ),
     ).toEqual({ allowed: false, error: "OPERATION_DENIED" });
 
-    // Processor-backed capture.process (pulse) remains allowed, while raw capture.start is denied.
+    // A processor declaration cannot replace a live invocation by that processor.
     const pulse = loadExample("pulse");
     expect(
       await resolveLocalProxyCall(
@@ -299,7 +315,7 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
         },
         [],
       ),
-    ).toMatchObject({ allowed: true, viaLayer: "meter" });
+    ).toMatchObject({ allowed: false, error: "OPERATION_DENIED" });
     expect(
       await resolveLocalProxyCall(
         pulse,
@@ -313,7 +329,7 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
       ),
     ).toEqual({ allowed: false, error: "OPERATION_DENIED" });
 
-    // Declared one-hop cloud action (relay) remains allowed, while direct privileged namespaces fail closed.
+    // A local-to-cloud dependency only permits the actual module to request the action.
     const relay = loadExample("relay");
     const cloudActions = relay.actions.filter((a) => relay.layers[a.layer]?.role === "cloud");
     expect(
@@ -323,7 +339,7 @@ describe("zero-permission frontend proxy & isolated local bridges (R11 V48)", ()
         { name: "points.claim", version: 1, input: {} },
         cloudActions,
       ),
-    ).toMatchObject({ allowed: true, viaLayer: "notebook" });
+    ).toMatchObject({ allowed: false, error: "OPERATION_DENIED" });
     expect(
       await resolveLocalProxyCall(
         relay,

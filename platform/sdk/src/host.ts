@@ -1,5 +1,4 @@
 import type { SealedCommand, SecureRequest } from "./e2ee.js";
-import { type FileCommand, fileCommands } from "./files.js";
 import {
   type Bridge,
   type Capabilities,
@@ -12,7 +11,7 @@ export type PackageIdentity = {
   dream: string;
   version: string;
   digest: string;
-  sdk: 1 | 2 | 3 | 4;
+  sdk: 5;
 };
 export type Transport = <T>(command: string, data?: unknown) => Promise<T>;
 export function bindHost(
@@ -100,13 +99,23 @@ export function bindHost(
           "messages.list",
           "messages.read",
           "history.status",
+          "history.requestRecovery",
         ].includes(cmd)
       )
         throw Error("PRIVATE_SESSION");
 
+      if (
+        cmd === "history.requestRecovery" &&
+        (!payload ||
+          typeof payload !== "object" ||
+          Array.isArray(payload) ||
+          Object.keys(payload).length)
+      )
+        throw Error("OPERATION_DENIED");
       const value = await protectedHost.request<T>(cmd, payload);
       if (cmd === "messages.read") isolated = true;
       if (closed || blocked) throw Error("CLOSED");
+      if (cmd === "history.requestRecovery") return { completed: false } as T;
       return structuredClone(value);
     },
     getEnvSnapshot: () => structuredClone(snapshot),
@@ -125,27 +134,20 @@ export function bindHost(
       return structuredClone(result);
     },
     restart: renew,
-    async request<T>(cmd: FileCommand | "check" | "read" | "write" | "delete", args: unknown) {
-      if (closed || (blocked && cmd !== "check"))
-        throw Error(closed ? "CLOSED" : "UPDATE_REQUIRED");
-      if (![...fileCommands, "check", "read", "write", "delete"].includes(cmd))
-        throw Error("DENIED");
-      if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
-      if (epoch === undefined && cmd !== "check") await bridge.request("check", {});
-      if (isolated && cmd !== "check") throw Error("PRIVATE_SESSION");
-      if (closed || (blocked && cmd !== "check")) throw Error("CLOSED");
+    async request<T>(cmd: "check", _args: unknown) {
+      if (closed) throw Error("CLOSED");
+      if (cmd !== "check") throw Error("DENIED");
       try {
-        const response = await call<Update & { result: T }>(cmd, {
-          ...structuredClone(args as object),
+        const response = await call<Update>(cmd, {
           ...fixed,
           epoch,
         });
-        if (closed || (blocked && cmd !== "check")) throw Error("CLOSED");
+        if (closed) throw Error("CLOSED");
         if (epoch !== undefined && epoch !== response.epoch) throw Error("DATA_GENERATION_CHANGED");
         epoch = response.epoch;
         notify(response);
         if (closed || blocked) throw Error("CLOSED");
-        return cmd === "check" ? (response as T) : response.result;
+        return response as T;
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
         if (code === "VERSION_REVOKED" || code === "UPDATE_REQUIRED")

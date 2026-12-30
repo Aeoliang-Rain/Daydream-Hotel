@@ -29,10 +29,13 @@ fn cap<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
         | "secure.members.invite"
         | "secure.members.remove"
         | "secure.history.status"
+        | "secure.history.requestRecovery"
         | "secure.messages.read"
         | "secure.messages.list"
         | "secure.messages.send"
+        | "secure.messages.pending"
         | "secure.messages.retry"
+        | "secure.messages.discard"
         | "secure.messages.retract"
         | "secure.attachments.open"
         | "secure.attachments.prepare"
@@ -104,10 +107,12 @@ fn enabled(pkg: &Value, module: &str, source: &str, op: &str, scope: &str) -> bo
                 "secure.sessions.open" => {
                     matches!(scope, "read" | "send") && includes(flags, scope)
                 }
-                "secure.messages.read" | "secure.messages.list" | "secure.history.status" => {
+                "secure.messages.read" | "secure.messages.list" | "secure.history.status"
+                | "secure.history.requestRecovery" => {
                     includes(flags, "read")
                 }
-                "secure.messages.send" | "secure.messages.retract" | "secure.messages.retry" => {
+                "secure.messages.send" | "secure.messages.retract" | "secure.messages.retry"
+                | "secure.messages.pending" | "secure.messages.discard" => {
                     includes(flags, "send")
                 }
                 _ if s.starts_with("secure.members.") => includes(flags, "members"),
@@ -161,6 +166,7 @@ pub(super) struct Challenge {
     pub(super) approved: bool,
     pub(super) ticket: String,
     pub(super) command: Value,
+    pub(super) call: Value,
     pub(super) bytes: usize,
 }
 
@@ -186,6 +192,11 @@ pub(super) fn offer(
     if !args.is_object() || request.as_object().is_none_or(|o| o.len() != 2) {
         return Err(DENIED);
     }
+    if let Some(name) = op.strip_prefix("secure.")
+        && !business::secure_allowed(&pkg["layers"][module]["secure"], name, args)
+    {
+        return Err(DENIED);
+    }
     let scope = cap(op, args)?;
     let declaration = declarations(pkg, module, source)
         .into_iter()
@@ -195,7 +206,7 @@ pub(super) fn offer(
         return Err(DENIED);
     }
     let ticket = key();
-    let bytes = serde_json::to_vec(command).map_err(|_| INVALID)?.len() + ticket.len();
+    let bytes = serde_json::to_vec(command).map_err(|_| INVALID)?.len() + ticket.len() + serde_json::to_vec(request).map_err(|_|INVALID)?.len();
     let prompt = json!({"access":{"id":command["id"],"ticket":ticket,"module":module,
         "digest":pkg["layers"][module]["sha256"],"declaration":declaration,
         "call":{"name":op,"input":args,"version":1}}});
@@ -204,6 +215,7 @@ pub(super) fn offer(
             approved: false,
             ticket,
             command: command.clone(),
+            call: prompt["access"]["call"].clone(),
             bytes,
         },
         prompt,
@@ -213,6 +225,71 @@ pub(super) fn offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outbox_requires_local_send_and_exact_session_input() {
+        let mut p = json!({
+            "layers": {
+                "ui":{"role":"frontend","allow":["chat.manage"],"requires":{"writer":1}},
+                "writer":{"role":"local","interface":1,"secure":["send"],"services":[
+                    {"source":"ui","action":"chat.manage","operation":"","scope":"","purpose":"管理本机待送消息"}
+                ]}
+            },
+            "actions":[{"layer":"writer","name":"chat.manage","risk":"low","permission":"compute","audience":["ui"]}]
+        });
+        let cmd = json!({"name":"chat.manage","id":key()});
+        for (op, args) in [
+            ("secure.messages.pending", json!({"ref":key()})),
+            ("secure.messages.discard", json!({"ref":key(),"id":key()})),
+        ] {
+            let req = json!({"name":op,"input":args});
+            let call = json!({"name":op,"input":args,"version":1});
+            p["layers"]["writer"]["services"][0]["operation"] = json!(op);
+            validate(&p).unwrap();
+            let (challenge, _) = offer(&p, "ui", "writer", &cmd, &req).unwrap();
+            assert_eq!(challenge.call, call);
+            assert!(!challenge.approved);
+            assert!(offer(&p, "ui", "ui", &cmd, &req).is_err());
+            assert!(offer(&p, "ui", "writer", &json!({"name":"chat.other"}), &req).is_err());
+            for flags in [json!([]), json!(["read","members","media"])] {
+                p["layers"]["writer"]["secure"] = flags;
+                assert!(validate(&p).is_err());
+                assert!(offer(&p, "ui", "writer", &cmd, &req).is_err());
+            }
+            p["layers"]["writer"]["secure"] = json!(["send"]);
+            for field in ["ref", "id", "fileId"] {
+                let mut extra = req.clone();
+                extra["input"][field] = json!(Uuid::nil().to_string());
+                assert!(offer(&p, "ui", "writer", &cmd, &extra).is_err());
+                if args.get(field).is_some() {
+                    extra["input"].as_object_mut().unwrap().remove(field);
+                    assert!(offer(&p, "ui", "writer", &cmd, &extra).is_err());
+                }
+            }
+        }
+    }
+    #[test]
+    fn history_help_is_an_empty_read_only_request() {
+        let op = "secure.history.requestRecovery";
+        let mut p = json!({
+            "layers":{
+                "ui":{"role":"frontend","allow":["sample.help"],"requires":{"reader":1}},
+                "reader":{"role":"local","interface":1,"secure":["read"],"services":[
+                    {"source":"ui","action":"sample.help","operation":op,"scope":"","purpose":"查看历史恢复条件"}
+                ]}
+            },
+            "actions":[{"layer":"reader","name":"sample.help","risk":"low","permission":"compute","audience":["ui"]}]
+        });
+        let cmd=json!({"name":"sample.help","id":key()});
+        let req=json!({"name":op,"input":{}});
+        assert!(validate(&p).is_ok());
+        assert!(offer(&p,"ui","reader",&cmd,&req).is_ok());
+        assert!(offer(&p,"ui","reader",&cmd,&json!({"name":op,"input":{"device":key()}})).is_err());
+        for flags in [json!(["send"]),json!(["members","media"])] {
+            p["layers"]["reader"]["secure"]=flags;
+            assert!(validate(&p).is_err());
+            assert!(offer(&p,"ui","reader",&cmd,&req).is_err());
+        }
+    }
     #[test]
     fn grant_is_specific_to_receiver_service_and_caller() {
         let mut m = json!({

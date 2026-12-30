@@ -134,7 +134,20 @@ type Row = {
   saved: boolean;
   policy: Settings;
 };
+const serviceLabels: Record<string, string> = {
+  business: "酒店业务",
+  delivery: "消息与更新",
+  identity: "登录与审批",
+  repository: "代码仓库",
+};
+const serviceProblems: Record<string, string> = {
+  SERVICE_REVOKED: "酒店已撤销连接",
+  SERVICE_EXPIRED: "连接配置已过期",
+  CONNECTION_REVIEW_REQUIRED: "等待核对连接变更",
+  ENTRY_CHANGED: "酒店入口已变化",
+};
 type Summary = {
+  issues?: { service: string; reason: string }[];
   desktop?: boolean;
   windows?: Record<string, string>;
   profiles: Row[];
@@ -144,6 +157,8 @@ type Summary = {
 };
 export function profileError(e: unknown) {
   if (e instanceof Error) {
+    if (Object.hasOwn(serviceProblems, e.message))
+      return serviceProblems[e.message] ?? "连接已暂停，请重新核对。";
     if (e.message === "OFFLINE_UNAVAILABLE")
       return "酒店暂时无法连接，当前账号没有可用的离线梦境。请重试或改选其他酒店。";
     if (e.message === "SIGNED_OUT" || e.message === "NATIVE_EXPIRED")
@@ -199,6 +214,14 @@ export function NativeAccounts({
     try {
       const result = await post("accounts", { action, target });
       if (result.boot) return;
+      if (action === "reviewConnection")
+        report(
+          result.discovered !== true
+            ? "暂时无法核对酒店入口。仅可继续使用仍有效的连接设置，请稍后重试。"
+            : result.issues?.length
+              ? "部分服务仍暂停，请查看连接状态。"
+              : "已核对当前账号连接。",
+        );
       if (result.revoked === false)
         report("已移除本机登录信息。酒店暂未确认会话撤销，请在酒店的会话管理中核对。");
     } catch (e) {
@@ -225,6 +248,18 @@ export function NativeAccounts({
               ? `当前会话：${activePreset}`
               : `账号保存：${savePolicy}`}
         </p>
+      )}
+      {signed && (
+        <div className="stack">
+          {summary?.issues?.map(({ service, reason }) => (
+            <small key={service}>
+              {serviceLabels[service]} · {serviceProblems[reason] ?? "连接已暂停"}
+            </small>
+          ))}
+          <Button disabled={busy} onClick={() => void run("reviewConnection")}>
+            重新核对连接
+          </Button>
+        </div>
       )}
       {summary?.desktop && (
         <Field label="关闭最后一个窗口时">

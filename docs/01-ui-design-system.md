@@ -1,264 +1,84 @@
-# Daydream Hotel UI 设计系统与跨端交互规范
+# 白日梦酒店 UI 设计系统与跨端交互规范
 
-- **文档编号**：`DH-SPEC-01`
-- **版本**：`v2.0.0`
-- **设计基准**：**Microsoft Fluent 2 Design System**
-- **组件与图标底座**：`@fluentui/react-components` + `@fluentui/react-icons`
-- **样式实现**：Fluent UI v9 语义令牌 + `packages/ui/src/theme.css` 中的 Tailwind 语义别名 + 语义化 Tailwind 类
-- **自动化门禁**：`scripts/check-guards.mjs`、Biome、TypeScript 严格模式
+旅者端、造梦空间和酒店后台共用 Fluent 2 设计语言。开发时从[界面入口](../apps/web/v2/main.tsx)、[基础样式](../apps/web/v2/hotel.css)和[多端调试指南](../apps/web/v2/EnvironmentPreview.md)开始。这里列出设计要求与复验方法。平台支持范围、实际设备和检查结果按[验收指南](../platform/acceptance.md)分别记录。
 
-> **适用范围**　`v2.0.0` 是本规范的版本。共享组件沿用 Fluent 2 的语义令牌、焦点和键盘交互要求。下文的旧宿主路由、页面布局与小程序容器示例用于兼容回归。验收 0.3.1 时，按[多端调试指南](../apps/web/v2/EnvironmentPreview.md)分别检查旅者、造梦空间和后台，结合[界面入口](../apps/web/v2/main.tsx)和[样式检查脚本](../scripts/check-guards.mjs)核对实现。其他版本见[文档导航](README.md)。
+## 品牌和主题
 
----
+- **星轨云鲸**是三款产品共用的标志。浅色用「云海酒店」，深色用「星轨夜车」。保留主要构图和控件层级，切换主题时保持焦点、滚动位置、未提交内容与梦境运行状态。
+- 界面以 `@fluentui/react-components` 和 `@fluentui/react-icons` 为基础。通过 `FluentProvider` 应用主题，按用途取前景、表面、描边、圆角、阴影和间距令牌。文字、边框与状态图标需在两套主题下可辨。选中、错误、停用等信息辅以文字或形态。
+- 图标使用 SVG。自绘小图标优先取 24 × 24 视口和圆角描边，跟随语义前景色。品牌图形与场景使用 SVG 或原创 3D，避免用 Emoji 充当图标。公开的梦境资料通过受控显示组件加载，禁止执行上传内容中的脚本。
+- 登录背景用 3D 场景表现云鲸盘旋、列车行驶和镜头运动。切换昼夜时保持表单可读。初次声明、减少动效偏好、渲染能力不足或动画暂停时，使用匹配主题的静态画面。认证页面独立呈现，禁止向外部认证页注入业务内容。
+- 预览渠道显示 `Preview` 标识，使用构建版本判断。核对登录界面和登录后界面，不为此额外发起请求。
 
-## 1. 技术底座与自动化门禁
+## 排版与间距
 
-### 1.1 组件、令牌与图标
+字体、来源与许可见[随包字体说明](../apps/web/v2/art/fonts/attribution.md)。打包时保留三套字体的许可和声明。用实际交付文件核对字形覆盖、回退和字重。
 
-1. **组件库**：全站只使用 `@fluentui/react-components` 及其在 `@daydream/ui` 中的受控封装。`packages/ui/src/primitives.tsx` 在保留现有导出的同时，统一透传 Fluent 2 原生组件：
-   `Accordion`、`AccordionHeader`、`AccordionItem`、`AccordionPanel`、`Body1`、`Body2`、`Caption1`、`Caption2`、`Divider`、`DrawerBody`、`DrawerHeader`、`DrawerHeaderTitle`、`Field`、`InlineDrawer`、`Link`、`MessageBar`、`MessageBarActions`、`MessageBarBody`、`MessageBarTitle`、`OverlayDrawer`、`Persona`、`ProgressBar`、`Spinner`、`Subtitle1`、`Subtitle2`、`Switch`、`Tab`、`TabList`、`Title2`、`Title3`、`Tooltip`。
-2. **语义令牌**：`packages/ui/src/theme.css` 通过 `@theme inline` 将 Fluent UI v9 语义令牌映射为项目 Tailwind 语义类，例如 `bg-background`、`bg-card`、`bg-secondary`、`text-foreground`、`text-muted-foreground`、`text-accent`、`text-destructive`、`border-border`、`rounded-lg`、`shadow-xs`。自定义 CSS 只允许使用 `var(--color...)`、`var(--spacing...)`、`var(--borderRadius...)`、`var(--strokeWidth...)`、`var(--shadow...)` 等已锁定令牌。
-3. **图标库**：统一使用 `@fluentui/react-icons` 的纯 SVG 组件。小程序自定义图标使用 `24x24` 视口、`1.75` 圆角描边并跟随父容器语义前景色，不允许硬编码颜色。
-4. **主题模式**：浅色、深色与高对比度由 `FluentProvider` 分别切换 `webLightTheme`、`webDarkTheme` 与 `teamsHighContrastTheme`，禁止维护第二套独立色板。
-
-### 1.2 强制红线与 `scripts/check-guards.mjs`
-
-以下约束由 `scripts/check-guards.mjs` 在构建与测试前自动扫描 `apps`、`packages`、`plugins`、`templates` 并强制拦截，违者构建失败：
-
-| 门禁代码 | 强制规则 | 说明 |
+| 用途 | 字体及令牌 | 检查点 |
 | --- | --- | --- |
-| `ZERO-EMOJI` | 文本、注释、文档示例与清单零 Emoji | 所有图形符号必须是 SVG 图标组件 |
-| `USE-TOKEN` | 零原始色值、零未令牌化尺寸与阴影 | 禁止十六进制色值、函数式颜色写法、CSS 颜色名，以及未令牌化的内联 `style` 颜色、背景、边框、字号、圆角、阴影属性 |
-| `SECRET` | 零秘密泄漏 | 禁止在前端源码写入内部代理密钥或门禁请求头值 |
-| `SYNTAX` | 严格语法与格式化 | 必须通过 Biome 格式化、组织导入与 TypeScript 严格模式（含 `noImplicitOverride`） |
+| 界面正文 | Noto Sans SC，`--ddh-family-body` | 正文使用 `--fontSizeBase300`，说明文字可换行 |
+| 页面与分区标题 | `--fontSizeBase600`、`--fontSizeBase400`，半粗体 | 侧栏收放及切页时保持关键标题位置稳定 |
+| 品牌、迎宾与少量标题 | Noto Serif SC，`--ddh-family-display` | 字形不足时回退到正文字体 |
+| 代码、指纹、长标识和输入参数 | JetBrains Mono，`--ddh-family-mono` | 允许长串换行。需核验的标识完整可读，敏感路由值默认遮挡 |
+| 辅助信息和计数 | `Caption1` 等辅助字号，数字可用 `tabular-nums` | 可见标签和说明建议至少 12 CSS 像素，关键动作不能只用弱化文字 |
 
-团队成员提交前应确保：`pnpm check:guards`、`pnpm lint`、`pnpm typecheck` 与 `pnpm test` 全部通过。注意：文档示例与代码注释同样不得出现任何 Emoji 字符。
+常用字重为 400、500、600。布局以 4 CSS 像素为间距基准，优先采用 Fluent 水平和垂直间距及圆角令牌。触摸操作的独立热区至少 44 × 44 CSS 像素。底部固定导航每项至少高 48 CSS 像素，另留底部安全区。收藏和菜单使用独立热区，操作后不误开卡片。
 
-### 1.3 小程序图标预设色板
+## 键盘、焦点与可访问性
 
-平台统一通过 `@daydream/contracts` 的 `ACCENT_PRESET_TOKENS` 将六组预设映射到语义令牌，禁止在组件内书写具体色值：
-
-| 预设枚举名 | 推荐场景 | 前景令牌 | 容器背景令牌 |
-| --- | --- | --- | --- |
-| `amber` | 餐饮、抽签、日常娱乐 | `var(--colorPaletteDarkOrangeForeground1)` | `var(--colorPaletteDarkOrangeBackground1)` |
-| `emerald` | 记账、分摊、清单打卡 | `var(--colorPaletteGreenForeground1)` | `var(--colorPaletteGreenBackground1)` |
-| `indigo` | 脑洞提案、知识库、效率工具 | `var(--colorPalettePurpleForeground2)` | `var(--colorPalettePurpleBackground2)` |
-| `rose` | 影音排片、纪念日、相册 | `var(--colorPaletteRedForeground1)` | `var(--colorPaletteRedBackground1)` |
-| `cyan` | 出行、天气、状态监控 | `var(--colorPaletteTealForeground2)` | `var(--colorPaletteTealBackground2)` |
-| `slate` | 系统工具、调试辅助 | `var(--colorPaletteSteelForeground2)` | `var(--colorPaletteSteelBackground2)` |
-
----
-
-## 2. 排版、间距与圆角令牌
-
-### 2.1 Fluent 2 排版层级
-
-1. **三档字重**：只允许 `400`（`font-normal`）、`500`（`font-medium`）、`600`（`font-semibold`），禁止 `font-bold` 及更高字重。
-2. **最小字号**：任何可见文案、徽标与标签不得小于 `12px`（`text-xs`）。
-3. **等宽数字**：金额、计数、时间戳与房间门牌统一添加 `tabular-nums`；密钥标识、Base64 公钥、SHA-256 指纹与错误标识统一使用 `font-mono break-all`。
-4. **排版映射**：
-
-| 角色 | 推荐类或 Fluent 组件 | 说明 |
-| --- | --- | --- |
-| 页面标题 | `text-lg font-semibold tracking-[-0.020em]` / `Title3` | 大堂、动态、设置等主标题 |
-| 分区标题与卡片标题 | `text-sm font-semibold` / `CardTitle`（`Subtitle2`） | 卡片、面板与对话框标题 |
-| 正文 | `text-sm leading-relaxed` / `Body1` | 消息流、表单与说明正文 |
-| 辅助元信息 | `text-xs text-muted-foreground` / `Caption1` | 时间、作者、计数与指纹标签 |
-| 按钮与导航项 | `text-xs font-medium` 或 `font-semibold` | 高 40px 的桌面导航项，高不小于 48px 的移动 Tab |
-
-### 2.2 间距、圆角与触控热区
-
-- 间距优先使用 `var(--spacingHorizontal...)` / `var(--spacingVertical...)` 令牌或对应的 Tailwind 语义间距类，保持 4px 基准节奏。
-- 圆角使用 `var(--borderRadiusSmall)`、`var(--borderRadiusMedium)`、`var(--borderRadiusLarge)`、`var(--borderRadiusXLarge)`、`var(--borderRadiusCircular)` 或对应 `rounded-*` 类。
-- 移动端独立可交互控件触控热区不小于 `44x44px`；底部固定 TabBar 每个导航项触控高度 `>= 48px`，并叠加 `env(safe-area-inset-bottom, 0px)` 底部安全区。
-- 收藏按钮必须保留 `h-11 w-11`（`44x44px`）独立热区，并通过 `event.stopPropagation()` 阻止触发卡片跳转；WASI 能力授权按钮使用 Fluent `Button`。
-
----
-
-## 3. 表单与输入控件焦点规范（强制）
-
-### 3.1 禁止叠加自定义黑框
-
-全局 `.dh-surface :focus-visible` 选择器会误命中 Fluent 2 `Input`、`Textarea`、`Select` 内部原生元素，导致输入控件获得焦点时出现非 Fluent 2 的粗黑外框。该全局选择器已从 `packages/ui/src/theme.css` 永久删除，任何视图、组件或全局样式均不得重新引入。
-
-输入类控件聚焦统一由 Fluent UI v9 官方 2px 品牌底部焦点指示条呈现，内部原生元素不叠加浏览器默认外框或自定义 outline：
-
-```css
-.fui-Input input:focus-visible,
-.fui-Textarea textarea:focus-visible,
-.fui-Select select:focus-visible {
-  outline: none;
-}
-```
-
-同时严禁针对 `.fui-Input input`、`.fui-Textarea textarea`、`.fui-Select select` 追加自定义 `border`、`box-shadow`、`outline` 或伪元素焦点环。
-
-### 3.2 前置图标必须使用原生插槽
-
-搜索框、筛选框等带前置或后置图标的输入控件必须使用 Fluent Input 的原生 `contentBefore` / `contentAfter` 插槽，禁止使用 `relative` 外层容器加绝对定位图标和 `pl-9` 手动留白：
+1. `Input`、`Textarea`、`Select` 保留 Fluent 的输入焦点指示条。避免用全局 `:focus-visible` 选择器向内部原生输入叠加粗框、阴影或第二道焦点环。其他可聚焦控件应有清晰轮廓。禁止全局清除焦点。
+2. 搜索、筛选等输入框用 `contentBefore`、`contentAfter` 放置图标，配可访问名称。纯装饰图标标记为 `aria-hidden`。验证错误靠近字段并说明修正方法。
+3. 用键盘遍历按钮、菜单、标签页、分隔线和卡片。对话框打开后移入焦点，关闭后回到发起控件。列表返回时定位到原卡片。同一梦境出现在多组列表时应回到原来的一项。
+4. 在 `forced-colors: active` 下检查系统高亮、焦点、分隔和弹层边界。正文与背景达到 WCAG AA 对比度要求。放大字体时允许换行与滚动，保留全部关键操作。
+5. 尊重 `prefers-reduced-motion: reduce`，缩短过渡并关闭平滑滚动，保留静态反馈。普通列表避免逐项延迟入场。
 
 ```tsx
 <Input
-  contentBefore={<Search aria-hidden="true" />}
-  value={searchQuery}
-  onChange={(_, data) => setSearchQuery(data.value)}
-  placeholder="搜索小程序、门牌或作者..."
-  className="sm:w-64"
+  aria-label="搜索梦境"
+  contentBefore={<SearchRegular aria-hidden="true" />}
+  value={query}
+  onChange={(_, data) => setQuery(data.value)}
+  placeholder="输入名称、简介或类型"
 />
 ```
 
-### 3.3 非输入控件与无障碍降级
+## 连接、声明与授权
 
-1. **非输入控件**：按钮、菜单、标签页、卡片链接等沿用 Fluent UI v9 标准 Tabster 键盘焦点环。菜单单选项保留独立焦点规则：
+首次使用展示软件声明，随后核对酒店入口及允许的登录方式。区分软件声明、酒店与梦境的用户协议和隐私说明、具体数据处理同意及能力授权。关闭或返回不算确认。展示加载、可用、取消和失败状态，保留可恢复的草稿。
 
-```css
-.fui-FluentProvider [role="menuitemradio"]:focus-visible {
-  outline: var(--strokeWidthThick) solid var(--colorStrokeFocus2);
-  outline-offset: var(--spacingHorizontalXXS);
-}
-```
+常规连接只需入口 URL。将代理、请求头和 Cookie 放在高级设置中。收到[连接邀请](../platform/connection-invites.md)时先本地展示独立草稿，标明目标酒店和代理，等待本人核对后再连接。失败或取消不得替换已有账号。切号后清除前一账号的业务界面及待发请求。
 
-2. **高对比度强制色彩**：`@media (forced-colors: active)` 下，焦点轮廓映射到系统高亮色，输入控件恢复可见 outline；卡片、对话框与菜单弹出层补充系统文本色边框，确保键盘焦点与层级边界在 Windows 高对比度模式下依然清晰。
-3. **减少动效**：`@media (prefers-reduced-motion: reduce)` 下将动画与过渡时长压缩到最低，并禁用平滑滚动。
-4. **数字输入**：需要步进调节时使用 `@daydream/ui` 的 `NumberStepper`，不暴露浏览器原生上下微调箭头。
+五种登录预设只填写初始选项。高风险能力和隐私读取默认关闭。未提前选择时，按具体操作检查已有授权，必要时请求本人确认。设置页只显示摘要，修改与撤销进入相应的独立管理界面。界面必须区分「未选择」「需确认」「已拒绝」「酒店未开放」与「设备不支持」。
 
----
+## 导航与产品视图
 
-## 4. 核心视图规范
+- 桌面和平板保留左侧栏，点击云鲸标志收放。标志、图标、头像在两种状态下保持原位、等大、同轴，距边框一致。手机使用分组清单，桌面直达分类，平板随形态调整。三端的分类、顺序和设置归属一致。
+- 三款产品分别提供可复制的 AI 操作说明。按当前产品列出可用操作和授权步骤，剔除账号秘密、私有连接配置与用户输入。复制说明不会授予操作权。
+- 旅者首页「我的美梦」按收藏顺序展示，常用项在前。支持排序和快捷方式。「梦境大厅」提供顶部搜索、类型目录、酒店精选、使用榜、在线榜、评分榜和按上架时间倒序的列表。切入类型目录后，原按钮在相同位置变为返回。详情包含介绍、图片、评分和评论。
+- 卡片提示设备适配情况。加载时预留接近真实内容的空间。仅在成功返回空列表后显示空态。网络失败给出重试，签名或版本异常说明阻断原因。保存失败时恢复原状态并说明原因。刷新目录不得重启运行中的梦境。
+- 造梦空间分别呈现项目、调试、构建、发布与数据维护。标清模拟数据与真实操作，区分构建完成和上架生效。后台的权限、额度与恢复操作应先显示对象、范围和影响。高风险提交前要求明确确认，拒绝或失效时保留可核对的原因。
 
-### 4.1 渐进式连接首屏
+## 宿主窗口与安全区
 
-适用于 `AuthGate`、`Connection`、`ServiceOrigins` 与原生连接校验：
+宿主属于酒店前端。宿主管理分隔线、胶囊、窗口和输入提示。酒店本地后端另行核验梦境请求身份。模拟布局不增加权限和设备能力。
 
-1. **先状态、后动作**：首屏先展示连接检查骨架与实例服务地址核对状态，再提供登录或连接操作，避免空白页与全屏阻塞转圈。
-2. **身份入口**：Web 模式通过同源 OIDC 登录；原生模式通过 `nativeHost()` 读取连接快照并启动系统浏览器登录；邀请制实例展示邀请码输入。
-3. **配置透明**：实例服务地址、OIDC 发行者与连接配置使用 Fluent Card 与可读标签分层展示；HTTP 明文地址必须弹出二次确认对话框。
-4. **错误可恢复**：网络、凭据库与连接变更错误使用清晰中文文案，提供重试或重新读取入口，不静默失败。
-
-### 4.2 Windows 11 6 分区设置中心（左导航 + 右内容）
-
-`/account` 设置中心采用 Windows 11 设置中心布局：桌面端左侧为固定宽度 Fluent 2 分区导航（选中项使用左侧品牌指示条与 `bg-secondary text-foreground font-semibold`），右侧为独立滚动的可读内容区，内容最大宽度受控；移动端将分区导航折叠为顶部可换行标签或下拉入口，正文保持单列与舒适留白。
-
-设置中心固定为 6 个分区：
-
-1. **个人资料**：头像上传与恢复首字头像、显示昵称保存、退出登录。
-2. **成员与邀请**：成员名录、角色徽标、管理员一次性邀请签发与撤销。
-3. **连接与实例**：当前连接配置、实例服务地址、HTTP 明文地址风险确认、原生客户端连接诊断。
-4. **目录与信任**：目录根公钥、TOFU 指纹核对、重置信任锚点入口与目录状态说明。
-5. **开发与调试**：开发者模式开关、本地调试包导入、开发沙盒入口与清空沙盒数据二次确认。
-6. **外观与无障碍**：浅色、深色、高对比度主题切换，并说明减少动效与键盘焦点行为。
-
-每个分区使用 Fluent `Card`、`Field`、`MessageBar` 与 `Dialog` 组成，分区标题与卡片标题层级一致，危险操作必须二次确认。
-
-### 4.3 单通道加密公屏
-
-`/chat` 路由采用“固定顶栏 + 独立滚动消息流 + 底部固定输入栏 + 右侧 `OverlayDrawer`”布局，由宿主壳层提供全高弹性主舞台容器：
-
-```text
-flex flex-col h-[calc(100dvh-52px)] md:h-dvh p-0
-```
-
-在该容器内，`ChatView` 采用四段式布局，保证页面本身不产生双滚动条：
-
-1. **固定顶栏**：展示“加密公屏”标题、端到端加密状态与当前纪元，右侧提供 Fluent `Button`“安全与设备”。
-2. **独立滚动消息流**：消息流区域使用 `role="log"` 与独立纵向滚动，消息卡片使用 Fluent `Card`，自己消息右对齐、他人消息左对齐，附件与引用保持清晰层级。
-3. **底部固定输入栏**：使用 Fluent `Textarea`、附件选择与主发送按钮；发送中禁用重复提交，附件与草稿状态明确展示。
-4. **右侧 `OverlayDrawer`**：点击“安全与设备”打开右侧 `OverlayDrawer`，集中放置 60 位安全码核对、设备列表与吊销、只读历史备份、恢复口令与恢复结果提示；移动端可全宽呈现，关闭后焦点返回触发按钮。
-
-消息加载、加密失败与设备列表变更都通过 `MessageBar` 或内联提示明确说明，不隐藏安全阻断信息。
-
-### 4.4 大堂目录状态机与 TOFU 目录信任
-
-大堂目录必须通过 `catalogErrorCode(registry.error)` 精确分流并覆盖 TOFU 核对、空态、安全阻断、目录禁用、网络失败与加载态，任何加载中、错误或待确认状态都不得误报“共收录 0 个”：
-
-1. **副标题状态**：
-   - 加载中：`正在连接并校验小程序目录…`。
-   - 仅 `registry.isSuccess`：`共收录 ${MINIAPP_LIST.length} 个创意小程序 · 点击卡片直接进入房间`。
-   - 错误、待确认与安全阻断：显示明确状态文案，不显示数量。
-2. **加载中**：使用 Fluent `Skeleton` 骨架卡片网格，占位高度与真实卡片一致。
-3. **`CATALOG_TRUST_UNAVAILABLE`（TOFU 首次信任确认）**：
-   - 原生模式下调用 `host.getConnectionSnapshot()` 与 `host.probeInstance(g, { entryUrl: snapshot.profile.services.platformOrigin, customHeaders: snapshot.profile.customHeaders, checkServices: false })`，读取服务端公开只读的 `catalog.rootPublicKey`。
-   - 信任卡片展示来源实例地址、公钥标识 `kid` 与完整 64 位 SHA-256 指纹，指纹使用 `font-mono break-all` 完整展示，不截断。
-   - 主按钮文字固定为“确认并信任此目录公钥”，点击后调用 `host.updateCatalogTrustPins(g, snapshot.instanceId, [pin])` 并刷新目录。
-   - 支持展开手动覆盖表单，填写 `kid`、`publicKeyBase64`、`sha256Fingerprint` 后提交同一确认动作。
-   - 若探测结果 `catalog.enabled === false`，展示“当前实例未启用小程序目录服务”提示，不显示确认按钮。
-4. **`CATALOG_DISABLED_ON_SERVER`**：渲染柔和 Fluent 2 空态卡片，标题为“当前实例未启用小程序目录”，说明管理员可开启服务，开发者可在成员与设置中导入本地调试包。
-5. **`CATALOG_SIGNATURE_INVALID` / `ANCHOR_RESET_REQUIRED` / `KEY_PIN_MISMATCH`**：渲染醒目 Fluent `MessageBar intent="error"` 安全阻断告警，说明目录签名校验失败或公钥发生非预期变更，已出于安全阻断加载，绝不静默放行。原生模式提供“重新核对并重置目录信任锚点”按钮，点击后弹出二次确认 `Dialog`，确认后才调用 `resetCatalogTrustAnchor(instanceId)` 并重新拉取目录或引导至设置。
-6. **`CATALOG_NETWORK_UNAVAILABLE` 与其他异常**：渲染 Fluent `MessageBar intent="warning"`，按钮文案固定为“清单加载失败，点击重试”，点击调用目录刷新。
-7. **真为空目录（204 或 0 项）**：渲染干净 Fluent 2 空态引导卡片，提供前往成员与设置入口。
-8. **小程序卡片**：精修 Fluent 2 卡片排版，搜索框使用原生 `contentBefore` 插槽，筛选切换使用 Fluent `TabList size="small"`（`全部` / `常用 (N)`）；卡片保留 `wasi.compute` / `wasi.vfs` 显式授权 Fluent `Button` 与不小于 `44x44px` 的收藏热区。
-
----
-
-## 5. 宿主壳层与预览渠道
-
-### 5.1 桌面与移动双端壳层
-
-| 视口断点 | 布局结构 |
+| 形态 | 打开与操作 |
 | --- | --- |
-| `< 768px` | 顶部 `52px` 粘性品牌栏（含顶部安全区）+ 单列主舞台 + 底部固定四项 TabBar（触控高度不小于 `48px` + 底部安全区） |
-| `768px ~ 1023px` | 左侧 `224px` 导航侧栏 + 弹性主舞台，无右侧动态栏 |
-| `>= 1024px` | 左侧 `224px` 导航侧栏 + 弹性主舞台 + 大堂页右侧 `256px` 最近共创动态栏 |
+| 手机 | 酒店外壳竖屏，梦境按声明请求方向。默认全屏，右上角退出胶囊始终可见、可操作 |
+| 竖屏平板 | 默认全屏，满足要求时允许分栏 |
+| 横屏平板 | 默认左侧酒店、右侧梦境，可切为全屏。两种平板均可旋转 |
+| 桌面 | 默认右侧独立内容区。支持拖动和键盘调宽、全屏、弹出系统窗口与合并 |
 
-- 桌面侧栏包含品牌标识、四个主导航项（`灵感大堂`、`加密公屏`、`共创动态`、`成员与设置`）、底部 `ThemeMenu` 与个人头像设置入口。选中态必须同时呈现 Fluent 2 左侧品牌指示条与 `bg-secondary text-foreground font-semibold` 语义高亮表面。
-- 移动端顶栏保留 `aria-label="打开成员设置"` 按钮；`/chat` 路由下中央主舞台提供全高弹性容器，避免页面与消息流双滚动条。
-- 桌面宽屏大堂右侧栏使用 Fluent `Card` 与清晰信息层级展示最近共创动态，并提供“全部”跳转入口。
+按实际设备形态和输入方式选择布局，同时检查梦境声明的必要条件和偏好。方向请求可能受系统或浏览器限制。空间不足时先尝试可用的全屏方案，仍无法运行则说明原因，保留查看详情与收藏操作。
 
-### 5.2 Preview 渠道徽标
+同一账号的同一梦境切换显示方式时保持同一个运行实例。梦境按 SDK 提供的内容区、胶囊和安全区调整布局，不能遮挡退出入口。检查缩放、输入法、系统手势区、横竖切换与弹窗拦截。详情见[客户端目录与窗口](../platform/client-surfaces.md)。
 
-宿主通过构建期环境变量 `import.meta.env.VITE_APP_CHANNEL === "preview"` 检测 Preview 渠道；命中时在桌面侧栏品牌标题旁与移动端顶栏展示简洁清晰的 `<Badge variant="accent">Preview</Badge>` 徽标。非 Preview 渠道不展示该徽标，不产生额外网络请求。
+## 复验清单
 
-### 5.3 小程序运行容器与 32px 标准宿主胶囊
+[交互示意页](prototypes/ui-design-system-demo.html)只演示主题、宽度、收藏与弹窗焦点。实际界面应在开发服务的 `/lab.html`、独立网站及原生安装包分别复核。
 
-1. **固定几何**：标准宿主胶囊高度固定 `32px`、`rounded-full` 外形、半透明卡片表面与 `var(--shadow-capsule)` 阴影；从左至右包含“加密公屏入口”“常用收藏”“关闭返回大堂”三段，使用 Fluent 2 图标与语义分隔线。
-2. **显示模式**：`standard` 模式由宿主渲染 `52px` 粘性顶栏、小程序图标、名称与 `RM-xxx` 门牌徽标；`immersive` 模式隐藏宿主顶栏，将胶囊固定悬浮在视口右上角，并注入 `--dh-capsule-safe-top` 与 `--dh-capsule-safe-right` 避让变量。
-3. **内容边界**：大厅只绘制清单白名单图标或受控 `iconPaths` 路径，不接受 HTML 或内嵌事件；沙盒标识常驻、禁用收藏，关闭后回到大堂。房间内浮层 Portal 留在子帧 document 内，亮暗切换通过端口同步主题令牌。
-
-### 5.4 平台标准表态枚举
-
-社交底座固定使用四项纯 SVG 枚举键，前端映射到 `@fluentui/react-icons` 图标组件，激活态使用 `--colorBrandForeground1` 与语义着色表面，禁止使用 Emoji：
-
-| 枚举键值 | 中文标签 | 图标语义 |
-| --- | --- | --- |
-| `flame` | 热门 | 火焰 SVG |
-| `sparkles` | 有创意 | 星光 SVG |
-| `thumb_up` | 实用 | 点赞 SVG |
-| `heart` | 喜欢 | 爱心 SVG |
-
----
-
-## 6. 状态反馈与动效准则
-
-1. **加载与空态**：加载态优先使用与目标卡片等高的 Fluent `Skeleton`；空态给出当前状态说明与直接行动按钮；错误态使用 `MessageBar` 的 `error` / `warning` / `info` 意图区分严重程度。
-2. **乐观更新**：收藏切换使用 TanStack Query 乐观更新，失败时回滚并通过 `toast` 提示。
-3. **动效克制**：避免列表逐项延迟上浮动画，只保留悬停阴影、抽屉滑入与按压反馈等直接响应，并尊重 `prefers-reduced-motion: reduce`。
-4. **对比度与可读性**：正文与背景对比度满足 WCAG AA，禁止以浅色辅助文字承载唯一操作信息。
-
----
-
-## 7. 跨端验收清单
-
-### 7.1 桌面端验收
-
-- [ ] `1280px` 宽屏：左侧侧栏、主舞台与右侧最近共创动态栏并列时无水平溢出；大堂双列卡片排版稳定。
-- [ ] `768px` 窄窗：左侧侧栏可见，主舞台保持弹性且 `scrollWidth <= innerWidth`；`/chat` 主舞台为全高弹性容器且只有消息流滚动。
-- [ ] `100%` 与 `150%` 系统缩放：文本不重叠、不截断关键操作按钮、弹窗与抽屉内容可完整滚动。
-- [ ] Preview 构建在桌面侧栏品牌标题旁展示 `Preview` 徽标；非 Preview 构建不展示。
-- [ ] 键盘 Tab 遍历所有导航、输入、按钮与对话框操作，焦点环清晰可见；输入框只显示 Fluent 2 底部品牌焦点指示条，无粗黑外框。
-- [ ] 浅色、深色与高对比度主题切换正常，`forced-colors: active` 下焦点与边框仍可辨识。
-
-### 7.2 移动端验收
-
-- [ ] `360px` 最小视口无水平溢出，`scrollWidth <= innerWidth`；`767px` 与 `768px` 断点切换符合预期。
-- [ ] 顶部品牌栏保留 `aria-label="打开成员设置"` 按钮并避让顶部安全区。
-- [ ] 底部固定 TabBar 每个导航项触控高度 `>= 48px`，容器叠加 `env(safe-area-inset-bottom, 0px)`。
-- [ ] 收藏热区不小于 `44x44px`，WASI 授权按钮与筛选标签可触控且不误触卡片跳转。
-- [ ] `/chat` 在移动端保持单滚动条，输入栏不被底部 TabBar 遮挡，右侧 `OverlayDrawer` 可正常打开与关闭。
-- [ ] 大堂目录在加载、TOFU 信任确认、目录禁用、安全阻断、网络失败与真为空目录状态下均展示正确文案，加载与错误状态绝不出现“共收录 0 个”。
-
-### 7.3 工程门禁验收
-
-- [ ] `pnpm check:guards` 通过：零 Emoji、零原始色值、零未令牌化尺寸与阴影。
-- [ ] `pnpm lint` 通过：Biome 格式化、导入组织与静态检查无告警。
-- [ ] `pnpm typecheck` 通过：TypeScript 严格模式与 `noImplicitOverride` 无错误。
-- [ ] `pnpm test` 通过：路由错误态按钮文案“清单加载失败，点击重试”与全部宿主交互测试稳定通过。
+- [ ] 以 1280 和 768 CSS 像素宽桌面、600 宽平板、360 宽手机为起点，核对缩放 100% 与 150%、真实触控、键鼠、笔与混合输入。不得因窗口变窄误改真实设备类型。
+- [ ] 收放侧栏并切换页面、主题、窗口及输入方式，检查标题、焦点、目录位置、草稿和订阅。系统阻止弹窗后原窗口仍可使用。
+- [ ] 复查静态背景与 3D 场景、减少动效、强制色彩、字体、长串换行、虚拟键盘和安全区。记录测试设备、硬件加速和实际性能。
+- [ ] 分别核对加载、空态、授权未决、撤销、超额、网络中断和重试。失败时没有错误的成功提示或重复提交。
+- [ ] 按[贡献指南](../CONTRIBUTING.md)运行类型、组件、样式和依赖声明检查。按[客户端验证边界](../platform/client-surfaces.md#验证边界)区分合成会话、真实登录、画布模拟和真机结果。

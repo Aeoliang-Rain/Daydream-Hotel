@@ -152,12 +152,23 @@ fn limited_correction(prior: &Value, after: &Value) -> bool {
     }
     edits == 1
 }
-fn trust(request: &Value) -> String {
-    digest(&json!([
+// Only a disclosure built from the verified running package can be remembered.
+// A missing digest must never produce a reusable "null" trust binding.
+fn trust(request: &Value) -> Result<String> {
+    let package = field(request, "digest")?;
+    if package.len() != 64
+        || !package.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || field(request, "local")?.is_empty()
+        || field(request, "localDigest")?.is_empty()
+        || request["epoch"].as_u64().is_none()
+    {
+        return Err(INVALID);
+    }
+    Ok(digest(&json!([
         request["local"],
         request["localDigest"],
-        request["digest"]
-    ]))
+        package
+    ])))
 }
 fn clean(v: &Value) -> String {
     v.as_str().unwrap_or("来源未核实").chars().filter(|c|!c.is_control()&&!matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')).collect()
@@ -208,21 +219,29 @@ impl Vault {
     }
     pub(crate) fn already_allowed(&self, request: &Value) -> Result<bool> {
         let key = local_scope(request)?;
+        let binding = trust(request)?;
         Ok(self
             .preferences()?
             .get(&key)
-            .is_some_and(|row| row["trust"] == trust(request)))
+            .is_some_and(|row| row["trust"] == binding))
     }
     fn read_decision(&self, request: &Value, ask: impl FnOnce(&str) -> i32) -> Result<i32> {
         let key = local_scope(request)?;
+        let binding = trust(request)?;
         let remembered = self.preferences()?;
         if remembered
             .get(&key)
-            .is_some_and(|entry| entry["trust"] == trust(request))
+            .is_some_and(|entry| entry["trust"] == binding)
         {
             return Ok(1);
         }
-        let message = summary(request, remembered.contains_key(&key))?;
+        let changed = remembered.values().any(|entry| {
+            entry["dream"] == request["dream"]
+                && entry["resource"] == request["resource"]["id"]
+                && entry["kind"] == request["resource"]["kind"]
+                && entry["trust"] != binding
+        });
+        let message = summary(request, changed)?;
         match ask(&message) {
             code @ 1..=3 => Ok(code),
             _ => Err("LOCAL_PRIVACY_CANCELLED"),
@@ -295,7 +314,7 @@ impl Vault {
         });
         choices.insert(key.clone(),json!({
     "object": key,"dream":request["dream"],"resource":r["id"],"kind":r["kind"],"label":r["label"],
-    "declaration":r["privacy"],"updated":now(),"trust":trust(request)
+    "declaration":r["privacy"],"updated":now(),"trust":trust(request)?
    }));
         self.save("privacy-local", Value::Object(choices))
     }
@@ -369,6 +388,15 @@ impl Vault {
         }
         Ok(self.db.dir.join(name))
     }
+    // Only ciphertext snapshots need room for the 16 MiB cache plus
+    // serialization and the OS-protected envelope. Preserve all other caps.
+    fn file_limit(name: &str) -> usize {
+        if name.strip_prefix("sync-packets-").is_some_and(|id| Uuid::parse_str(id).is_ok()) {
+            20 * 1024 * 1024
+        } else {
+            1_500_000
+        }
+    }
     pub(crate) fn load(&self, name: &str) -> Result<Option<Value>> {
         let path = self.file(name)?;
         if path.is_symlink() {
@@ -379,11 +407,11 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(STORAGE),
             Ok(file) => file
-                .take(1_500_001)
+                .take(Self::file_limit(name) as u64 + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|_| STORAGE)?,
         };
-        if bytes.len() > 1_500_000 {
+        if bytes.len() > Self::file_limit(name) {
             return Err(INVALID);
         }
         let mut value: Value = self.db.decode(&bytes).map_err(|_| INVALID)?;
@@ -420,7 +448,7 @@ impl Vault {
                 .map_err(|_| INVALID)?,
         );
         let bytes = self.db.seal(&body).map_err(|_| STORAGE)?;
-        if bytes.len() > 1_500_000 {
+        if bytes.len() > Self::file_limit(name) {
             return Err(STORAGE);
         }
         fs::create_dir_all(&self.db.dir).map_err(|_| STORAGE)?;
@@ -526,6 +554,7 @@ impl Vault {
     }
     pub(crate) fn discard(&self, dream: &str) -> Result<()> {
         self.forget(&format!("package-{dream}"))?;
+        self.forget_sync_packets(dream)?;
         self.erase_cache(dream)
     }
     // The vault belongs to this hotel and traveler. Only offline grants and
@@ -572,14 +601,27 @@ impl Vault {
             Err(INVALID) => return self.discard(&dream),
             Err(e) => return Err(e),
         };
-        if saved["digest"] != request["digest"] {
+        if saved["digest"] != request["digest"]
+            || saved["result"]["version"] != request["version"]
+        {
             return Ok(());
         }
         if saved["epoch"] != response["epoch"]
             || saved["offline"]["issue"] != response["offline"]["issue"]
             || response["offline"]["verifiedAt"].as_u64().is_none()
+            || response["offline"]["revision"].as_u64().is_none()
+            || !response["offline"].get("validUntil").is_some_and(|until| {
+                until.is_u64() ||
+                    (until.is_null() && saved["result"]["requirements"]["offline"] == "unlimited")
+            })
         {
             return self.discard(&dream);
+        }
+        // Ignore an older response that arrived after a newer online validation.
+        if response["offline"]["verifiedAt"].as_u64() < saved["offline"]["verifiedAt"].as_u64()
+            || response["offline"]["revision"].as_u64() < saved["offline"]["revision"].as_u64()
+        {
+            return Ok(());
         }
         for key in ["verifiedAt", "validUntil", "revision"] {
             saved["offline"][key] = response["offline"][key].clone();
@@ -597,8 +639,8 @@ impl Vault {
         Ok(
             json!({"id":dream,"title":proof["title"],"slug":proof["slug"],"summary":proof["summary"],"category":proof["category"],
             "uses":0,"online":0,"rating":null,"recommended":false,"published":null,"digest":value["digest"],"protocols":[5],
-            "version":m["version"],"manifest":{"sdk":5,"format":m["format"],"requirements":m["requirements"],
-            "sdkVersion":m["sdkVersion"],"protocolVersion":5,"manifestVersion":1,"localModule":permissions.contains(&"localCompute"),"localObjects":permissions.contains(&"localState"),
+            "version":m["version"],"manifest":{"sdk":m["sdk"],"format":m["format"],"requirements":m["requirements"],
+            "sdkVersion":m["sdkVersion"],"protocolVersion":m["protocolVersion"],"manifestVersion":m["manifestVersion"],"localModule":permissions.contains(&"localCompute"),"localObjects":device_runtime::has_local_objects(m),
             "playsAudio":permissions.contains(&"mediaPlayback")}}),
         )
     }
@@ -609,9 +651,49 @@ impl Vault {
             .filter_map(|id| self.listing(id).ok())
             .collect())
     }
+    fn catalog_page(&self, request: &Value) -> Result<Value> {
+        let number = |key: &str, default: u64, limit: u64| -> Result<usize> {
+            let n = match request.get(key) {
+                None => default,
+                Some(v) => v.as_u64().ok_or(INVALID)?,
+            };
+            if n > limit {
+                return Err(INVALID);
+            }
+            Ok(n as usize)
+        };
+        let limit = number("limit", 24, 48)?;
+        let offset = number("offset", 0, i32::MAX as u64)?;
+        if limit == 0 || !request.is_object() {
+            return Err(INVALID);
+        }
+        let ids = match request.get("ids") {
+            Some(v) => Some(
+                v.as_array()
+                    .filter(|a| a.len() <= 48)
+                    .ok_or(INVALID)?
+                    .iter()
+                    .map(|id| {
+                        let uuid = Uuid::parse_str(id.as_str().ok_or(INVALID)?).map_err(|_| INVALID)?;
+                        Ok(uuid.to_string())
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            None => None,
+        };
+        // Only read known package files. A request cannot select an arbitrary path.
+        let items = self.installed()?
+            .into_iter()
+            .filter(|id| ids.as_ref().is_none_or(|list| list.contains(id)))
+            .filter_map(|id| self.listing(&id).ok())
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        Ok(Value::Array(items))
+    }
     pub(crate) fn offline(&self, command: &str, request: &Value) -> Result<Value> {
         match command {
-            "catalog" => return Ok(json!(self.catalog()?)),
+            "catalog" => return self.catalog_page(request),
             "reviews" => return Ok(json!([])),
             "close" => return Ok(json!({"closed":true})),
             "open" | "permissions" | "check" | "legalRead" => {}
@@ -663,13 +745,7 @@ fn permissions(v: &Value) -> Vec<&'static str> {
     {
         p.push("mediaPlayback")
     }
-    if v["requirements"]["localState"].is_string()
-        || v["resources"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|r| r["location"] == "local" && r["access"] == "owner")
-        })
-    {
+    if v["requirements"]["localState"].is_string() || device_runtime::has_local_objects(v) {
         p.push("localState")
     }
     p
@@ -977,7 +1053,11 @@ pub(super) mod tests {
         )
         .unwrap();
         let mut manifest: Value =
-            serde_json::from_slice(include_bytes!("../../examples/notes/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("../../fixtures/programs/notes/dream.json")).unwrap();
+        for name in ["notes.list", "notes.append"] {
+            assert!(manifest["actions"].as_array().unwrap().iter().any(|a|
+                a["name"] == name && a["audience"] == json!(["ui", "ai"])));
+        }
         if private {
             manifest["resources"][0]["classification"] = json!("private");
             manifest["resources"][0]["privacy"] =
@@ -990,7 +1070,7 @@ pub(super) mod tests {
             }));
         }
         let report: Value =
-            serde_json::from_slice(include_bytes!("../../examples/notes/dream.lock.json")).unwrap();
+            serde_json::from_slice(include_bytes!("../../fixtures/programs/notes/dream.lock.json")).unwrap();
         let mut package = manifest.clone();
         for layer in package["layers"].as_object_mut().unwrap().values_mut() {
             layer.as_object_mut().unwrap().remove("body");
@@ -1086,6 +1166,48 @@ pub(super) mod tests {
         let read = run(&vault, &q, "notes.list", json!({})).await;
         assert_eq!(read["value"]["lines"], json!(["随行草稿"]));
         assert_eq!(read["revision"], 1);
+        fs::remove_dir_all(vault.db.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn seven_day_launch_lease_only_renews_after_matching_live_validation() {
+        let (vault, request, mut data) = fixture();
+        let app = id(&request).unwrap();
+        let start = now() - 60;
+        let end = start + 7 * 24 * 60 * 60;
+        data["offline"]["verifiedAt"] = json!(start);
+        data["offline"]["validUntil"] = json!(end);
+        vault.download(&request, &data).unwrap();
+        run(&vault, &request, "notes.append", json!({"text":"离线手记"})).await;
+        assert!(fresh(&data, end - 1).is_ok());
+        assert_eq!(fresh(&data, end), Err(EXPIRED));
+        for _ in 0..2 {
+            assert!(!vault.catalog().unwrap().is_empty());
+            vault.offline("open", &request).unwrap();
+            vault.offline("check", &request).unwrap();
+            assert_eq!(vault.status(&app).unwrap()["validUntil"], end);
+        }
+        let mut live = data.clone();
+        live["offline"]["verifiedAt"] = json!(start + 30);
+        live["offline"]["validUntil"] = json!(end + 30);
+        for field in ["digest", "version"] {
+            let mut other = request.clone();
+            other[field] = json!("other");
+            vault.checked(&other, &live).unwrap();
+            assert_eq!(vault.status(&app).unwrap()["validUntil"], end);
+        }
+        vault.checked(&request, &live).unwrap();
+        assert_eq!(vault.status(&app).unwrap()["validUntil"], end + 30);
+        vault.checked(&request, &data).unwrap();
+        assert_eq!(vault.status(&app).unwrap()["validUntil"], end + 30);
+        let mut rollback = live.clone();
+        rollback["epoch"] = json!(2);
+        vault.checked(&request, &rollback).unwrap();
+        assert!(vault.offline("open", &request).is_err());
+        vault.download(&request, &rollback).unwrap();
+        let draft = run(&vault, &request, "notes.list", json!({})).await;
+        assert_eq!(draft["value"]["lines"], json!(["离线手记"]));
+        assert_eq!(draft["revision"], 1);
         fs::remove_dir_all(vault.db.dir).unwrap();
     }
 
@@ -1263,6 +1385,44 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn signed_notes_share_one_account_journal_with_authorized_tool_actions() {
+        use crate::login_policy::{LoginPreset, UnifiedLoginPolicy};
+        let personal = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+        let script = UnifiedLoginPolicy::from_preset(LoginPreset::Script, "traveler").unwrap();
+        assert_eq!(personal.retention, script.retention);
+        let (vault, req, package) = fixture();
+        vault.download(&req, &package).unwrap();
+        let app = req["dream"].as_str().unwrap().to_owned();
+        // Attach before the manual write so a stale in-memory snapshot
+        // cannot accidentally make this pass.
+        let (runs, body) = prepare_call(
+            &vault, &req, "notes.append", json!({"text":"工具续记"}), Arc::new(vault.clone()),
+        ).await;
+        let exposed = runs.exposed(&app, "ai").unwrap();
+        assert!(exposed["actions"].as_array().unwrap().iter().any(|a|
+            a["name"]=="notes.append" && a["localState"]=="entries"));
+        assert!(runs.exposed(&app, "dream").unwrap()["actions"].as_array().unwrap().is_empty());
+        let first = run(&vault, &req, "notes.append", json!({"text":"手动首笔"})).await;
+        assert_eq!(first["revision"], 1);
+        assert!(runs.perform(app.clone(), "ai", body.clone(), || false).await.is_err());
+        let next = runs.perform(app.clone(), "ai", body.clone(), || true).await.unwrap();
+        assert_eq!(next["revision"], 2);
+        assert_eq!(next["value"]["lines"],json!(["手动首笔","工具续记"]));
+        runs.forget(&req["dream"]);
+        assert!(runs.perform(app, "ai", body, || true).await.is_err());
+        let vault = reopen_test_vault(vault);
+        let manual = run(&vault, &req, "notes.list", json!({})).await;
+        assert_eq!(manual["revision"], 2);
+        assert_eq!(manual["value"]["lines"],json!(["手动首笔","工具续记"]));
+        let mut other = vault.clone();
+        other.user = key();
+        let key = digest(&json!(["local-db-v1",req["dream"],"entries"]));
+        assert_eq!(device_runtime::Journal::read(&vault, &key).unwrap().0, 2);
+        assert!(device_runtime::Journal::read(&other, &key).is_err());
+        fs::remove_dir_all(vault.db.dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn signed_private_notes_are_gated_by_native_read_and_frontend_lifetime() {
         let (vault, r, data) = make_fixture(true);
         vault.download(&r, &data).unwrap();
@@ -1270,6 +1430,8 @@ pub(super) mod tests {
         runs.bind(Arc::new(vault.clone()));
         let mut reply = vault.offline("open", &r).unwrap();
         runs.accepted("open", &r, &mut reply).await.unwrap();
+        assert!(runs.exposed(r["dream"].as_str().unwrap(),"ai").unwrap()["actions"]
+            .as_array().unwrap().is_empty());
         let mut attach = r.clone();
         attach["method"] = json!("attach");
         attach["frontend"] = json!("main");
@@ -1286,6 +1448,12 @@ pub(super) mod tests {
         body["allow"] = json!(true);
         body["privacy"] = json!("remember");
         let scope = runs.disclosure(&body).unwrap().unwrap();
+        assert_eq!(scope["digest"], r["digest"]);
+        let mut missing = scope.clone();
+        missing.as_object_mut().unwrap().remove("digest");
+        assert_eq!(vault.remember_read(&missing), Err(INVALID));
+        assert_eq!(vault.already_allowed(&missing), Err(INVALID));
+        assert_eq!(vault.read_decision(&missing, |_| panic!("missing digest")), Err(INVALID));
         assert!(!scope.to_string().contains("不会发往酒店"));
         assert!(
             !runs
@@ -1365,7 +1533,15 @@ pub(super) mod tests {
         );
         // Upgrading the dream package digest also invalidates permanent preference.
         let mut upgraded_pkg = renewed.clone();
-        upgraded_pkg["digest"] = json!("upgraded-package-digest");
+        upgraded_pkg["digest"] = json!("d".repeat(64));
+        assert!(!fresh.already_allowed(&upgraded_pkg).unwrap());
+        assert_eq!(
+            fresh.read_decision(&upgraded_pkg, |msg| {
+                assert!(msg.starts_with("梦境已升级"));
+                0
+            }),
+            Err("LOCAL_PRIVACY_CANCELLED")
+        );
         assert_eq!(
             fresh.read_decision(&upgraded_pkg, |msg| {
                 assert!(msg.contains("已升级"));
@@ -1481,6 +1657,28 @@ pub(super) mod tests {
         let app = id(&r).unwrap();
         vault.download(&r, &data).unwrap();
         assert_eq!(vault.catalog().unwrap().len(), 1);
+        let page = vault
+            .offline("catalog", &json!({"ids":[app], "limit":1}))
+            .unwrap();
+        assert_eq!(page[0]["id"], app);
+        assert_eq!(page[0]["manifest"]["requirements"]["localState"], "entries");
+        assert_eq!(page[0]["manifest"]["localObjects"], false);
+        for query in [
+            json!({"ids":[Uuid::new_v4().to_string()], "limit":1}),
+            json!({"ids":[]}),
+            json!({"offset":1}),
+        ] {
+            assert_eq!(vault.offline("catalog", &query).unwrap(), json!([]));
+        }
+        for query in [
+            json!({"ids":["not-an-id"]}),
+            json!({"limit":0}),
+            json!({"limit":49}),
+            json!({"offset":-1}),
+            json!({"limit":"1"}),
+        ] {
+            assert_eq!(vault.offline("catalog", &query).unwrap_err(), INVALID);
+        }
         assert_eq!(
             run(&vault, &r, "notes.append", json!({"text":"旅行草稿"})).await["revision"],
             1

@@ -207,6 +207,7 @@ async fn https_then_secure_socket() {
         "https://192.0.2.1",
         http,
         None,
+        &super::super::environment::Link::testing(),
     )
     .await
     .unwrap();
@@ -225,6 +226,7 @@ async fn https_then_secure_socket() {
         "https://192.0.2.1",
         Client::builder(),
         Some(connector),
+        &super::super::environment::Link::testing(),
     )
     .await
     .unwrap();

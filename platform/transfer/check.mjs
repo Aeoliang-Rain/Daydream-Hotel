@@ -18,12 +18,16 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
-import { verifyHealthyPoint } from "../checks/check-files.mjs";
-import { readyAccounts } from "../verify-legal.mjs";
+import pg from "pg";
+import { folderSession, recoveryProgram, verifyHealthyPoint } from "../checks/check-files.mjs";
+import { stageProgram } from "../checks/program-fixture.mjs";
+import { fixtureSource, sourceFixture } from "../checks/verify-source.mjs";
+import { prepareEditionTerms, readyAccounts } from "../verify-legal.mjs";
+import { retimePoint } from "./check-points.mjs";
+import { checkManagedRoom, seedManagedRoom } from "./managed-room.mjs";
 import { assetsForProfiles, profiles, tables, verifyProfiles } from "./profile-fixture.mjs";
 import { testPort } from "./test-port.mjs";
 
@@ -32,6 +36,15 @@ assert.equal(TRANSFER_TEST_DISPOSABLE, "isolated");
 assert.match(base, /^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/postgres$/);
 const work = mkdtempSync(join(tmpdir(), "transfer-"));
 const root = resolve(process.argv[2]);
+const executable = resolve(
+  process.env.TRANSFER_TEST_HOTEL ??
+    join(dirname(root), process.platform === "win32" ? "hotel.exe" : "hotel"),
+);
+assert(existsSync(executable), "The matching hotel binary is required for backup and takeover");
+let inventory;
+let release;
+let fileId;
+let softwareVersion;
 const now = () => Math.floor(Date.now() / 1000);
 const read = (p) => JSON.parse(readFileSync(p, "utf8"));
 const save = (p, v) =>
@@ -44,7 +57,7 @@ const studioKey = randomBytes(32);
 const actor = uuid();
 const reviewRevision = uuid();
 const memberAlias = uuid();
-const dream = uuid();
+let dream;
 const target = uuid();
 const funding = uuid();
 const awardRequest = uuid();
@@ -122,13 +135,6 @@ function run(scope, env, expected = "", path = config) {
   assert.equal(result.status, 0, `${scope} failed ${result.stderr}`);
   return JSON.parse(result.stdout);
 }
-function object(root, content) {
-  const key = hash([actor, dream, hash(content)].join("/"));
-  mkdirSync(join(root, key.slice(0, 2)), { recursive: true });
-  const path = join(root, key.slice(0, 2), key);
-  save(path, content);
-  return { key, hash: hash(content), path, bytes: content.length };
-}
 const using = async (baseUrl, name, empty) => {
   const env = {
     ...process.env,
@@ -150,32 +156,26 @@ const using = async (baseUrl, name, empty) => {
     env[`MIGRATE_${scope.toUpperCase()}_DATABASE_URL`] = url.toString();
     const db = await pgClient(url.toString());
     clients[scope] = db;
-    if (empty) await db.query(`CREATE SCHEMA ${schema}; SET search_path=${schema}`);
     if (scope === "hotel") {
-      for (const file of [
-        "schema.sql",
-        "listing.sql",
-        "records/schema.sql",
-        "control/schema.sql",
-        "network/schema.sql",
-        "push/schema.sql",
-        "functions/schema.sql",
-        "legal/schema.sql",
-        "privacy/schema.sql",
-        "mls/schema.sql",
-        "vault/schema.sql",
-        "recovery/schema.sql",
-        "studio_data/schema.sql",
-      ]) {
-        await db.query(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"));
+      // The source starts with an empty database and runs the real hotel.
+      // The target must stay offline and have no runtime defaults or IDs.
+      if (empty) {
+        const options = join(work, "prepare.json");
+        save(options, { schema: "public" });
+        run("prepare", env, "NOT_QUARANTINE", options);
+        save(options, { schema });
+        const template = run("prepare", env, "", options);
+        assert.equal(template.empty, true);
+        assert.equal(template.schema, schema);
+        assert(template.tables > 100);
+        assert.equal(template.version, softwareVersion);
+        run("prepare", env, "TARGET_DATABASE_NOT_EMPTY", options);
+        await db.query(`SET search_path=${schema}`);
       }
-      // Only the new isolated template is seed-free. Clear the epoch last:
-      // push_channel statement triggers advance it even on an empty DELETE.
-      if (empty)
-        await db.query(
-          "DELETE FROM sdk_policy; DELETE FROM managed_policy; DELETE FROM function_policy; DELETE FROM push_channel; DELETE FROM legal_receiver_epoch",
-        );
-    } else if (services) {
+      continue;
+    }
+    if (empty) await db.query(`CREATE SCHEMA ${schema}; SET search_path=${schema}`);
+    if (services) {
       await tables(db, scope, empty);
     } else {
       await db.query(
@@ -190,14 +190,21 @@ const using = async (baseUrl, name, empty) => {
   return { ...clients, env };
 };
 function fixtures() {
+  softwareVersion = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8").match(
+    /^version\s*=\s*"([^"]+)"/m,
+  )?.[1];
+  assert(softwareVersion);
   const revision = process.env.HOTEL_REVISION ?? "local";
   const channel = process.env.HOTEL_CHANNEL ?? "local";
   for (const k of ["runtime", "legal", "templates", "keys"])
     mkdirSync(join(assets, k), { recursive: true });
   for (const app of ["hotel", "admin", "studio", "traveler", "identity", "hotel-transfer"])
     save(join(application, app), `synthetic test fixture ${app}`);
-  save(join(application, "BUILD"), `commit=${revision}\nversion=0.3.1\nchannel=${channel}\n`);
-  save(join(assets, "legal/versions.json"), { terms: "0.3.1" });
+  save(
+    join(application, "BUILD"),
+    `commit=${revision}\nversion=${softwareVersion}\nchannel=${channel}\n`,
+  );
+  save(join(assets, "legal/versions.json"), { terms: softwareVersion });
   save(join(assets, "templates/deployment.json"), { channel });
   save(join(assets, "keys/rauthy.key"), randomBytes(32));
   save(join(assets, "keys/studio.key"), studioKey);
@@ -213,6 +220,9 @@ const enrolled = uuid();
 const departed = uuid();
 const revokedAfterBackup = uuid();
 const group = uuid();
+const delivery = uuid();
+const envelope = randomBytes(64);
+let roomReceipt;
 const outstandingJob = uuid();
 const completedJob = uuid();
 async function addIdentity(db, id) {
@@ -221,9 +231,12 @@ async function addIdentity(db, id) {
     [id, actor, randomBytes(32), randomBytes(32)],
   );
 }
-async function trustCounter(db) {
-  const result = await db.query("SELECT secure_revision FROM traveler WHERE id=$1", [actor]);
-  return result.rows[0].secure_revision;
+async function trustedDevices(db) {
+  const { rows } = await db.query(
+    "SELECT id FROM device_identity WHERE traveler_id=$1 AND state='trusted' ORDER BY id",
+    [actor],
+  );
+  return rows.map((row) => row.id);
 }
 // Model a settled request and one whose outcome is unknown when the snapshot
 // begins. Only reservation digests survive. There is no live provider key here.
@@ -254,8 +267,8 @@ async function seedBilling(db, sum) {
     );
   }
   await db.query(
-    "INSERT INTO connector_consent VALUES($1,$2,$3,$4,$5,now()+interval '90 seconds')",
-    [actor, dream, sum, uuid(), hash(uuid())],
+    "INSERT INTO connector_consent VALUES($1,$2,$3,$4,$5,now()+interval '90 seconds',$6,$7,$8)",
+    [actor, dream, sum, uuid(), hash(uuid()), hash(uuid()), hash(uuid()), uuid()],
   );
   await db.query("INSERT INTO function_award VALUES($1,$2,$3,'reward',CURRENT_DATE,10,$4)", [
     instance,
@@ -303,43 +316,44 @@ async function verifyBilling(db) {
   console.log("S3.3 settled receipt, unresolved hold and single award intact, no live consent");
 }
 
-async function seed(db, store, builder) {
-  await db.query("INSERT INTO hotel_instance(id) VALUES($1)", [instance]);
-  await db.query("INSERT INTO studio_key(fingerprint) VALUES($1)", [hash(studioKey)]);
+async function seed(db, store, builder, rpc, registry) {
   await db.query(
-    "INSERT INTO traveler(id,subject,name,operator) VALUES($1,'subject','Test',true)",
+    "INSERT INTO traveler(id,subject,name,operator,creator) VALUES($1,'subject','Test',true,true)",
     [actor],
   );
   await readyAccounts(db, false);
   await addIdentity(db, enrolled);
-  assert.equal(await trustCounter(db), "1");
-  const source = "https://github.com/example/test";
-  const revision = "a".repeat(64);
-  await db.query(
-    "INSERT INTO dream(id,owner_id,slug,title,about,category,source) VALUES($1,$2,'notes','notes','notes','notes',$3)",
-    [dream, actor, source],
-  );
-  const raw = readFileSync(new URL("../examples/notes/dream.json", import.meta.url));
-  const sum = read(
-    new URL("../examples/notes/dream.lock.json", import.meta.url),
-  ).packageManifestDigest;
-  const signature = sign(
-    null,
-    Buffer.from(["ddh-program-v1", instance, dream, revision, source, sum].join("\n")),
-    builder,
-  );
-  await db.query(
-    "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,'0.1.0',$3,5,$4,$5)",
-    [dream, sum, revision, raw.toString(), signature],
-  );
-  const job = (
-    await db.query(
-      "INSERT INTO build_job(dream_id,revision,status,digest) VALUES($1,$2,'verified',$3) RETURNING id",
-      [dream, revision, sum],
+  assert.deepEqual(await trustedDevices(db), [enrolled]);
+  const source = fixtureSource(db, "notes");
+  dream = (
+    await rpc(
+      "create",
+      {
+        slug: "notes",
+        title: "旅行手记",
+        summary: "同版接管",
+        category: "工具",
+        source,
+      },
+      "studio",
     )
-  ).rows[0].id;
-  await db.query("INSERT INTO build_source VALUES ($1,$2,$3)", [job, hash(raw), raw]);
-  await db.query("UPDATE dream SET current_digest=$1", [sum]);
+  ).id;
+  const pkg = recoveryProgram({ title: "旅行手记" });
+  const revision = randomBytes(20).toString("hex");
+  // Retain the signed input through the shared test fixture. Remove its
+  // helper objects before any inventory or archive operation.
+  await registry.setup();
+  try {
+    release = await stageProgram(
+      { rpc, db, builder: { privateKey: builder }, instance },
+      { dream, source, revision, pkg },
+    );
+  } finally {
+    await db.query("DROP TRIGGER test_on_sign ON build_job; DROP FUNCTION test_signed_input()");
+  }
+  const sum = release.digest;
+  await prepareEditionTerms(db);
+  await rpc("publish", { dream, digest: sum, policy: "compatible" }, "studio");
   // A live visit and per-run choices are transient. A saved object choice
   // may travel in the backup but must never apply in a new epoch.
   const operation = hash(uuid());
@@ -374,11 +388,11 @@ async function seed(db, store, builder) {
     [operation, actor, hash(uuid())],
   );
   await db.query(
-    "INSERT INTO cloud_run(id,actor,dream,package,source,operation,epoch,expires) VALUES($1,$2,$3,$4,'main',$5,1,now()+interval '1 hour')",
+    "INSERT INTO cloud_run(id,actor,dream,package,source,operation,epoch,expires,issuer) VALUES($1,$2,$3,$4,'main',$5,1,now()+interval '1 hour','bridge')",
     [run, actor, dream, sum, operation],
   );
   await db.query(
-    "INSERT INTO cloud_object(dream,resource,kind,object_id,declaration,revision,encrypted) VALUES($1,'legacyDiary','database',$2,$3,1,false)",
+    "INSERT INTO cloud_object(dream,resource,kind,object_id,declaration,revision,encrypted) VALUES($1,'privateDiary','database',$2,$3,1,false)",
     [dream, objectId, { purpose: "旅行回顾", contents: ["日记正文"], revision: 1 }],
   );
   // Control records only. No production device material is needed for migration.
@@ -386,11 +400,17 @@ async function seed(db, store, builder) {
     "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'revoked')",
     [departed, actor, randomBytes(32), randomBytes(32)],
   );
-  await db.query("INSERT INTO mls_group(id,dream_id,owner_id,epoch,tree_hash) VALUES($1,$2,$3,2,$4)",
-    [group, dream, actor, hash(group)]);
+  await db.query(
+    "INSERT INTO mls_group(id,dream_id,owner_id,epoch,tree_hash) VALUES($1,$2,$3,2,$4)",
+    [group, dream, actor, hash(group)],
+  );
   await db.query(
     "INSERT INTO mls_group_member(group_id,traveler_id,device_id,joined_epoch,removed_epoch) VALUES($1,$2,$3,0,NULL),($1,$2,$4,0,2)",
     [group, actor, enrolled, departed],
+  );
+  await db.query(
+    "INSERT INTO mls_delivery(id,group_id,route,sender_id,sender_device,epoch,transport_group,ciphertext) VALUES($1,$2,'note.update',$3,$4,2,$2,$5)",
+    [delivery, group, actor, enrolled, envelope],
   );
   await db.query(
     "INSERT INTO mls_key_package(instance_id,traveler_id,device_id,dream_id,ciphersuite,package_bytes,digest) VALUES($1,$2,$3,$4,1,$5,$6)",
@@ -401,11 +421,7 @@ async function seed(db, store, builder) {
     [actor, objectId, randomBytes(12).toString("base64"), randomBytes(48).toString("base64")],
   );
   await db.query(
-    "INSERT INTO verify_job(id,point,status) VALUES($1,gen_random_uuid(),'running'),($2,gen_random_uuid(),'completed')",
-    [outstandingJob, completedJob],
-  );
-  await db.query(
-    "INSERT INTO managed_subscription(actor,dream,scope,generation,known,private_run,private_object) VALUES($1,$2,$3,1,'{}',$4,$5)",
+    "INSERT INTO managed_subscription(actor,dream,scope,generation,known,private_run,private_object,binding) VALUES($1,$2,$3,1,'{}',$4,$5,'transfer-test-binding')",
     [actor, dream, hash(uuid()), run, objectId],
   );
   await db.query(
@@ -417,97 +433,140 @@ async function seed(db, store, builder) {
     objectId,
   ]);
   await db.query(
-    "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch) VALUES($1,$2,1,$3,1)",
-    [actor, objectId, hash(uuid())],
+    "INSERT INTO cloud_preference(actor,object_id,revision,trust,epoch,package,local_digest) VALUES($1,$2,1,$3,1,$4,$5)",
+    [actor, objectId, hash(uuid()), sum, pkg.layers.bridge.sha256],
   );
   await db.query(
     "INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision) VALUES($1,$2,$3,$4,'external','direct','{}',1,1)",
     [run, uuid(), objectId, hash(uuid())],
   );
-  await db.query("INSERT INTO device_challenge VALUES ($1,$2,'{}',1,now());", [actor, uuid()]);
+  await db.query(
+    "INSERT INTO device_challenge(traveler_id,nonce,body,revision,expires,operation) VALUES ($1,$2,'{}',1,now()+interval '120 seconds',$3)",
+    [actor, uuid(), operation],
+  );
   await db.query("INSERT INTO restore_review VALUES ($1,'preflight','obsolete',now())", [actor]);
-  const original = object(store, randomBytes(1024));
-  const thumb = object(store, randomBytes(53));
-  const file = uuid();
-  await db.query(
-    "INSERT INTO attachment(id,traveler_id,dream_id,request_id,bytes,kind,name,epoch,expected,committed) VALUES($1,$2,$3,$4,$5,'image/png','preview.png',1,$6,now())",
-    [file, actor, dream, uuid(), original.bytes, hash(original.hash)],
+  const ctx = await openProgram(rpc);
+  roomReceipt = await seedManagedRoom(db, dream, actor, enrolled);
+  const login = uuid();
+  const cloud = folderSession(rpc, ctx, login);
+  const pixels = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
   );
-  for (const [i, a] of [
-    [0, original],
-    [-1, thumb],
-  ]) {
-    await db.query("INSERT INTO attachment_chunk VALUES ($1,$2,$3,$4,$5)", [
-      file,
-      i,
-      a.hash,
-      a.key,
-      a.bytes,
-    ]);
+  const upload = {
+    request: uuid(),
+    bytes: pixels.length,
+    checksum: hash(hash(pixels)),
+    name: "preview.png",
+    kind: "image/png",
+  };
+  await rpc(
+    "consentUpload",
+    { dream, folder: "archive", ...upload },
+    "traveler",
+    200,
+    "subject",
+    now(),
+    login,
+  );
+  fileId = (await cloud("fileBegin", upload, 200, "subject")).id;
+  const common = { id: fileId, request: upload.request };
+  await cloud(
+    "filePart",
+    {
+      ...common,
+      part: 0,
+      data: pixels.toString("base64"),
+      sha256: hash(pixels),
+    },
+    200,
+    "subject",
+  );
+  await cloud("fileCommit", common, 200, "subject");
+  const parts = (
+    await db.query(
+      "SELECT part,hash,object_key AS key,bytes FROM attachment_chunk WHERE file_id=$1 ORDER BY part DESC",
+      [fileId],
+    )
+  ).rows;
+  assert.deepEqual(
+    parts.map((part) => part.part),
+    [0, -1],
+  );
+  for (const part of parts) {
+    part.path = join(store, part.key.slice(0, 2), part.key);
+    assert.equal(hash(readFileSync(part.path)), part.hash);
   }
-  const parity = readFileSync(original.path);
-  const tiny = readFileSync(thumb.path);
-  for (let i = 0; i < tiny.length; i++) parity[i] ^= tiny[i];
-  const stripe = createHash("sha256")
-    .update("daydream/repair/1")
-    .update(Buffer.from((actor + dream).replaceAll("-", ""), "hex"));
-  for (const part of [original, thumb].sort((a, b) => (a.hash < b.hash ? -1 : 1))) {
-    const len = Buffer.alloc(4);
-    len.writeInt32BE(part.bytes);
-    stripe.update(part.hash).update(len);
+  assert.equal(parts[0].hash, hash(pixels));
+  await writeExample(rpc, ctx, "stored", "same release");
+  const checkpoint = async () => (await rpc("checkpoint", {}, "admin")).point;
+  const hour = Math.floor(now() / 3600);
+  const ids = [];
+  for (const age of [10, 48, 18 * 24, 92 * 24, 540 * 24]) {
+    ids.push(await retimePoint(db, await checkpoint(), hour - age));
   }
-  const scope = stripe.digest("hex");
-  await db.query("INSERT INTO repair_stripe VALUES ($1,$2,$3)", [scope, hash(parity), parity]);
-  await db.query("INSERT INTO repair_link VALUES ($1,$2)", [file, scope]);
-  const payload = Buffer.from(
-    JSON.stringify({ checksum: hash(original.hash), file, thumbnail: thumb.hash }),
+  const manual = await checkpoint();
+  const listed = await rpc("points", {}, "admin");
+  assert.deepEqual(
+    ids.map((id) => listed.find((p) => p.id === id).tier),
+    [0, 1, 2, 3, 4],
   );
-  await db.query("INSERT INTO record_blob VALUES ($1,$2,$2)", [hash(payload), payload]);
-  await db.query(
-    "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES ($1,$2,$3,$4,$5)",
-    [actor, dream, `@file/${file}`, hash(payload), uuid()],
-  );
-  const entry = Buffer.from(`@file/${file}`);
-  const keySize = Buffer.alloc(8);
-  const seq = Buffer.alloc(8);
-  keySize.writeBigUInt64BE(BigInt(entry.length));
-  seq.writeBigUInt64BE(1n);
-  const fingerprint = hash(
-    Buffer.concat([
-      Buffer.from("daydream/journal/1"),
-      Buffer.from((actor + dream).replaceAll("-", ""), "hex"),
-      keySize,
-      entry,
-      seq,
-      Buffer.from(hash(payload)),
-    ]),
-  );
-  for (let i = 0; i < 5; i++) {
-    const id = uuid();
-    const captured = `202${i}-01-01 00:00:00.000000`;
-    const seal = { id, boundary: 1, slot: i, captured, locked: false, root: fingerprint };
-    await db.query("INSERT INTO checkpoint(id,boundary,slot,captured) VALUES($1,1,$2,$3)", [
+  assert(listed.some((p) => p.id === manual && p.locked && !p.automatic));
+  for (const id of [...ids, manual]) {
+    const result = await verifyHealthyPoint(
+      (cmd, data, signal) => rpc(cmd, data, "admin", 200, "subject", now(), undefined, signal),
       id,
-      i,
-      `${captured}+00`,
-    ]);
-    for (const name of ["checkpoint_seal", "checkpoint_mirror"]) {
-      await db.query(`INSERT INTO ${name} VALUES($1,$2,$3)`, [
-        id,
-        seal,
-        hash(JSON.stringify(seal)),
-      ]);
-    }
+    );
+    assert.equal(result.repairs, 0);
   }
-  return [original, thumb];
+  return { parts, ids, manual };
+}
+
+async function openProgram(rpc) {
+  await rpc("allowProgram", {
+    dream,
+    digest: release.digest,
+    allow: ["localCompute", "read", "write"],
+  });
+  const { epoch } = await rpc("open", release);
+  assert(Number.isSafeInteger(epoch));
+  return { ...release, epoch };
+}
+
+function writeExample(rpc, ctx, key, value) {
+  return rpc("records", {
+    ...ctx,
+    resource: "notebook",
+    operation: { kind: "commit", request: uuid(), actions: [{ kind: "kvSet", key, value }] },
+  });
+}
+
+async function finishSource(db) {
+  // The source is now stopped. Age a possible startup tick so the standby
+  // can exercise its own hourly capture even when the test spans an hour.
+  const hour = Math.floor(now() / 3600);
+  const tick = (await db.query("SELECT id FROM checkpoint WHERE slot=$1", [hour])).rows[0];
+  if (tick) await retimePoint(db, tick.id, hour - 11);
+  inventory = (
+    await db.query(
+      "SELECT c.id, c.slot, c.locked, s.document, s.checksum FROM checkpoint c " +
+        "JOIN checkpoint_seal s ON s.point=c.id JOIN checkpoint_mirror m ON m.point=c.id " +
+        "WHERE m.document=s.document AND m.checksum=s.checksum ORDER BY c.id",
+    )
+  ).rows;
+  assert(inventory.length >= 6);
+  assert.equal(inventory.length, (await db.query("SELECT id FROM checkpoint")).rowCount);
+  await db.query(
+    "INSERT INTO verify_job(id,point,status) VALUES($1,gen_random_uuid(),'running'),($2,gen_random_uuid(),'completed')",
+    [outstandingJob, completedJob],
+  );
 }
 
 // Capture the original trust roster before exercising the ordinary device
-// state transition. Only device_identity is changed in the guarded input;
-// the secure_revision update is performed by the real roster trigger.
+// state transition. Only device_identity is changed in the guarded input.
 async function backupBeforeRevocation(src, backup) {
   await addIdentity(src.hotel, revokedAfterBackup);
-  assert.equal(await trustCounter(src.hotel), "2");
+  assert.deepEqual(await trustedDevices(src.hotel), [enrolled, revokedAfterBackup].sort());
   const path = join(work, "before-revocation");
   approve("backup");
   save(config, { ...backup, package: path });
@@ -517,7 +576,7 @@ async function backupBeforeRevocation(src, backup) {
     [actor, revokedAfterBackup],
   );
   assert.equal(changed.rowCount, 1);
-  assert.equal(await trustCounter(src.hotel), "3");
+  assert.deepEqual(await trustedDevices(src.hotel), [enrolled]);
   return { path, id: saved.package };
 }
 
@@ -536,9 +595,25 @@ function checkRestoreReceipt(generation, summary, error = null) {
 async function targetDigests(dest, marker, objects) {
   const result = {};
   for (const table of [
-    "hotel_instance", "traveler", "device_identity", "mls_group_member", "sync_object_key",
-    "checkpoint", "checkpoint_mirror", "verify_job", "journal", "attachment", "event_log",
-    "connector_charge", "function_receipt",
+    "hotel_instance",
+    "traveler",
+    "device_identity",
+    "mls_group",
+    "mls_group_member",
+    "mls_delivery",
+    "secure_room",
+    "secure_room_device",
+    "secure_message",
+    "secure_member",
+    "sync_object_key",
+    "checkpoint",
+    "checkpoint_mirror",
+    "verify_job",
+    "journal",
+    "attachment",
+    "event_log",
+    "connector_charge",
+    "function_receipt",
   ]) {
     const { rows } = await dest.hotel.query(
       `SELECT row_to_json(t)::text AS item FROM ${table} t ORDER BY 1`,
@@ -748,7 +823,7 @@ async function gateway(env, id, disable = false, operation = null) {
           windowsHide: true,
           encoding: "utf8",
           timeout: 170000,
-          env: process.env,
+          env: { ...process.env, DDH_SSH_EXPECTED_POINTS: String(inventory.length) },
         },
       );
       assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -822,7 +897,7 @@ async function gateway(env, id, disable = false, operation = null) {
       }
       assert.equal(state.phase, "complete", state.error ?? failure);
       assert.equal(state.result.package, id);
-      assert.equal(state.result.checkpoints, 5);
+      assert.equal(state.result.checkpoints, inventory.length);
       assert.equal((await request("/v1/start", "POST")).status, 200);
       if (action === "backup") {
         const output = await request(index);
@@ -870,19 +945,21 @@ async function gateway(env, id, disable = false, operation = null) {
   }
 }
 const backends = [];
-// Start the real hotel process against the recovered database only after the
-// source was fenced. No inherited backend credentials, no shared HTTP port.
-async function takeover(dest, builder, oldPoints) {
+// Neither disposable hotel inherits service credentials or shares an HTTP
+// port. The anonymous source fixture is stopped before the archive is taken.
+async function withHotel(dest, builder, schema, workWith, origin) {
   const url = new URL(dest.env.MIGRATE_HOTEL_DATABASE_URL);
   url.searchParams.set("options", `-csearch_path=${schema}`);
   const bind = `127.0.0.1:${await testPort()}`;
-  const adminKey = randomBytes(32).toString("hex");
+  const keys = Object.fromEntries(
+    ["admin", "traveler", "studio"].map((product) => [product, randomBytes(32).toString("hex")]),
+  );
   const env = Object.fromEntries(
     Object.entries(dest.env).filter(
       ([k]) => k.startsWith("FILE_") || ["SystemRoot", "PATH", "TEMP", "TMP"].includes(k),
     ),
   );
-  const hotel = spawn(resolve(process.env.TRANSFER_TEST_HOTEL), [], {
+  const hotel = spawn(executable, [], {
     windowsHide: true,
     cwd: work,
     stdio: "inherit",
@@ -890,25 +967,53 @@ async function takeover(dest, builder, oldPoints) {
       ...env,
       HOTEL_ID: instance,
       HOTEL_BIND: bind,
-      KEY_ADMIN: adminKey,
+      KEY_ADMIN: keys.admin,
+      KEY_TRAVELER: keys.traveler,
+      KEY_STUDIO: keys.studio,
+      ...(origin ? { PUBLIC_GIT_ORIGIN: origin } : {}),
       HOTEL_DATA_KEY: studioKey.toString("base64url"),
       DATABASE_URL: url.href,
       HOTEL_VISIT_KEY: randomBytes(32).toString("base64url"),
       BUILDER_PUBLIC_KEY: builder.export({ format: "jwk" }).x,
     },
   });
-  const call = async (command, data = {}, signal = undefined) => {
+  const rpc = async (
+    command,
+    data = {},
+    product = "traveler",
+    status = 200,
+    subject = "subject",
+    authenticated = now(),
+    pushSession = undefined,
+    signal = undefined,
+    extra = {},
+  ) => {
+    const legalSequence = pushSession
+      ? Number(
+          (
+            await dest.hotel.query(
+              "SELECT e.sequence FROM legal_event e JOIN traveler a ON e.account=a.id " +
+                "WHERE a.subject=$1 AND e.issue=(SELECT digest FROM legal_issue WHERE scope='hotel' ORDER BY revision DESC LIMIT 1) " +
+                "AND e.action='accepted' AND e.purpose='' ORDER BY e.sequence DESC LIMIT 1",
+              [subject],
+            )
+          ).rows[0].sequence,
+        )
+      : undefined;
     const r = await fetch(`http://${bind}/v2`, {
       signal,
       method: "POST",
-      headers: { "content-type": "application/json", "x-hotel-key": adminKey },
+      headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
       body: JSON.stringify({
+        ...extra,
         instance,
-        product: "admin",
-        subject: "subject",
+        product,
+        subject,
         command,
-        authenticated: now(),
+        authenticated,
         data,
+        pushSession,
+        legalSequence,
       }),
     });
     const text = await r.text();
@@ -920,15 +1025,39 @@ async function takeover(dest, builder, oldPoints) {
     } catch {
       v = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
     }
-    assert.equal(r.status, 200, `${command} ${String(v.error)}`);
+    assert.equal(r.status, status, `${command} ${String(v.error)}`);
     return v;
   };
   try {
     for (let i = 0; i < 160; i++) {
       assert.equal(hotel.exitCode, null);
-      if ((await fetch(`http://${bind}/ready`).catch(() => null))?.ok) break;
+      if ((await fetch(`http://${bind}/ready`).catch(() => null))?.ok) {
+        const statusUrl = new URL("/health", `http://${bind}`);
+        const health = await (await fetch(statusUrl)).json();
+        assert.equal(health.version, softwareVersion);
+        assert.equal(health.build, process.env.HOTEL_REVISION ?? "local");
+        assert.equal(health.channel, process.env.HOTEL_CHANNEL ?? "local");
+        return await workWith(rpc);
+      }
       await pause(100);
     }
+    throw Error("Hotel readiness timeout");
+  } finally {
+    if (hotel.exitCode === null) {
+      const done = new Promise((ok) => hotel.once("exit", ok));
+      hotel.kill();
+      await done;
+    }
+  }
+}
+
+// Run the actual published package only on the isolated standby after
+// fencing the source. The restored edition must work with no source server.
+async function takeover(dest, builder, { parts, ids, manual }) {
+  const oldPoints = inventory.map((p) => p.id);
+  await withHotel(dest, builder, schema, async (rpc) => {
+    const call = (cmd, data, signal) =>
+      rpc(cmd, data, "admin", 200, "subject", now(), undefined, signal);
     const restoredActor = await call("me");
     assert.equal(restoredActor.id, actor);
     assert.deepEqual(restoredActor.loginChoices, {
@@ -938,6 +1067,27 @@ async function takeover(dest, builder, oldPoints) {
       localPrivacy: false,
       device: false,
     });
+    const listed = await call("points");
+    assert.deepEqual(
+      ids.map((id) => listed.find((p) => p.id === id).tier),
+      [0, 1, 2, 3, 4],
+    );
+    assert(listed.some((p) => p.id === manual && p.locked && !p.automatic));
+    const ctx = await openProgram(rpc);
+    assert.equal(ctx.epoch, 2);
+    const get = (key) =>
+      rpc("records", {
+        ...ctx,
+        resource: "notebook",
+        operation: { kind: "kvGet", key },
+      });
+    assert.equal((await get("stored")).value, "same release");
+    const cloud = folderSession(rpc, ctx);
+    for (const part of parts) {
+      const select = part.part === -1 ? { variant: "thumbnail" } : { part: part.part };
+      const result = await cloud("fileRead", { id: fileId, ...select }, 200, "subject");
+      assert.equal(hash(Buffer.from(result.data, "base64")), part.hash);
+    }
     for (const point of oldPoints) {
       const result = await verifyHealthyPoint(call, point);
       assert.equal(result.valid, true);
@@ -950,16 +1100,13 @@ async function takeover(dest, builder, oldPoints) {
     ]);
     for (const [scope, point, target] of [
       ["traveler", fresh, { traveler: actor }],
-      ["dream", oldPoints[0], { dream }],
-      ["hotel", oldPoints[1], {}],
+      ["dream", ids[0], { dream }],
+      ["hotel", ids[1], {}],
     ]) {
+      const proof = `proof-${scope}`;
       if (scope !== "traveler") {
-        const body = Buffer.from(JSON.stringify({ proof: scope }));
-        await dest.hotel.query("INSERT INTO record_blob VALUES ($1,$2,$2)", [hash(body), body]);
-        await dest.hotel.query(
-          "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES ($1,$2,'proof',$3,gen_random_uuid())",
-          [actor, dream, hash(body)],
-        );
+        await writeExample(rpc, ctx, proof, scope);
+        assert.equal((await get(proof)).value, scope);
       }
       const request = { scope, point, ...target };
       const before = await call("inspect", request);
@@ -970,12 +1117,14 @@ async function takeover(dest, builder, oldPoints) {
         confirm: before.plan,
       });
       assert.equal(restored.count, 1);
+      ctx.epoch = (await rpc("open", release)).epoch;
+      assert.equal((await get("stored")).value, "same release");
+      if (scope !== "traveler") assert.equal((await get(proof)).value, null);
       assert.equal((await verifyHealthyPoint(call, restored.guard)).valid, true);
       assert.equal((await call("inspect", request)).changes, 0);
     }
     await verifyBilling(dest.hotel);
-    // R11 V47 adds a 5-second startup grace period before the background
-    // automatic checkpoint tick runs so logins are never blocked at boot.
+    // Automatic capture starts after the login grace period.
     let after = await call("points");
     for (let i = 0; i < 60; i++) {
       if (after.some((x) => x.automatic && !oldPoints.includes(x.id))) break;
@@ -985,15 +1134,9 @@ async function takeover(dest, builder, oldPoints) {
     assert(after.some((x) => x.id === fresh));
     assert(after.some((x) => x.automatic && !oldPoints.includes(x.id)));
     console.log(
-      "Real hotel on isolated standby: five old seals, automatic and manual capture, traveler, dream, hotel recovery and guard OK",
+      "Isolated standby: all five tiers, locked manual point, real edition, files, thumbnail, new captures and scoped recovery verified",
     );
-  } finally {
-    if (hotel.exitCode === null) {
-      const done = new Promise((ok) => hotel.once("exit", ok));
-      hotel.kill();
-      await done;
-    }
-  }
+  });
 }
 async function storageSide(db, direction) {
   if (process.env.TRANSFER_STORAGE !== direction) return;
@@ -1023,7 +1166,21 @@ try {
   run("keygen", process.env);
   const src = await using(base, "source", false);
   const dest = await using(base, "target", true);
-  const [original, thumb] = await seed(src.hotel, src.env.FILE_ROOT, builder);
+  const registry = await sourceFixture(src.hotel);
+  let captured;
+  try {
+    captured = await withHotel(
+      src,
+      builder,
+      "public",
+      (rpc) => seed(src.hotel, src.env.FILE_ROOT, builder, rpc, registry),
+      registry.origin,
+    );
+  } finally {
+    registry.close();
+  }
+  await finishSource(src.hotel);
+  const [original, thumb] = captured.parts;
   await storageSide(src, "source-s3");
   await storageSide(dest, "target-s3");
   console.log("Cross-backend", src.env.FILE_BACKEND, "to", dest.env.FILE_BACKEND);
@@ -1045,7 +1202,7 @@ try {
   const older = await backupBeforeRevocation(src, backup);
   const exported = await pressure(src, backup, thumb);
   assert.notEqual(older.id, exported.package);
-  assert.equal(exported.checkpoints, 5);
+  assert.equal(exported.checkpoints, inventory.length);
   assert(exported.freezeMs < 30000);
   console.log(
     "Source inventory",
@@ -1153,12 +1310,30 @@ try {
   // Capture a newer membership witness after a normal departure. The earlier
   // archive must be rejected even when the traveler itself is still enabled.
   const membershipWitness = join(work, "membership-stale.json");
-  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=2 WHERE device_id=$1", [enrolled]);
+  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=2 WHERE device_id=$1", [
+    enrolled,
+  ]);
   approve("witness");
   save(config, { ...read(config), package: membershipWitness });
   const membershipApproval = run("witness", src.env);
   // Restore the original isolated fixture for the remaining independent tests.
-  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=NULL WHERE device_id=$1", [enrolled]);
+  await src.hotel.query("UPDATE mls_group_member SET removed_epoch=NULL WHERE device_id=$1", [
+    enrolled,
+  ]);
+  // Loss of room admission must independently invalidate the archive, even
+  // before an owner can publish the corresponding MLS membership commit.
+  const roomWitness = join(work, "room-stale.json");
+  await src.hotel.query("DELETE FROM secure_room_device WHERE room=$1 AND device=$2", [
+    roomReceipt.room,
+    enrolled,
+  ]);
+  approve("witness");
+  save(config, { ...read(config), package: roomWitness });
+  const roomApproval = run("witness", src.env);
+  await src.hotel.query(
+    "INSERT INTO secure_room_device(room,device,joined_epoch) VALUES ($1,$2,0)",
+    [roomReceipt.room, enrolled],
+  );
   const policyWitness = join(work, "policy-stale.json");
   await src.hotel.query("UPDATE function_policy SET revision=revision+1");
   approve("witness");
@@ -1208,6 +1383,11 @@ try {
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
   assert(!existsSync(quarantine));
   console.log("Membership departure alone blocks a stale transfer");
+  approve("restore", { ...approval, restrictionsHash: roomApproval.receiptSha256 });
+  save(config, { ...restore, witness: roomWitness });
+  run("restore", dest.env, "RESTRICTIONS_CHANGED");
+  assert(!existsSync(quarantine));
+  console.log("Withdrawn room device admission blocks transfer before the MLS removal commit");
   approve("restore", { ...approval, restrictionsHash: policyApproval.receiptSha256 });
   save(config, { ...restore, witness: policyWitness });
   run("restore", dest.env, "RESTRICTIONS_CHANGED");
@@ -1251,7 +1431,7 @@ try {
     await maintenance.query(`ALTER DATABASE ${name} ALLOW_CONNECTIONS false`);
     await db.end();
   }
-  // Fail inside COPY while the three restore-only trigger changes are active.
+  // Fail inside COPY while the restore-only trigger changes are active.
   // A rolled-back attempt must leave neither an identity nor a disabled trigger.
   if (dest.env.FILE_BACKEND === "local") {
     await dest.hotel.query("ALTER TABLE device_identity ADD CONSTRAINT reject_copy CHECK (false)");
@@ -1264,12 +1444,12 @@ try {
       assert.equal(
         (
           await dest.hotel.query(
-            "SELECT 1 FROM pg_trigger WHERE tgrelid='device_identity'::regclass AND tgname='secure_device_change' AND tgenabled='O'",
+            "SELECT 1 FROM pg_trigger WHERE (tgrelid,tgname) IN (('device_identity'::regclass,'secure_device_change'),('journal'::regclass,'journal_sizes'),('traveler'::regclass,'recovery_profiles')) AND tgenabled='O'",
           )
         ).rowCount,
-        1,
+        3,
       );
-      console.log("Device COPY failure rolled back, trust trigger still active");
+      console.log("Device COPY failure rolled back, journal/profile/trust triggers still active");
     } finally {
       await dest.hotel.query("ALTER TABLE device_identity DROP CONSTRAINT reject_copy");
     }
@@ -1285,27 +1465,73 @@ try {
   assert.equal(restored.instance, instance);
   assert.deepEqual(read(marker), restored);
   checkRestoreReceipt(restored.migration, restored);
-  assert.equal(await trustCounter(dest.hotel), "3");
+  assert.deepEqual(await trustedDevices(dest.hotel), [enrolled]);
   assert.deepEqual(
-    (await dest.hotel.query(
-      "SELECT state FROM device_identity WHERE id=$1 AND traveler_id=$2",
-      [revokedAfterBackup, actor],
-    )).rows,
+    (
+      await dest.hotel.query("SELECT state FROM device_identity WHERE id=$1 AND traveler_id=$2", [
+        revokedAfterBackup,
+        actor,
+      ])
+    ).rows,
     [{ state: "revoked" }],
   );
   console.log("Fresh roster, revoked device, package, quarantine and restore receipt matched");
   assert.deepEqual(
-    (await dest.hotel.query(
-      "SELECT m.device_id FROM mls_group_member m JOIN mls_group g ON m.group_id=g.id JOIN device_identity d ON d.id=m.device_id CROSS JOIN hotel_instance h WHERE m.group_id=$1 AND g.data_epoch=h.epoch AND d.state='trusted' AND m.removed_epoch IS NULL",
-      [group],
-    )).rows,
+    (
+      await dest.hotel.query(
+        "SELECT m.device_id FROM mls_group_member m JOIN mls_group g ON m.group_id=g.id JOIN device_identity d ON d.id=m.device_id CROSS JOIN hotel_instance h WHERE m.group_id=$1 AND g.data_epoch=h.epoch AND d.state='trusted' AND m.removed_epoch IS NULL",
+        [group],
+      )
+    ).rows,
     [{ device_id: enrolled }],
   );
-  assert.equal((await dest.hotel.query("SELECT 1 FROM device_identity WHERE id=$1 AND state='revoked'", [departed])).rowCount, 1);
+  assert.equal(
+    (
+      await dest.hotel.query("SELECT 1 FROM device_identity WHERE id=$1 AND state='revoked'", [
+        departed,
+      ])
+    ).rowCount,
+    1,
+  );
   assert.equal((await dest.hotel.query("SELECT 1 FROM mls_key_package")).rowCount, 0);
-  assert.deepEqual((await dest.hotel.query("SELECT key_version,revoked_at IS NOT NULL AS retired FROM sync_object_key")).rows, [{ key_version: "2", retired: true }]);
-  assert.equal((await dest.hotel.query("SELECT 1 FROM verify_job WHERE id=$1 AND status='cancelled' AND finished IS NOT NULL", [outstandingJob])).rowCount, 1);
-  assert.equal((await dest.hotel.query("SELECT 1 FROM verify_job WHERE id=$1 AND status='completed'", [completedJob])).rowCount, 1);
+  const delivered = await dest.hotel.query(
+    "SELECT seq,ciphertext FROM mls_delivery WHERE id=$1 AND group_id=$2 AND transport_group=$2 AND sender_device=$3 AND source_id IS NULL",
+    [delivery, group, enrolled],
+  );
+  assert.equal(delivered.rowCount, 1);
+  assert.deepEqual(delivered.rows[0].ciphertext, envelope);
+  await checkManagedRoom(dest.hotel, roomReceipt, [enrolled], true);
+  const { rows: sequence } = await dest.hotel.query(
+    "SELECT last_value,is_called FROM mls_delivery_seq_seq",
+  );
+  assert.equal(sequence[0].is_called, true);
+  assert(BigInt(sequence[0].last_value) >= BigInt(delivered.rows[0].seq));
+  assert(BigInt(sequence[0].last_value) >= BigInt(roomReceipt.seq));
+  assert.deepEqual(
+    (
+      await dest.hotel.query(
+        "SELECT key_version,revoked_at IS NOT NULL AS retired FROM sync_object_key",
+      )
+    ).rows,
+    [{ key_version: "2", retired: true }],
+  );
+  assert.equal(
+    (
+      await dest.hotel.query(
+        "SELECT 1 FROM verify_job WHERE id=$1 AND status='cancelled' AND finished IS NOT NULL",
+        [outstandingJob],
+      )
+    ).rowCount,
+    1,
+  );
+  assert.equal(
+    (
+      await dest.hotel.query("SELECT 1 FROM verify_job WHERE id=$1 AND status='completed'", [
+        completedJob,
+      ])
+    ).rowCount,
+    1,
+  );
   console.log("Current membership, retired sync key, cancelled work and one-shot exclusion OK");
   assert.equal(
     (
@@ -1318,19 +1544,39 @@ try {
   );
   await dest.hotel.query("BEGIN");
   try {
-    await addIdentity(dest.hotel, uuid());
-    assert.equal(await trustCounter(dest.hotel), "4");
-    console.log("Trusted device imported once, new enrollment still advances membership");
+    const another = uuid();
+    await addIdentity(dest.hotel, another);
+    assert.deepEqual(await trustedDevices(dest.hotel), [enrolled, another].sort());
+    await checkManagedRoom(dest.hotel, roomReceipt, [enrolled], true);
+    await dest.hotel.query("UPDATE device_identity SET state='revoked' WHERE id=$1", [enrolled]);
+    await checkManagedRoom(dest.hotel, roomReceipt, [], true);
+    assert.equal(
+      (await dest.hotel.query("SELECT 1 FROM secure_room_device WHERE device=$1", [enrolled]))
+        .rowCount,
+      0,
+    );
+    console.log("After takeover, new devices have no room history and revocation clears admission");
   } finally {
     await dest.hotel.query("ROLLBACK");
   }
 
   await verifyBilling(dest.hotel);
-  assert.equal(restored.checkpoints, 5);
+  assert.equal(restored.checkpoints, inventory.length);
   for (const o of [original, thumb])
     assert.equal(hash(readFileSync(join(dest.env.FILE_ROOT, o.key.slice(0, 2), o.key))), o.hash);
   assert.equal((await dest.hotel.query("SELECT epoch FROM hotel_instance")).rows[0].epoch, "2");
-  assert.equal((await dest.hotel.query("SELECT * FROM checkpoint_mirror")).rowCount, 5);
+  assert.equal(
+    (await dest.hotel.query("SELECT * FROM checkpoint_mirror")).rowCount,
+    inventory.length,
+  );
+  const restoredPoints = (
+    await dest.hotel.query(
+      "SELECT c.id, c.slot, c.locked, s.document, s.checksum FROM checkpoint c " +
+        "JOIN checkpoint_seal s ON s.point=c.id JOIN checkpoint_mirror m ON m.point=c.id " +
+        "WHERE m.document=s.document AND m.checksum=s.checksum ORDER BY c.id",
+    )
+  ).rows;
+  assert.deepEqual(restoredPoints, inventory);
   assert.equal((await dest.hotel.query("SELECT * FROM device_challenge")).rowCount, 0);
   assert.equal((await dest.hotel.query("SELECT * FROM restore_review")).rowCount, 0);
   const card = await dest.hotel.query(
@@ -1381,12 +1627,7 @@ try {
   if (services) await verifyProfiles(work, dest, quarantine);
   else assert.equal((await dest.rauthy.query("SELECT * FROM people")).rowCount, 1);
   assert(existsSync(marker));
-  if (process.env.TRANSFER_TEST_HOTEL)
-    await takeover(
-      dest,
-      builder,
-      (await dest.hotel.query("SELECT id FROM checkpoint ORDER BY captured")).rows.map((r) => r.id),
-    );
+  await takeover(dest, builder, captured);
   const beforeRetry = await targetDigests(dest, marker, [original, thumb]);
   const retry = join(work, "retry");
   const denied = approve("restore", approval);

@@ -27,10 +27,6 @@ pub const MAX_T_COST: u32 = 16;
 pub const MAX_P_COST: u32 = 8;
 const AAD_DOMAIN: &[u8] = b"daydream-password-key-wrap-v1\0";
 
-fn default_scope_location() -> String {
-    "cloud".into()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PasswordWrapScope {
@@ -38,7 +34,6 @@ pub struct PasswordWrapScope {
     pub user_id: String,
     pub dream_id: String,
     pub resource_id: String,
-    #[serde(default = "default_scope_location")]
     pub location: String,
     pub key_version: u32,
 }
@@ -428,12 +423,10 @@ mod tests {
             Error::Invalid
         );
 
-        // Legacy JSON omitting `location` defaults conservatively to `"cloud"`
-        let legacy: PasswordWrapScope = serde_json::from_str(
-            r#"{"instanceId":"inst-1","userId":"user-1","dreamId":"dream-1","resourceId":"diary","keyVersion":1}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.location, "cloud");
+        // The caller must explicitly choose which storage domain is protected.
+        let mut missing = serde_json::to_value(&scope).unwrap();
+        missing.as_object_mut().unwrap().remove("location");
+        assert!(serde_json::from_value::<PasswordWrapScope>(missing).is_err());
 
         // Downgraded weak KDF params rejected on production unwrap
         let weak = wrap_key_with_params(b"pw", &key, scope.clone(), 1024, 1, 1, false).unwrap();

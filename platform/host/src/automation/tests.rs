@@ -99,6 +99,7 @@ struct RunningHost {
     h: HeaderMap,
     input: Value,
     allowed: Arc<AtomicBool>,
+    approved: Arc<AtomicBool>,
     servers: [tokio::task::JoinHandle<()>; 2],
 }
 impl Drop for RunningHost {
@@ -106,6 +107,22 @@ impl Drop for RunningHost {
         for server in &self.servers {
             server.abort();
         }
+    }
+}
+
+#[derive(Default)]
+struct TestJournal(std::sync::Mutex<BTreeMap<String,(u64, Value)>>);
+impl device_runtime::Journal for TestJournal {
+    fn read(&self, key: &str) -> std::result::Result<(u64, Value), &'static str> {
+        Ok(self.0.lock().unwrap().get(key).cloned().unwrap_or((0, json!({}))))
+    }
+    fn commit(&self, key: &str, previous: u64, value: &Value) -> std::result::Result<(), &'static str> {
+        let mut entries = self.0.lock().unwrap();
+        if entries.get(key).map_or(0, |(revision,_)| *revision) != previous {
+            return Err("LOCAL_WRITE_CONFLICT");
+        }
+        entries.insert(key.to_owned(),(previous+1, value.clone()));
+        Ok(())
     }
 }
 
@@ -155,7 +172,9 @@ async fn serve_package(package: Value) -> RunningHost {
     let app = id();
     let input =
         json!({"op":"inspect","dream":app,"version":package["version"],"digest":"b".repeat(64)});
-    let runs = device_runtime::Sessions::default();
+    let approved = Arc::new(AtomicBool::new(true));
+    let mut runs = device_runtime::Sessions::default();
+    runs.bind(Arc::new(TestJournal::default()));
     let mut reply = json!({"result":package,"epoch":9});
     runs.accepted("open", &manifest(&input).unwrap(), &mut reply)
         .await
@@ -168,7 +187,7 @@ async fn serve_package(package: Value) -> RunningHost {
         runs,
         network: Default::default(),
         sync_keys: Default::default(),
-        automation: Default::default(),
+        automation: Hub { test_confirmation: Some(approved.clone()), ..Default::default() },
         binding,
         #[cfg(windows)]
         surfaces: None,
@@ -204,23 +223,22 @@ async fn serve_package(package: Value) -> RunningHost {
         h,
         input,
         allowed,
+        approved,
         servers: [host, issuer],
     }
 }
 
 #[tokio::test]
 async fn one_shot_outbox_rechecks_exact_recipient_and_commits_once() {
-    // Use the real, import-free notes WASM as an in-memory outbox.
-    // Each row is an envelope. No account, journal or delivery service exists.
+    // Run the real notes WASM with its declared ordinary journal. The tool
+    // can invoke the granted action, never address the journal directly.
     let mut package: Value =
-        serde_json::from_slice(include_bytes!("../../../examples/notes/dream.json")).unwrap();
-    package["requirements"]
-        .as_object_mut()
-        .unwrap()
-        .remove("localState");
-    package["resources"] = json!([]);
+        serde_json::from_slice(include_bytes!("../../../fixtures/programs/notes/dream.json")).unwrap();
+    assert_eq!(package["requirements"]["localState"], "entries");
     for action in package["actions"].as_array_mut().unwrap() {
-        action["audience"] = json!(["ai"]);
+        if matches!(action["name"].as_str(), Some("notes.list" | "notes.append")) {
+            action["audience"] = json!(["ui", "ai"]);
+        }
     }
     let host = serve_package(package).await;
     let call = || host.http.post(format!("{}/agent/v1", host.origin));
@@ -254,13 +272,24 @@ async fn one_shot_outbox_rechecks_exact_recipient_and_commits_once() {
         assert!(pairing["pairing"].is_string());
         let tool = || call().bearer_auth(pairing["credential"].as_str().unwrap());
         let mut grant = host.input.clone();
-        grant["op"] = json!("approve");
+        grant["op"] = json!("requestGrant");
         grant["id"] = pairing["pairing"].clone();
         grant["duration"] = json!("once");
         grant["epoch"] = json!(9);
         grant["perMinute"] = json!(1);
         grant["actions"] = json!([{"name":name,"version":1,"input":input}]);
         grant["views"] = json!([]);
+        if step == 0 {
+            let mut business_answer = grant.clone();
+            business_answer["op"] = json!("approve");
+            assert!(!admin().json(&business_answer).send().await.unwrap().status().is_success());
+            host.approved.store(false, Ordering::Release);
+            let denied = admin().json(&grant).send().await.unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            let status: Value = admin().json(&json!({"op":"list"})).send().await.unwrap().json().await.unwrap();
+            assert!(status["tools"][0]["approval"].is_null());
+            host.approved.store(true, Ordering::Release);
+        }
         let response = admin().json(&grant).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let req = json!({"op":"invoke","kind":"invoke","request":id(),"dream":grant["dream"],"name":name,"version":1,"input":input});
@@ -332,7 +361,7 @@ async fn one_shot_outbox_rechecks_exact_recipient_and_commits_once() {
 #[tokio::test]
 async fn real_requests_invoke_audio_module_and_recheck_public_results() {
     let radio: Value =
-        serde_json::from_slice(include_bytes!("../../../examples/radio/dream.json")).unwrap();
+        serde_json::from_slice(include_bytes!("../../../fixtures/programs/radio/dream.json")).unwrap();
     let rig = serve_package(radio).await;
     let RunningHost {
         origin,
@@ -410,7 +439,7 @@ async fn real_requests_invoke_audio_module_and_recheck_public_results() {
             .any(|a| a["name"] == "music.pause")
     );
     let mut grant = input;
-    grant["op"] = json!("approve");
+    grant["op"] = json!("requestGrant");
     grant["epoch"] = json!(9);
     grant["id"] = p["pairing"].clone();
     grant["duration"] = json!("timed");

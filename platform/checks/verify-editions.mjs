@@ -1,7 +1,9 @@
 // Run against a disposable instance after real browser authentication.
 import assert from "node:assert/strict";
-import { createHash, randomUUID, sign } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { attachBusiness } from "./business.mjs";
+import { currentProgram, stageProgram } from "./program-fixture.mjs";
 import { fixtureSource } from "./verify-source.mjs";
 
 export async function verifyEditions({
@@ -25,52 +27,75 @@ export async function verifyEditions({
   async function publish(n, policy, until) {
     const version = `1.0.${n}`;
     const revision = String(n).repeat(40);
-    const pkg = {
-      books: [{ author: "旅者", title: `短篇${n}` }],
-      format: "daydream.library/1",
-      sdk: 4,
-      version,
-    };
-    const digest = createHash("sha256").update(JSON.stringify(pkg)).digest("hex");
-    const signature = sign(
-      null,
-      Buffer.from(["ddh-library-v1", instance, dream, revision, source, digest].join("\n")),
-      builder.privateKey,
+    const pkg = currentProgram({ version, title: "晨读" });
+    const edition = await stageProgram(
+      { rpc, db, builder, instance },
+      { dream, revision, source, pkg },
     );
-    await rpc("queue", { dream, revision }, "studio");
-    await db.query(
-      "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
-      [dream, digest, version, revision, pkg, signature],
-    );
-    await db.query(
-      "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
-      [digest, dream, revision],
-    );
+    const digest = edition.digest;
     await rpc("publish", { dream, digest, policy, base, until }, "studio");
     base = digest;
-    return {
-      dream,
-      digest,
-      version,
-      sdk: 4,
-      protocolVersion: 4,
-      manifestVersion: 1,
-      hostSdkVersion: "0.5.1",
-    };
+    return edition;
   }
   const first = await publish(1, "compatible");
-  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
-  const { epoch } = await rpc("open", first);
+  const throughClient = async (command, data, status = 200) => {
+    const res = await send("rpc", session, alice.context, { command, data });
+    const value = await res.json();
+    assert.equal(res.status, status, [command, value?.error].join(" "));
+    return value;
+  };
+  await throughClient("allowProgram", {
+    dream,
+    digest: first.digest,
+    allow: ["localCompute", "read", "write"],
+  });
+  const live = await throughClient("open", first);
+  const { epoch } = live;
+  const dispatch = await attachBusiness(throughClient, first, live);
+  const useNotebook = async (intent, input) => {
+    const turn = await dispatch(intent, input);
+    const { operation, resource } = turn.call.input;
+    if (operation.kind === "commit") operation.request = randomUUID();
+    const value = await throughClient("records", {
+      ...first,
+      epoch,
+      operation,
+      resource,
+      dreamCall: turn.ticket,
+    });
+    return turn.present(value);
+  };
+  // Reopening a running package without explicit restart must not disrupt
+  // the already attached local backend or reset its frontend channel.
+  assert.equal((await throughClient("open", first, 403)).error, "ALREADY_RUNNING");
+  const saved = "saved";
+  const key = "read";
+  const read = (edition) =>
+    rpc("records", {
+      ...edition,
+      epoch,
+      resource: "notebook",
+      operation: { kind: "kvGet", key },
+    });
   const bindings = [{ ...first, epoch }];
   const get = async (command, status) => {
     const res = await send("rpc", session, alice.context, { command, data: { bindings } });
     assert.equal(res.status, status);
     const text = await res.text();
-    if (!text) return res.ok ? {} : { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+    if (!text)
+      return res.ok
+        ? {}
+        : { error: res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
     try {
       return JSON.parse(text);
     } catch {
-      return { error: res.ok ? "INVALID_RESPONSE" : res.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+      return {
+        error: res.ok
+          ? "INVALID_RESPONSE"
+          : res.status === 408
+            ? "REQUEST_TIMEOUT"
+            : "UPSTREAM_UNAVAILABLE",
+      };
     }
   };
   await get("watchEditions", 403);
@@ -133,16 +158,22 @@ export async function verifyEditions({
     const available = state("UPDATE_AVAILABLE");
     const next = await publish(2, "compatible");
     assert.equal((await available).target, next.digest);
+    await useNotebook("book.save", { key, value: saved });
+    assert.equal((await useNotebook("book.read", { key })).value, saved);
+    const snapshot = await read(next);
+    assert.equal(snapshot.value, saved);
+    // These identical cloud-side operations exercise transaction admission
+    // independently of the client, which is also entitled to stop stale runs.
     const write = () => ({
       ...first,
-      key: "read",
-      value: "saved",
       epoch,
-      request: randomUUID(),
-      revision: 0,
+      resource: "notebook",
+      operation: {
+        kind: "commit",
+        request: randomUUID(),
+        actions: [{ kind: "kvSet", key, value: "stale", revision: snapshot.revision }],
+      },
     });
-    await rpc("write", write());
-    assert.equal((await rpc("read", { ...next, epoch, key: "read" })).result.value, "saved");
     const restrict = {
       dream,
       base,
@@ -156,6 +187,8 @@ export async function verifyEditions({
     const warning = state("UPDATE_AVAILABLE");
     await rpc("restrictEdition", restrict, "admin");
     assert.equal((await warning).deadline, restrict.until);
+    assert.equal((await rpc("check", first)).deadline, restrict.until);
+    assert.equal((await useNotebook("book.read", { key })).value, saved);
     await rpc("restrictEdition", { ...restrict, until: restrict.until + 30 }, "admin", 409);
     await rpc("publish", { ...restrict, policy: "compatible" }, "studio", 409);
     const soon = state("UPDATE_AVAILABLE");
@@ -163,17 +196,20 @@ export async function verifyEditions({
     const current = await publish(3, "deadline", until);
     assert.equal((await soon).deadline, until);
     assert.equal((await state("UPDATE_REQUIRED")).target, current.digest);
-    const attempts = Array.from({ length: 6 }, () => ({ ...write(), revision: 1, value: "stale" }));
-    const replies = await Promise.all(attempts.map((data) => rpc("write", data, "traveler", 409)));
+    const attempts = Array.from({ length: 6 }, write);
+    const replies = await Promise.all(
+      attempts.map((data) => rpc("records", data, "traveler", 409)),
+    );
     assert.ok(replies.every((r) => r.error === "UPDATE_REQUIRED"));
-    assert.equal((await rpc("read", { ...current, epoch, key: "read" })).result.value, "saved");
+    assert.equal((await throughClient("check", { ...first, epoch }, 409)).error, "UPDATE_REQUIRED");
+    assert.deepEqual(await read(current), snapshot);
     const history = await rpc("editionHistory", { dream, base }, "admin");
     assert.equal(history.items.length, 2);
     assert.ok(history.items.every((e) => e.expired && !e.revoked));
     const stop = state("VERSION_REVOKED");
     await rpc("restrictEdition", { ...restrict, base, policy: "revoke" }, "admin");
     assert.equal((await stop).target, undefined);
-    assert.equal((await rpc("write", attempts[0], "traveler", 410)).error, "VERSION_REVOKED");
+    assert.equal((await rpc("records", attempts[0], "traveler", 410)).error, "VERSION_REVOKED");
     assert.equal((await rpc("open", first, "traveler", 410)).error, "VERSION_REVOKED");
     const audit = await db.query(
       "select detail from event_log where action='restrictEdition' and detail->>'digest'=$1 order by n",

@@ -295,9 +295,6 @@ button:disabled {
   display: block;
   margin: 4px auto 8px;
 }
-#more {
-  margin-top: 4px;
-}
 #verify,
 #back {
   display: block;
@@ -1000,4 +997,65 @@ footer {
   #cloudPerms label > span {
     padding-left: 0;
   }
+}
+
+#tools {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+#tools :is(input, select, textarea) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-block: 6px 12px;
+  padding: 9px;
+  border: 1px solid var(--ddh-stroke);
+  border-radius: var(--ddh-radius-control);
+  color: var(--ddh-text);
+  background: var(--ddh-surface);
+  font: inherit;
+}
+#tools [hidden] { display: none; }
+#tools :is(input, select, textarea):focus-visible {
+  outline: 2px solid var(--ddh-focus);
+  outline-offset: 2px;
+}
+#tools textarea { resize: vertical; }
+#tools :is(label, dt) { font-weight: 600; }
+#tools :is(dt, small) { display: block; color: var(--ddh-muted); }
+#tools label small {
+  font-size: 0.78rem;
+  font-weight: normal;
+}
+#tools details {
+  margin-block: 8px 14px;
+  font-size: 0.92rem;
+}
+#tools summary { cursor: pointer; color: var(--ddh-link); }
+#tools :is(pre, dd) {
+  margin: 4px 0 12px;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--ddh-canvas);
+  border-radius: var(--ddh-radius-control);
+}
+#tools canvas { max-width: 100%; height: auto; }
+#tools .toolWarning {
+  color: var(--ddh-danger);
+  background: var(--ddh-danger-bg);
+  border-inline-start: 3px solid var(--ddh-danger-line);
+  padding: 10px;
+}
+#tools [aria-invalid="true"] { border-color: var(--ddh-danger); }
+
+#termsContent {
+  max-height: 45vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font: inherit;
+  padding: 14px;
+  background: var(--ddh-canvas);
+  border-radius: var(--ddh-radius-control);
 }

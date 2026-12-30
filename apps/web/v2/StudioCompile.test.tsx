@@ -32,6 +32,10 @@ test("only an explicitly selected local build with a matching digest enters the 
   vi.mocked(validateSource).mockResolvedValueOnce({ digest: "published", program: {} as never });
   const loaded = await select();
   await waitFor(() => expect(loaded).toHaveBeenCalledOnce());
+  expect(loaded).toHaveBeenCalledExactlyOnceWith(
+    { digest: "published", program: {} },
+    "a".repeat(64),
+  );
   expect(post).toHaveBeenCalledExactlyOnceWith(
     "studio-build",
     { op: "compile", source: raw },

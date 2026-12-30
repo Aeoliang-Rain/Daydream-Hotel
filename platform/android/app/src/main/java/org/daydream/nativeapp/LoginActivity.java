@@ -54,13 +54,6 @@ public final class LoginActivity extends Activity {
             Toast.makeText(owner,"无法建立隔离认证通道，请检查系统 WebView 版本。",Toast.LENGTH_LONG).show();
             owner.finish();
         };
-        if(tunnel==0){
-            try{
-                if(WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)){
-                    ProxyController.getInstance().clearProxyOverride(owner.getMainExecutor(),ready);
-                }else ready.run();
-            }catch(RuntimeException|LinkageError unsupported){failed.run();}
-            return;}
         try {
             if(tunnel<1024||tunnel>65535||!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)){
                 failed.run();return;
@@ -80,7 +73,7 @@ public final class LoginActivity extends Activity {
         int tunnel=getIntent().getIntExtra("tunnel",-1);
         getIntent().removeExtra("target");
         if(state!=null||raw==null||!valid(Uri.parse(raw))||port<1024||port>65535||
-            (tunnel!=0&&tunnel!=port)){finish();return;}
+            tunnel!=port){finish();return;}
         Uri target=Uri.parse(raw);
         if(!prepared){
             WebView.setDataDirectorySuffix("hotel-login");

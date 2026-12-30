@@ -1,5 +1,6 @@
 //! Long-lived device trust is distinct from OIDC login and from access to encrypted history.
 use super::*;
+use super::privacy::confirmation;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -169,13 +170,45 @@ async fn record(
     Ok(json!({"revision":rev.to_string(),"saved":true}))
 }
 
-pub(crate) async fn member(
+/// The recipient is the affected traveler, including when the actor is an
+/// administrator or the server owner. Never send review reasons or other logs.
+pub(crate) async fn notices(
     t: &Transaction<'_>,
+    user: Uuid,
+    data: &Value,
+) -> Res<Value> {
+    let after = data.get("after").map(|value| {
+        value.as_str().and_then(|s| s.parse::<i64>().ok()).filter(|n| *n >= 0).ok_or_else(bad)
+    }).transpose()?;
+    let rev: i64 = t.query_one(
+        "SELECT trust_revision FROM traveler WHERE id=$1 AND enabled", &[&user],
+    ).await?.get(0);
+    if after.is_some_and(|last| last == rev) {
+        return Ok(json!({"revision":rev.to_string(), "notices":[]}));
+    }
+    let rows = t.query(
+        "SELECT action,at::text,detail->>'revision',detail#>>'{details,device}',
+                detail#>>'{details,fingerprint}',detail#>>'{details,state}'
+         FROM event_log WHERE detail->>'user'=$1 AND action IN
+           ('enroll','approve','revoke','requestRecovery','adminDeviceRecovery','ownerDeviceRecovery')
+         AND ($2::bigint IS NULL OR (detail->>'revision')::bigint>$2)
+         ORDER BY n DESC LIMIT 32", &[&user.to_string(), &after.filter(|n| *n <= rev)],
+    ).await?;
+    let notices: Vec<_> = rows.into_iter().rev().map(|r| json!({
+        "action":r.get::<_,&str>(0),"at":r.get::<_,&str>(1),"revision":r.get::<_,&str>(2),
+        "device":r.get::<_,&str>(3),"fingerprint":r.get::<_,&str>(4),
+        "state":r.get::<_,Option<&str>>(5),
+    })).collect();
+    Ok(json!({"revision":rev.to_string(),"notices":notices}))
+}
+
+pub(crate) async fn member(
+    t: &deadpool_postgres::Transaction<'_>,
     instance: Uuid,
     user: Uuid,
     cmd: &str,
     d: &Value,
-    auth: Option<u64>,
+    auth: &Value,
 ) -> Res<Value> {
     let rev = revision(t, user).await?;
     if cmd == "devices" {
@@ -186,7 +219,8 @@ pub(crate) async fn member(
         }
         return Ok(json!({"revision":rev.to_string(),"devices":entries}));
     }
-    fresh(auth)?;
+    fresh(auth["authenticated"].as_u64())?;
+    let operation = confirmation::operation(t, instance, user, "traveler", auth).await?;
     if cmd == "beginDevice" {
         let target: PublicDevice =
             serde_json::from_value(d["target"].clone()).map_err(|_| bad())?;
@@ -196,24 +230,35 @@ pub(crate) async fn member(
         authority(t, instance, action, signer, &target).await?;
         let nonce = Uuid::new_v4();
         let challenge = json!({"nonce":nonce,"action":action,"target":target,"signer":signer,"expires":now()+120,"revision":rev.to_string()});
-        t.execute("INSERT INTO device_challenge(traveler_id,nonce,body,revision,expires) VALUES($1,$2,$3,$4,clock_timestamp()+interval '120 seconds')
-          ON CONFLICT(traveler_id) DO UPDATE SET nonce=$2,body=$3,revision=$4,expires=excluded.expires",&[&user,&nonce,&challenge,&rev]).await?;
+        t.execute("INSERT INTO device_challenge(traveler_id,nonce,body,revision,expires,operation) VALUES($1,$2,$3,$4,clock_timestamp()+interval '120 seconds',$5)
+          ON CONFLICT(traveler_id) DO UPDATE SET nonce=$2,body=$3,revision=$4,expires=excluded.expires,operation=$5",&[&user,&nonce,&challenge,&rev,&operation]).await?;
         return Ok(challenge);
     }
     let nonce = hotel::id(d, "nonce")?;
-    let body:Value=t.query_opt("DELETE FROM device_challenge WHERE traveler_id=$1 AND nonce=$2 AND revision=$3 AND expires>clock_timestamp() RETURNING body",
-        &[&user,&nonce,&rev]).await?.ok_or_else(stale)?.get(0);
+    let body:Value=t.query_opt(
+        "SELECT body FROM device_challenge WHERE traveler_id=$1 AND nonce=$2 AND revision=$3
+           AND operation=$4 AND expires>clock_timestamp() FOR UPDATE",
+        &[&user,&nonce,&rev,&operation]).await?.ok_or_else(stale)?.get(0);
     let target: PublicDevice = serde_json::from_value(body["target"].clone()).map_err(|_| bad())?;
     target.check(instance, user)?;
     let signer = hotel::id(&body, "signer")?;
     let action = body["action"].as_str().ok_or_else(bad)?;
     let key = authority(t, instance, action, signer, &target).await?;
+    let detail = json!({
+        "action":action, "device":target.device_id, "signer":signer,
+        "fingerprint":target.fingerprint()?, "revision":rev.to_string(),
+    });
+    let identity = (instance, user, "traveler");
+    if cmd == "openCloudManage" {
+        return confirmation::propose(t, identity, auth, "device", nonce, detail).await;
+    }
     let mut bytes = b"daydream-chat-trust-v1\0".to_vec();
     serde_json::to_writer(&mut bytes, &body).map_err(|_| bad())?;
     let sig = read::<64>(d["signature"].as_str().ok_or_else(bad)?)?;
     UnparsedPublicKey::new(&ED25519, key)
         .verify(&bytes, &sig)
         .map_err(|_| denied())?;
+    confirmation::consume(t, identity, auth, "device", nonce, detail).await?;
     let id = target.device_id;
     let mut state = match action {
         "approve" => "trusted",
@@ -260,13 +305,46 @@ pub(crate) async fn member(
     Ok(out)
 }
 
+/// The browser worker owns the local key. A business page may only propose
+/// removal of a device that has already left the active trust roster.
+pub(crate) async fn clear_device(
+    t: &deadpool_postgres::Transaction<'_>,
+    instance: Uuid,
+    user: Uuid,
+    auth: &Value,
+) -> Res<Value> {
+    fresh(auth["authenticated"].as_u64())?;
+    let target: PublicDevice = serde_json::from_value(auth["data"]["target"].clone()).map_err(|_| bad())?;
+    target.check(instance, user)?;
+    let rev = revision(t, user).await?;
+    let device = target.device_id;
+    if t.query_opt(
+        "SELECT 1 FROM device_identity WHERE traveler_id=$1 AND id=$2 AND state<>'revoked'",
+        &[&user, &device],
+    ).await?.is_some() {
+        return Err(stale());
+    }
+    let fingerprint = target.fingerprint()?;
+    let identity = (instance, user, "traveler");
+    let detail = json!({
+        "action":"clear", "device":device, "signer":device,
+        "fingerprint":fingerprint, "revision":rev.to_string(),
+    });
+    if auth["command"] == "openCloudManage" {
+        return confirmation::propose(t, identity, auth, "device", device, detail).await;
+    }
+    let nonce = hotel::id(&auth["data"], "nonce")?;
+    confirmation::consume(t, identity, auth, "device", device, detail).await?;
+    Ok(json!({"cleared":device,"fingerprint":fingerprint,"nonce":nonce}))
+}
+
 pub(crate) async fn operator(
-    t: &Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     instance: Uuid,
     admin: Uuid,
     cmd: &str,
     d: &Value,
-    auth: Option<u64>,
+    auth: &Value,
 ) -> Res<Value> {
     if cmd == "deviceRecoveries" {
         let mut requests = vec![];
@@ -280,15 +358,32 @@ pub(crate) async fn operator(
         }
         return Ok(json!(requests));
     }
-    fresh(auth)?;
-    recover(t, instance, Some(admin), d).await
+    fresh(auth["authenticated"].as_u64())?;
+    let proposal = if cmd == "openCloudManage" { &d["recovery"] } else { d };
+    let review = review_recovery(t, instance, Some(admin), proposal).await?;
+    let detail = json!({
+        "user":review.device.user_id, "device":review.device.device_id,
+        "fingerprint":review.fingerprint, "reason":review.reason,
+    });
+    let identity = (instance, admin, "admin");
+    if cmd == "openCloudManage" {
+        return confirmation::propose(t, identity, auth, "recovery", review.request, detail).await;
+    }
+    confirmation::consume(t, identity, auth, "recovery", review.request, detail).await?;
+    recover(t, Some(admin), review).await
 }
-async fn recover(
+struct Review {
+    request: Uuid,
+    device: PublicDevice,
+    fingerprint: String,
+    reason: String,
+}
+async fn review_recovery(
     t: &Transaction<'_>,
     instance: Uuid,
     admin: Option<Uuid>,
     d: &Value,
-) -> Res<Value> {
+) -> Res<Review> {
     let request = hotel::id(d, "request")?;
     let user = hotel::id(d, "user")?;
     if admin == Some(user) {
@@ -307,6 +402,15 @@ async fn recover(
     if d["fingerprint"] != fp || d["confirm"] != "RESET DEVICE TRUST" {
         return Err(bad());
     }
+    Ok(Review { request, device: target, fingerprint: fp, reason: reason.to_owned() })
+}
+async fn recover(
+    t: &Transaction<'_>,
+    admin: Option<Uuid>,
+    review: Review,
+) -> Res<Value> {
+    let Review { request, device: target, fingerprint: fp, reason } = review;
+    let user = target.user_id;
     let changes=t.execute("UPDATE device_identity SET state='revoked',changed=now() WHERE traveler_id=$1 AND id<>$2 AND state<>'revoked'",&[&user,&target.device_id]).await?;
     t.execute(
         "UPDATE device_identity SET state='trusted',changed=now() WHERE traveler_id=$1 AND id=$2",
@@ -358,7 +462,8 @@ pub async fn owner_request() -> Res<()> {
     tx.query_opt("SELECT id FROM hotel_instance WHERE id=$1", &[&instance])
         .await?
         .ok_or_else(denied)?;
-    recover(&tx, instance, None, &input).await?;
+    let review = review_recovery(&tx, instance, None, &input).await?;
+    recover(&tx, None, review).await?;
     tx.commit().await?;
     Ok(())
 }

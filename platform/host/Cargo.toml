@@ -25,7 +25,7 @@ reqwest={version="0.12",default-features=false,features=["rustls-tls","rustls-tl
 serde_json="1"
 tower-http={version="0.6",features=["fs","set-header"]}
 url="2"
-uuid={version="1",features=["v4"]}
+uuid={version="1",features=["v4","serde"]}
 base64="0.22"
 ring="0.17"
 futures-util="0.3"
@@ -38,7 +38,7 @@ jni="0.21.1"
 
 [target."cfg(windows)".dependencies]
 windows-future = "=0.3.2"
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security","Win32_Security_Authorization","Win32_Security_Isolation","Win32_System_JobObjects","Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_UI_Controls", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Registry", "UI_Notifications", "Data_Xml_Dom", "Foundation_Collections", "Win32_System_WinRT", "Win32_System_RemoteDesktop", "Security_Credentials_UI", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Security","Win32_Security_Authorization","Win32_Security_Isolation","Win32_System_JobObjects","Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_UI_Controls", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_System_Registry", "UI_Notifications", "Data_Xml_Dom", "Foundation_Collections", "Win32_System_WinRT", "Win32_System_RemoteDesktop", "Security_Credentials_UI", "Networking_Connectivity", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
 tokio-rustls={version="0.26",default-features=false,features=["ring","tls12"]}

@@ -4,7 +4,7 @@
 
 ## 造梦者
 
-在发布清单的顶层加入如下声明。完整示例见源码仓库 `platform/examples/reminder`。
+在发布清单的顶层加入如下声明。完整示例见独立示例仓库 `examples/reminder`。
 
 ```json
 {
@@ -22,31 +22,52 @@
 
 - 一个包最多声明 12 个不同类别。`id` 长度为 1 至 36 个字符，限英文字母、数字、短横线和下划线。保留的 `secure` 类别由平台为加密通信生成。
 - `layers` 只能引用此包里的前端层。`path` 是梦境内部路径，最长 128 字节，从 `/` 开始，各段遵守 `id` 的字符和长度限制。外部 URL、查询串、空路径段及父目录均不接受。
-- 旅者在梦境内打开「通知偏好」，为每个类别选择种类、静音、每小时上限和免打扰时间。起止时间相同表示全天不设免打扰。计算使用保存时的 UTC 偏移，跨时区或切换夏令时后请重新保存。保存会清除该类别的待收提醒，并请求原生客户端清理该梦境旧的系统计划。新签名包需按新摘要授权。
-- 实例策略对应 `notifyInstant`、`notifyScheduled`、`notifyRemote`。实例开放后仍需旅者授权，并满足系统通知权限。两种远程授权需分开考虑，分别是允许某个梦境提醒、允许本次登录采用某条通道。
+- 旅者在梦境内打开「通知偏好」，按类别和方式选择按需申请、长期允许或拒绝。可另设静音、每小时上限和免打扰时段。起止相同时全天接收。时间依据保存时的 UTC 偏移，跨时区或切换夏令时后请重新保存。
+- 酒店实例和梦境分别控制 `notifyInstant`、`notifyScheduled`、`notifyRemote`。远程推送还要允许该类别及方式，并在本次登录独立选择通道。通知、代发和后台执行各自授权。
 
-SDK 的 `notifications` 方法生成一次调用描述，由交互函数返回给宿主执行。直接填写调用描述的例子见 `examples/reminder/frontend/main.ts`。以下写法适合已打包 SDK 的前端。
+## 谁确认哪一条
+
+旅者没有在登录时预选通知，梦境仍可在前台按需申请。已预选时，本次登录可以免去本机通知询问。明确拒绝、静音和系统限制仍生效。浏览器和 Android 初次申请系统权限时须由旅者主动确认。若已在系统中阻止通知，须先在系统设置中恢复。
+
+| 选择 | 有效范围 |
+| --- | --- |
+| 只允许这条 | 一次即时发送或一次定时登记。请求编号、账号、登录、梦境、签名包、数据代次、前端、类别、方式和计划时间须一致。取消、失败或重复发送都不会产生下一条许可 |
+| 长期允许此类 | 仅当前账号、梦境、类别和方式。允许房租定时提醒不会开放即时提醒、账单汇总或服务器推送 |
+| 拒绝此类 | 此类别和方式停止投递，直到旅者主动更改。登录预允许不会覆盖拒绝 |
+| 取消 | 结束这次请求，不写入长期偏好 |
+
+本机定时提醒登记成功后，关掉梦境仍可按时提醒。取消计划、撤销对应许可或主动登出会清理相关系统计划及跳转凭据。修改一种方式仅清理受影响的提醒。改变整类静音、免打扰或上限会影响整类。原样执行「保存并清理本类提醒」会清理该类全部方式。发布新包时，仅保留同一类别、原有用途和未扩大的来源与方式。参考[微信小程序订阅消息的申请方式](https://cloud.tencent.com/document/product/1301/103770)，酒店按实际请求单独核验，并保留自己的提示频率和失效规则。
+
+## 从交互到投递
+
+梦境前端发出业务意图。梦境本地后端根据签名声明生成设备操作。酒店本地后端核对实际运行模块、页面和输入，用同一笔调用依次授权、提交。酒店云后端核对账号、类别、策略和额度。宿主负责提示和显示结果。仅提交页面名、清单或按钮参数无法取得投递权限。
+
+以下片段分别属于 `examples/reminder/frontend/main.ts` 和 `local/bridge.policy.json`。完整示例还包含查看、取消、第二类别与远程提醒。
 
 ```ts
-import { notifications } from "@daydream/sdk"
-
-export function interact(action: string, state: { due: number; reminderId: string; member: string }) {
-  switch (action) {
-    case "inspect": return { call: notifications.status("timer") }
-    case "now": return { call: notifications.send("timer") }
-    case "later": return { call: notifications.schedule("timer", state.due) }
-    case "list": return { call: notifications.listScheduled() }
-    case "cancel": return { call: notifications.cancel(state.reminderId) }
-    case "remote": return { call: notifications.send("timer", state.member) }
-  }
+export function interact(id: string) {
+  if (id === "schedule") return { call: { name: "timer.schedule", version: 1, input: {} } };
 }
 ```
 
+```json
+{
+  "routes": [{
+    "intent": "timer.schedule",
+    "operation": "notifications.schedule",
+    "input": { "category": "timer", "delay": 60 },
+    "display": "all"
+  }]
+}
+```
+
+`delay` 以秒为单位，在询问前转换成固定计划时间。也可用 `at` 直接给出 Unix 秒，两者只选一个。每次请求只登记一条。下表是设备操作的结果，梦境本地后端可选择交给页面的展示字段。
+
 | 调用 | 结果与边界 |
 | --- | --- |
-| `status` | 每种已声明的能力分别返回状态。`CONSENT_REQUIRED` 需要旅者同意，`MUTED` 为静音，`SYSTEM_DENIED` 表示系统阻止，`SYSTEM_PROMPT` 尚待浏览器授权，`UNSUPPORTED` 或 `UNAVAILABLE` 表示缺少设备能力。`SYSTEM_MANAGED` 表示 Windows 尚未明确返回开关状态。酒店拒绝可返回具体策略原因。`AUTHORIZED` 代表当前授权，投递仍受频率、时段、连接和系统限制。 |
+| `status` | 每种已声明的能力分别返回状态。`CONSENT_REQUIRED` 可按需申请，`DENIED` 表示已拒绝，`MUTED` 为静音，`SYSTEM_DENIED` 表示系统阻止，`SYSTEM_PROMPT` 尚待系统授权，`SYSTEM_PENDING` 正在等待系统确认，`UNSUPPORTED` 或 `UNAVAILABLE` 表示缺少设备能力。`SYSTEM_MANAGED` 表示 Windows 尚未明确返回开关状态。酒店拒绝可返回具体策略原因。`AUTHORIZED` 代表当前授权，投递仍受频率、时段、连接和系统限制。 |
 | `send(category)` | 请求立即提醒。`sent` 表示已交给本机接口，不能证明用户看过。 |
-| `schedule` | `due` 是 Unix 秒，原生端要求距当前至少 10 秒、最多 365 天。只有系统接受后才返回 `scheduled`、`id` 和 `at`。当前安排速率和目标时段均受限制，取消或系统拒绝后也可能占用本次预约额度。 |
+| `schedule` | `at` 是 Unix 秒，原生端要求距当前至少 10 秒、最多 365 天。只有系统接受后才返回 `scheduled`、`id` 和 `at`。当前安排速率和目标时段均受限制，取消或系统拒绝后也可能占用本次预约额度。 |
 | `listScheduled`、`cancel` | 只操作本酒店、本账号、本梦境的系统计划。取消后可通过列表复查。 |
 | `send(category, member)` | 目标为本梦境的成员标识。跨账号接收需收件人明确允许该发送成员。`accepted` 只表示服务已接收请求，不透露收件人是否存在或是否同意。 |
 
@@ -54,8 +75,8 @@ export function interact(action: string, state: { due: number; reminderId: strin
 
 ## 系统行为
 
-Windows 用系统 Toast 负责定时提醒，Android 使用 AlarmManager 非精确闹钟。网页支持浏览器允许的即时通知，不提供离线定时计划。设置新计划需要在线核验，已接受的计划可以脱离梦境进程和网络执行。系统休眠、勿扰、应用强制停止等均可能延迟或阻止送达。设备离线时不能即时得知其他设备撤权。系统通知只带来源标识和通用提醒，不附消息正文。
+Windows 用系统 Toast 负责定时提醒，Android 使用 AlarmManager 非精确闹钟。真正 Web 和兼容性 Web 均由本人的浏览器申请系统即时通知，均不提供本机定时计划。兼容性 Web 先检查站点运营者限制，再核对旅者授权。设置新计划需要在线核验，已接受的计划可以脱离梦境进程和网络执行。系统休眠、勿扰、应用强制停止等均可能延迟或阻止送达。设备离线时不能即时得知其他设备撤权。系统通知只带来源标识和通用提醒，不附消息正文。
 
 Windows 在旅者允许后台在线、酒店连接已登记且系统可通知时，可在关闭窗口后由托盘内核继续订阅。完全退出、账号登出或设备暂停网络时不承诺远程即时送达。网页与 Android 的酒店连接依赖客户端处于可运行状态。不同设备可分别选择推送通道。恢复连接后只拉取仍有效的事件，按本次登录和事件标识去重，不重放已读或过期事件。
 
-部署与验收步骤见源码仓库 `platform/src/push/README.md`。
+部署与验收步骤见酒店主仓 `platform/src/push/README.md`。

@@ -4,7 +4,7 @@
 
 ## 声明和授权
 
-在发布清单里按前端层声明需要的范围和具体用途。每个前端只声明一次，申请时按需选择一种模式与一种精度。完整的演示工程在源码仓库 `platform/examples/location`。
+在发布清单里按前端层声明需要的范围和具体用途。每个前端只声明一次，申请时按需选择一种模式与一种精度。完整的演示工程在独立示例仓库 `examples/location`。
 
 ```json
 {
@@ -18,29 +18,33 @@
 ```
 
 - 每次定位都须由旅者在前台明确发起。酒店先校验实例与梦境策略、运行包、来源前端和登录会话，再由宿主询问，最后仍须系统允许。自动化、云函数和后台任务不能发起。未启用自动允许时，每次单次定位以及每轮持续定位分别确认，关闭后重新发起须再次确认。
-- 原生旅者客户端在本次登录选择了自动允许设备权限时，可免除单次和前台连续定位的应用内询问。系统权限始终保留。独立 Web 继续逐项确认。后台连续定位要求旅者前台单独确认，持续期间酒店显示所属账号、梦境、模式、精度和停止按钮。
+- 单次和前台连续定位分别预允许，仅覆盖对应模式的粗略位置。精确定位和后台连续定位都需单独确认。单次同意只交付一次，持续定位的同意只覆盖这一轮。运行期间酒店显示所属账号、梦境、模式、精度和停止按钮。
+- 原生客户端、浏览器内运行本地后端的真正 Web、远程连接限权后端的兼容性 Web 均从用户的设备获取位置。兼容性 Web 另受运营者范围限制。酒店本地后端核对发起操作的运行模块及输入，酒店云后端检查模式、精度和对应策略。前端或宿主声明的选择不能证明有权获取该精度。系统许可单独核对，参见 [Android 位置权限](https://developer.android.com/develop/sensors-and-location/location/permissions)。
 - `coarse` 交付近似区域中心，纬度按约 5.5 公里的网格归并，高纬度使用更宽的经度间隔。粗略定位只根据已归并的点判断移动。`precise` 按系统能提供的实际精度交付，系统可能只提供大致位置。两种模式均仅提供 `latitude`、`longitude`、`accuracy`（米）及 `precision`。宿主不向梦境提供海拔、速度、航向、设备标识或原始定位时间。
 - 位置审核请求只传递运行身份、来源前端、模式和精度，不向酒店发送坐标。宿主仅在内存中为当前会话保留用于判断移动距离的上一个交付点，结束后释放。需要记录轨迹时，造梦者应另行说明用途、取得授权并按相应存储规则处理。
 
 ## 调用
 
-前端 `interact` 返回一个调用，`receive` 接收结果。下例仅申请前台粗略定位。
+前端通过 `interact` 返回意图。对应的梦境本地后端路由选择模式、精度和展示内容。本例沿用 `examples/location`，只把生效的间隔交给页面。
 
 ```ts
-import { location } from "@daydream/sdk";
-
-export function interact(id: string) {
-  if (id === "limit") return { call: location.status("foreground", "coarse") };
-  if (id === "once") return { call: location.once("coarse") };
-  if (id === "track") return {
-    call: location.watch({
-      mode: "foreground", precision: "coarse",
-      intervalMs: 10000, distanceMeters: 200
-    })
-  };
-  if (id === "stop") return { call: location.stop() };
+export function interact() {
+  return { call: { name: "journey.foreground", version: 1, input: {} } };
 }
 ```
+
+```json
+{
+  "routes": [{
+    "intent": "journey.foreground",
+    "operation": "location.watch",
+    "input": { "mode": "foreground", "precision": "coarse", "intervalMs": 6000, "distanceMeters": 10 },
+    "display": ["intervalMs"]
+  }]
+}
+```
+
+下表给出设备操作的完整结果。实际交给页面的字段取决于本地后端声明。
 
 | 调用或事件 | `receive({ name, value }, state, environment)` 中的结果 |
 | --- | --- |
@@ -55,6 +59,6 @@ export function interact(id: string) {
 
 ## 失效与验证
 
-主动拒绝返回 `LOCATION_DECLINED`。权限不足、设备不支持、超过频率限制或定位超时时，应分别处理 `LOCATION_DENIED`、`DEVICE_UNSUPPORTED`、`LOCATION_RATE_LIMIT`、`LOCATION_TIMEOUT` 等错误。无法确认授权时停止交付。每次交付前再次确认，静默期间也会复核权限。关闭自动允许、策略修订、会话退出、切换账号、切换前端或酒店隐藏会停止相关定位。只获前台权限时切换到另一个梦境即停止。
+主动拒绝返回 `LOCATION_DECLINED`。权限不足、设备不支持、超过频率限制或定位超时时，应分别处理 `LOCATION_DENIED`、`DEVICE_UNSUPPORTED`、`LOCATION_RATE_LIMIT`、`LOCATION_TIMEOUT` 等错误。无法确认授权时停止交付。每次交付前再次确认，静默期间也会复核权限。撤回本轮依赖的预允许、撤销相关模式或精度、会话退出、切换账号、切换前端或酒店隐藏会停止相关定位。恢复许可也不会静默重启。修改其他类别的通知或无关定位方式不会结束本轮会话。只获前台权限时切换到另一个梦境即停止。
 
 平台验收入口 `platform/verify.mjs` 加载 `platform/checks/verify-location.mjs`，使用独立数据库验证声明、策略和额度。在 `apps/web` 运行 `pnpm exec vitest run v2/LocationBridge.test.ts` 可复验模拟定位、系统拒绝、账号变化、频率、移动距离和撤权。测试全部使用合成数据。操作系统授权和硬件可用性需在专用测试设备上另验，无法获取真实能力的环境应显示不支持或系统拒绝。

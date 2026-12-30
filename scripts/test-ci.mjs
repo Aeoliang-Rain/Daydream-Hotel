@@ -19,9 +19,11 @@ export function testDesktopSteps(check) {
             ["android:", "extra:"],
             ["github.ref == 'refs/heads/dev'", "github.ref == 'refs/heads/main'"],
             ["ddh-emulator/*", "platform-artifacts/*"],
-            ["cargo test --locked --offline", "echo skipped"],
-            ["vars.APP_LINK_HOST", "secrets.PASSWORD"],
-            ["assembleRelease", "echo success"],
+            ["pnpm test:sdk", "echo skipped"],
+            ["pnpm install --frozen-lockfile", "echo secrets.PASSWORD"],
+            ["bash platform/native.sh android", "echo success"],
+            ["bash platform/native.sh windows", "echo success"],
+            ["platform/test-installers.ps1", "unreviewed.ps1"],
             ["windows-2025", "self-hosted"],
           ]
         : [

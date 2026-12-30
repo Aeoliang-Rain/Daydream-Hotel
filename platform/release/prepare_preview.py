@@ -53,6 +53,12 @@ def versions():
     return software, preview, sdk
 
 
+def templates_version():
+    value = json.loads(plain(CONFIG.parent / "templates" / "release.json").read_bytes())["version"]
+    check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value), "invalid template version")
+    return value
+
+
 def inventory(software, preview, sdk):
     clients = {}
     for product, label in PRODUCTS.items():
@@ -113,7 +119,7 @@ def build_info(data):
     return record
 
 
-def verify_channel(files, server, software, preview):
+def verify_channel(files, server, software, preview, *, rust_node, sdk):
     backend, deploy, *web = server
     runtime = build_info(files[backend])
     commit = runtime.get("commit", "")
@@ -121,6 +127,7 @@ def verify_channel(files, server, software, preview):
     base = dict(commit=commit, version=software, status="candidate")
     check(runtime == dict(base, channel="development") and build_info(files[deploy]) == base,
           "wrong backend or deployment identity")
+    check(build_info(files[rust_node]) == dict(base, version=sdk), "wrong Rust node identity")
     for product, name in zip(PRODUCTS, web, strict=True):
         expected = dict(revision=commit, product=product, version=preview, status="candidate")
         check(build_info(files[name]) == expected, f"wrong {product} web identity")
@@ -151,7 +158,7 @@ def sdk_guide(sdk, tools):
 请先核对发布者提供的本包摘要，再用 `SHA256SUMS` 校验解压后的各项文件。
 
 - 在项目目录运行 `npm install ./{tools[0]}` 安装 SDK，按实际位置调整路径。
-- 解压 `{tools[1]}` 查看示例和开发文档。
+- 解压 `{tools[1]}` 获取公开 Rust SDK。基础模板单独下载，版本记录见模板包内的 release.json。
 - Linux x86_64 可选 Rust 编译节点见 `{tools[2]}` 内的 `README.md`。
 - Windows x64 造梦者的 Rust 环境见 `{tools[3]}` 内的 `Windows.md`。
 
@@ -214,14 +221,17 @@ def prepare(source, pin, out):
     check(not os.path.lexists(out), "output path already exists")
     software, preview, sdk = versions()
     clients, server, tools = inventory(software, preview, sdk)
-    expected = {*clients, *server, *tools, *LEGAL, f"README-{preview}.md"}
+    templates = templates_version()
+    starter = f"daydream-templates-{templates}.zip"
+    expected = {*clients, *server, *tools, *LEGAL, starter, f"README-{preview}.md"}
     files = trusted_files(source, pin, expected)
-    verify_channel(files, server, software, preview)
+    verify_channel(files, server, software, preview, rust_node=tools[2], sdk=sdk)
 
     public = {name: files[original] for original, name in clients.items()}
     server_name = f"Daydream-Server-{preview}-linux-x64.tar.gz"
     public[server_name], server_pin = bundle(files, server, server_guide(software, preview, server), server=True)
     public[f"Daydream-SDK-{sdk}.zip"], sdk_pin = bundle(files, tools, sdk_guide(sdk, tools))
+    public[f"Daydream-Templates-{templates}.zip"] = files[starter]
     public[SUMS] = checksums({name: digest(data) for name, data in public.items()})
 
     with tempfile.TemporaryDirectory(prefix=".preview-", dir=out.parent) as temporary:
@@ -235,7 +245,7 @@ def prepare(source, pin, out):
             with plain(ready / name).open("rb") as stream:
                 check(hashlib.file_digest(stream, "sha256").hexdigest() == digest(data), f"output changed: {name}")
         publish(ready, out)
-    return dict(version=preview, sdk=sdk, attachments=len(public), sha256sums=digest(public[SUMS]),
+    return dict(version=preview, sdk=sdk, templates=templates, attachments=len(public), sha256sums=digest(public[SUMS]),
                 server_pin=server_pin, sdk_pin=sdk_pin)
 
 

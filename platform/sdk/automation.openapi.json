@@ -624,8 +624,8 @@
     "/agent/v1/studio-build": {
       "post": {
         "operationId": "studioBuildRequest",
-        "summary": "Windows Studio local Rust build automation",
-        "description": "Only pair omits Authorization. Each explicit approval is bound to one exact source bundle and expires after a single compile.",
+        "summary": "Windows Studio developer tools",
+        "description": "Only pair omits Authorization. Pairing identifies an in-memory tool and grants no rights. In Studio authorize either one exact local source for a single compile, or a candidate under the current login for ten minutes. Candidate access is read-only unless explicitly expanded to one compatible publish request. The native application requires independent human confirmation and the hotel validates every publication. Never log credentials or automatically retry a publish.",
         "security": [
           {},
           {
@@ -641,7 +641,9 @@
                   {
                     "type": "object",
                     "properties": {
-                      "op": { "const": "pair" },
+                      "op": {
+                        "const": "pair"
+                      },
                       "caller": {
                         "type": "string",
                         "maxLength": 56,
@@ -654,7 +656,9 @@
                   {
                     "type": "object",
                     "properties": {
-                      "op": { "const": "compile" },
+                      "op": {
+                        "const": "compile"
+                      },
                       "source": {
                         "type": "string",
                         "minLength": 1,
@@ -663,8 +667,13 @@
                       "trial": {
                         "type": "object",
                         "properties": {
-                          "name": { "type": "string", "minLength": 1 },
-                          "input": { "type": "object" },
+                          "name": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "input": {
+                            "type": "object"
+                          },
                           "state": {}
                         },
                         "required": ["name", "input"],
@@ -677,7 +686,59 @@
                   {
                     "type": "object",
                     "properties": {
-                      "op": { "const": "revoke" }
+                      "op": {
+                        "const": "capabilities"
+                      },
+                      "dream": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "digest": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      }
+                    },
+                    "required": ["op", "dream", "digest"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "publish"
+                      },
+                      "dream": {
+                        "type": "string",
+                        "format": "uuid"
+                      },
+                      "digest": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{64}$"
+                      },
+                      "base": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "pattern": "^[a-f0-9]{64}$"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "policy": {
+                        "const": "compatible"
+                      }
+                    },
+                    "required": ["op", "dream", "digest", "base", "policy"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "op": {
+                        "const": "revoke"
+                      }
                     },
                     "required": ["op"],
                     "additionalProperties": false
@@ -697,13 +758,18 @@
                     {
                       "type": "object",
                       "properties": {
-                        "pairing": { "type": "string", "format": "uuid" },
+                        "pairing": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
                         "credential": {
                           "type": "string",
                           "writeOnly": false,
                           "pattern": "^dhr1_[A-Za-z0-9_-]{43}$"
                         },
-                        "expiresIn": { "type": "integer" }
+                        "expiresIn": {
+                          "type": "integer"
+                        }
                       },
                       "required": ["pairing", "credential", "expiresIn"],
                       "additionalProperties": false
@@ -711,8 +777,12 @@
                     {
                       "type": "object",
                       "properties": {
-                        "package": { "type": "string" },
-                        "source": { "type": "string" },
+                        "package": {
+                          "type": "string"
+                        },
+                        "source": {
+                          "type": "string"
+                        },
                         "trial": {}
                       },
                       "required": ["package", "source", "trial"],
@@ -721,7 +791,240 @@
                     {
                       "type": "object",
                       "properties": {
-                        "ok": { "const": true }
+                        "dream": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "digest": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "job": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "inputSha256": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "revision": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                        },
+                        "terms": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "base": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "pattern": "^[a-f0-9]{64}$"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "version": {
+                          "type": "string"
+                        },
+                        "host": {
+                          "type": "object",
+                          "properties": {
+                            "publish": {
+                              "type": "boolean"
+                            },
+                            "capabilities": {
+                              "type": "boolean"
+                            },
+                            "compileLocal": {
+                              "type": "boolean"
+                            },
+                            "tools": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": ["publish", "capabilities", "compileLocal", "tools"],
+                          "additionalProperties": false
+                        },
+                        "instance": {
+                          "type": "object",
+                          "properties": {
+                            "allowWasm": {
+                              "type": "boolean"
+                            },
+                            "allowRust": {
+                              "type": "boolean"
+                            },
+                            "rustOnline": {
+                              "type": "boolean"
+                            },
+                            "revision": {
+                              "type": "integer",
+                              "minimum": 0
+                            }
+                          },
+                          "required": ["allowWasm", "allowRust", "rustOnline", "revision"],
+                          "additionalProperties": false
+                        },
+                        "authorization": {
+                          "type": "object",
+                          "properties": {
+                            "queue": {
+                              "type": "boolean"
+                            },
+                            "publish": {
+                              "type": "boolean"
+                            }
+                          },
+                          "required": ["queue", "publish"],
+                          "additionalProperties": false
+                        },
+                        "quota": {
+                          "type": "object",
+                          "properties": {
+                            "pending": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "limit": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "remaining": {
+                              "type": "integer",
+                              "minimum": 0
+                            }
+                          },
+                          "required": ["pending", "limit", "remaining"],
+                          "additionalProperties": false
+                        },
+                        "candidate": {
+                          "type": "object",
+                          "properties": {
+                            "current": {
+                              "type": "boolean"
+                            },
+                            "enabled": {
+                              "type": "boolean"
+                            },
+                            "protocol": {
+                              "type": "boolean"
+                            },
+                            "input": {
+                              "type": "boolean"
+                            },
+                            "signed": {
+                              "type": "boolean"
+                            },
+                            "sourcePolicy": {
+                              "type": "boolean"
+                            },
+                            "eligible": {
+                              "type": "boolean"
+                            },
+                            "recheckAtPublish": {
+                              "const": true
+                            }
+                          },
+                          "required": [
+                            "current",
+                            "enabled",
+                            "protocol",
+                            "input",
+                            "signed",
+                            "sourcePolicy",
+                            "eligible",
+                            "recheckAtPublish"
+                          ],
+                          "additionalProperties": false
+                        },
+                        "tool": {
+                          "type": "object",
+                          "properties": {
+                            "publish": {
+                              "type": "boolean"
+                            },
+                            "perMinute": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "remaining": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "expiresIn": {
+                              "type": "integer",
+                              "minimum": 0
+                            }
+                          },
+                          "required": ["publish", "perMinute", "remaining", "expiresIn"],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "dream",
+                        "digest",
+                        "job",
+                        "inputSha256",
+                        "revision",
+                        "terms",
+                        "base",
+                        "version",
+                        "host",
+                        "instance",
+                        "authorization",
+                        "quota",
+                        "candidate",
+                        "tool"
+                      ],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "dream": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "digest": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "job": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "inputSha256": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "revision": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$"
+                        },
+                        "terms": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        }
+                      },
+                      "required": ["dream", "digest", "job", "inputSha256", "revision", "terms"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "ok": {
+                          "const": true
+                        }
                       },
                       "required": ["ok"],
                       "additionalProperties": false
@@ -731,12 +1034,24 @@
               }
             }
           },
-          "400": { "description": "Invalid input" },
-          "401": { "description": "Session ended" },
-          "403": { "description": "No live grant or policy denial" },
-          "422": { "description": "Compilation or trial failed" },
-          "429": { "description": "Compiler busy or rate limit reached" },
-          "502": { "description": "Upstream unavailable" }
+          "400": {
+            "description": "Invalid input"
+          },
+          "401": {
+            "description": "Session ended"
+          },
+          "403": {
+            "description": "No live grant or policy denial"
+          },
+          "422": {
+            "description": "Compilation or trial failed"
+          },
+          "429": {
+            "description": "Compiler busy or rate limit reached"
+          },
+          "502": {
+            "description": "Upstream unavailable"
+          }
         }
       }
     }

@@ -1,6 +1,7 @@
 //! Optional, authenticated by a private filesystem socket. No compiler or
 //! source tree is installed on the API host. Only the signer contacts the node.
 use super::*;
+use serde::Deserialize;
 use tokio_postgres::Transaction;
 const NODE: Fault = Fault(503, "RUST_NODE");
 const POLICY: Fault = Fault(400, "BUILD_SETTINGS");

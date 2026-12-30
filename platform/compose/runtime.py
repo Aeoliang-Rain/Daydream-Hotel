@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import socket
 import stat
 import subprocess
@@ -27,6 +28,14 @@ def request(url, headers=None):
         return json.load(r)
 
 
+def identity_tls(env):
+    if not env.get("IDENTITY_TLS_CHAIN") and Path("/run/tls").exists():
+        raise SystemExit("unexpected gateway certificates")
+    here = Path(__file__).resolve().parent
+    source = here / "routes.py" if (here / "routes.py").is_file() else here.parent / "transfer/deploy/routes.py"
+    return runpy.run_path(str(source))["identity_tls"](env)
+
+
 def check(role):
     if role == "compiler":
         if not SOCK.is_socket() or SOCK.stat().st_mode & 7:
@@ -38,9 +47,16 @@ def check(role):
         if data.get("id") != env["HOTEL_ID"]:
             raise SystemExit("instance mismatch")
     elif role == "identity":
-        request("http://127.0.0.1:4935/private/status",
-                {"x-identity-key": env["IDENTITY_KEY_ADMIN"]})
         origin = env["IDENTITY_ORIGIN"]
+        expected_tls = identity_tls(env)
+        for product in PRODUCTS:
+            status = request("http://127.0.0.1:4935/private/status",
+                             {"x-identity-key": env["IDENTITY_KEY_" + product.upper()]})
+            if not (status.get("product") == product and status.get("origin") == origin
+                    and status.get("tls") is expected_tls
+                    and status.get("webCallback") == env.get("IDENTITY_WEB_CALLBACK_" + product.upper())
+                    and status.get("visitKeyConfigured") and status.get("privacyEntryConfigured")):
+                raise SystemExit("gateway key, callback, TLS or privacy configuration mismatch")
         issuer = request(env["IDENTITY_UPSTREAM"] + "/.well-known/openid-configuration",
                          {"Host": origin[8:], "X-Forwarded-Proto": "https"})
         if issuer["issuer"] != origin + "/auth/v1/":
@@ -50,9 +66,22 @@ def check(role):
             raise SystemExit("builder unavailable")
     else:
         info = request(f"http://127.0.0.1:{PRODUCTS[role]}/client/info")
+        policy = request(env["HOTEL_ENTRY"] + "/ready")
+        expected = [m for m in env["AUTH_METHODS"].split(",") if m in policy["modes"]]
         if (info["instance"], info["product"], info["publicOrigin"]) != (
                 env["HOTEL_ID"], role, env["PUBLIC_ORIGIN"]):
             raise SystemExit("unexpected product")
+        if (info["modes"] != expected or info["nativeModes"] != expected
+                or (role == "admin" and not expected) or info["loginRevision"] != policy["loginRevision"]
+                or info["nativeIdentityTransport"] != env.get("NATIVE_IDENTITY_TRANSPORT", "direct")
+                or info["approvalOrigin"] + "/auth/v1/" != env["OIDC_ISSUER"]
+                or info.get("communityOrigin") != env.get("FORGEJO_WEB_ORIGIN")
+                or info["publicPath"] != env.get("PUBLIC_PATH", "/")):
+            raise SystemExit("login transport or policy mismatch")
+        if env.get("ENABLE_WEB") and (
+            info.get("architecture") != env["WEB_RUNTIME"] or info.get("site") != env["WEB_SITE"]
+        ):
+            raise SystemExit("web architecture mismatch")
 
 
 def compiler():
@@ -82,14 +111,19 @@ def main():
         with Path("/config/config.toml").open("rb") as f:
             print(tomllib.load(f)["bootstrap"]["password_plain"])
         return
-    if role == "init":
-        os.execv(sys.executable, [sys.executable, "-I", "-B", "/opt/init.py"])
+    if role in ("init", "sites", "site-plan", "logins", "login-plan"):
+        os.execv(sys.executable, [sys.executable, "-I", "-B", "/opt/init.py", role])
     if role == "check":
         return check(sys.argv[2])
     if role == "compiler":
         return compiler()
     env = config(role)
+    if role == "identity":
+        identity_tls(env)
     if role == "hotel":
+        if env.get("FORGEJO_UI_ORIGIN"):
+            identity_tls({"IDENTITY_TLS_" + field: env["FORGEJO_UI_" + field] for field in ("CHAIN", "KEY")}
+                         | {"IDENTITY_ORIGIN": env["FORGEJO_UI_ORIGIN"]})
         marker = Path(env["FILE_ROOT"]) / "daydream.volume"
         if marker.is_symlink() or marker.read_text().strip() != env["HOTEL_ID"]:
             raise SystemExit("missing or wrong attachment volume")

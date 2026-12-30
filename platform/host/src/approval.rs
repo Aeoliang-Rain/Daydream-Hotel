@@ -74,7 +74,7 @@ fn schedule_delayed_channel_drop(channel: Option<Arc<BrowserChannel>>, grace: Du
 
 impl Session {
     pub(super) fn receive(login: Login, headers: &HeaderMap) -> Option<Self> {
-        if headers.get_all(GUARD).iter().count() != 1 {
+        if login.internal != login.tunnel || headers.get_all(GUARD).iter().count() != 1 {
             return None;
         }
         Some(Self {
@@ -179,6 +179,10 @@ impl Session {
         c: &Connection,
         req: &axum::extract::Request,
     ) -> Outcome<(reqwest::RequestBuilder, Arc<BrowserChannel>, Duration)> {
+        #[cfg(any(windows, target_os = "android"))]
+        if c.binding.services.authority()? != self.login.origin {
+            return Err(invalid());
+        }
         let active = self.active.as_ref().ok_or_else(invalid)?;
         let duration = active
             .until
@@ -277,8 +281,6 @@ enum LaunchPlan {
         ttl: u64,
         internal: bool,
         tunnel: bool,
-        #[cfg(target_os = "android")]
-        android_activate: Option<reqwest::RequestBuilder>,
     },
 }
 
@@ -304,6 +306,10 @@ fn plan_present(
         return Ok(LaunchPlan::Done);
     }
     let account = c.privacy.as_mut().ok_or_else(invalid)?;
+    #[cfg(any(windows, target_os = "android"))]
+    if c.binding.services.authority()? != account.login.origin {
+        return Err(invalid());
+    }
     let (id, url, is_manage) = account.check(result)?;
     if account.launching.is_some() {
         return Err(fail(StatusCode::CONFLICT, "PRIVACY_IN_PROGRESS"));
@@ -338,23 +344,6 @@ fn plan_present(
     }
     let internal = account.login.internal;
     let tunnel = account.login.tunnel;
-    #[cfg(target_os = "android")]
-    let android_activate = if internal && !tunnel {
-        Some(
-            c.http
-                .post(format!("{}/client/privacy-activate", c.entry))
-                .header(header::ORIGIN, &c.entry)
-                .header("x-daydream", "4")
-                .header(GUARD, account.guard.clone())
-                .header(TASK, id.to_string())
-                .header(
-                    header::COOKIE,
-                    combine(&c.routing, c.session.as_ref().ok_or_else(invalid)?)?,
-                ),
-        )
-    } else {
-        None
-    };
     if reserve_launch {
         account.launching = Some(id);
     }
@@ -365,8 +354,6 @@ fn plan_present(
         ttl,
         internal,
         tunnel,
-        #[cfg(target_os = "android")]
-        android_activate,
     })
 }
 
@@ -535,8 +522,6 @@ pub(super) async fn present_shared(
         ttl,
         internal,
         tunnel,
-        #[cfg(target_os = "android")]
-        android_activate,
     } = plan
     else {
         return Ok(());
@@ -617,28 +602,6 @@ pub(super) async fn present_shared(
     };
     #[cfg(target_os = "android")]
     let until = {
-        let activation = if let Some(req) = android_activate {
-            let proof = match req.send().await {
-                Ok(p) => p,
-                Err(_) => {
-                    launch_guard.rollback_now().await;
-                    return Err(upstream());
-                }
-            };
-            if proof.status() != StatusCode::NO_CONTENT {
-                launch_guard.rollback_now().await;
-                return Err(invalid());
-            }
-            match secret(proof.headers().get("x-hotel-approval")) {
-                Some(v) => Some(v),
-                None => {
-                    launch_guard.rollback_now().await;
-                    return Err(invalid());
-                }
-            }
-        } else {
-            None
-        };
         let until = Instant::now() + Duration::from_secs(ttl);
         let tunnel_port = if channel.is_some() { port } else { 0 };
         // Install `account.active` BEFORE launching ApprovalActivity so its immediate
@@ -660,13 +623,8 @@ pub(super) async fn present_shared(
             return Err(err);
         }
         let target_url = url.to_string();
-        let proof_str = activation
-            .as_ref()
-            .and_then(|h| h.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
         let launched = tokio::task::spawn_blocking(move || {
-            android::privacy(&target_url, &proof_str, tunnel_port)
+            android::privacy(&target_url, tunnel_port)
         })
         .await;
         match launched {
@@ -794,6 +752,9 @@ mod tests {
         h.insert(GUARD, "*".repeat(43).parse().unwrap());
         assert!(Session::receive(login(), &h).is_none());
         h.insert(GUARD, "v".repeat(43).parse().unwrap());
+        let mut direct = login();
+        direct.internal = true;
+        assert!(Session::receive(direct, &h).is_none());
         let s = Session::receive(login(), &h).unwrap();
         assert!(s.guard.is_sensitive());
         let id = Uuid::new_v4();
@@ -851,6 +812,8 @@ mod tests {
             &json!({}),
         )
         .unwrap();
+        #[cfg(any(windows, target_os = "android"))]
+        binding.services.test_identity("https://approval.example");
         Connection {
             disconnected: false,
             choices: choices::Choices::default(),

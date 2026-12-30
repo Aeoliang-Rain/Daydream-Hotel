@@ -90,7 +90,7 @@ export function validPeerManifest(p: import("./program.js").Program) {
       !layer.secure?.length &&
       !layer.imports?.length &&
       !Object.keys(layer.requires).length &&
-      !p.resources.length &&
+      (a.audience[0] === "dream" || !p.resources.length) &&
       !p.connections?.length &&
       !p.capture?.length &&
       !p.members?.length &&
@@ -115,8 +115,8 @@ export type Visit = {
 };
 export type VisitReply = { state: unknown; value: Record<string, unknown> };
 
-/** Dispatch through a signed frontend's interact() transition. Grants must be
- * approved by the traveler in the host; selection never grants authority.
+/** Low-level operation descriptors. Submit business intent from interact().
+ * The local module chooses an operation. The hotel backend verifies grants.
  * The guest receives no client credential or direct target channel. */
 export const peers = {
   discover(filter: { name?: string; target?: string } = {}): Invocation {

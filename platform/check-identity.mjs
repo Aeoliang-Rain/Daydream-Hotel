@@ -49,6 +49,13 @@ const assertion = (flags) => {
 let subject = user;
 const personal = { city: "London", tz: "Europe/London", phone: "+123456789" };
 let edits = 0;
+let identityTerms = 5;
+let decisions = 0;
+const termsToken = id();
+let policyRevision = 12;
+let policyUpdates = 0;
+let extendedEdits = 0;
+const testSecret = id();
 const nextPassword = id();
 let enrolled = false;
 const grantClient = "hotel/code?x&y";
@@ -99,6 +106,29 @@ const fixture = createServer(async (req, res) => {
     res.statusCode = open ? 200 : 404;
     return res.end();
   }
+  if (path === `users/${user}/email_confirm/${code}`) {
+    assert.equal(req.method, "GET");
+    return res.writeHead(200, { "content-type": "text/html" }).end("<html>hidden-provider-only</html>");
+  }
+  if (path.startsWith(`users/${user}/webauthn/`) && req.headers["x-pwd-csrf-token"]) {
+    assert.equal(req.headers["x-pwd-csrf-token"], resetToken);
+    assert.equal(req.method, "POST");
+    if (path.endsWith("register/start")) {
+      assert.deepEqual(data, { passkey_name: "Phone", magic_link_id: code, allow_rk: true });
+      return res.end(JSON.stringify({ publicKey: { challenge: id() } }));
+    }
+    if (path.endsWith("register/finish")) {
+      assert.deepEqual(data, { passkey_name: "Phone", magic_link_id: code, allow_rk_hint: true, data: assertion(5) });
+      return res.writeHead(201).end();
+    }
+    if (path.endsWith("auth/start")) {
+      assert.deepEqual(data, { purpose: "PasswordReset" });
+      return res.end(JSON.stringify({ code: transaction, rcr: { publicKey: { challenge: id() } } }));
+    }
+    assert(path.endsWith("auth/finish"));
+    assert.deepEqual(data, { code: transaction, data: assertion(5) });
+    return res.end(JSON.stringify({ code: hash }));
+  }
   if (path === `users/${user}/reset/${code}`) {
     assert.equal(req.headers.accept, "application/json");
     res.statusCode = consumed ? 403 : 200;
@@ -113,13 +143,50 @@ const fixture = createServer(async (req, res) => {
     assert.equal(req.method, "PUT");
     assert.equal(req.headers["x-pwd-csrf-token"], resetToken);
     assert.equal(data.magic_link_id, code);
+    if (scenario === "recovery") assert.equal(data.mfa_code, hash);
     consumed = true;
     res.statusCode = 202;
     return res.end();
   }
+  if (path === "oidc/logout") {
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers["x-csrf-token"], fresh);
+    assert.equal(req.headers["content-type"], "application/x-www-form-urlencoded");
+    return res.writeHead(200).end();
+  }
+  if (path === "tos/latest") {
+    assert.equal(req.headers.accept, "application/json");
+    return res.end(JSON.stringify({ ts: identityTerms, is_html: false, content: "Review terms." }));
+  }
+  if (path === "tos/accept") {
+    assert.equal(req.headers["x-csrf-token"], antiForgery);
+    assert.deepEqual(data, { tos_ts: identityTerms, accept_code: termsToken });
+    decisions++;
+    return res.writeHead(202, { location: redirect + "?code=terms&state=" + state }).end();
+  }
   if (path === "oidc/sessioninfo/xsrf") {
     assert.equal(req.method, "GET");
     return res.end(JSON.stringify({ user_id: subject, csrf_token: fresh }));
+  }
+  if (["password_policy", "clients", "clients/demo", "clients/demo/secret", "blacklist"].includes(path)) {
+    assert.equal(req.headers["x-csrf-token"], fresh);
+    assert(identityRole);
+    if (path === "clients" || path === "clients/demo") {
+      assert.equal(req.method, "GET");
+      const row = { id: "demo", client_secret: testSecret, scim: { bearer_token: testSecret } };
+      return res.end(JSON.stringify(path === "clients" ? [row] : row));
+    }
+    if (path === "clients/demo/secret") {
+      assert.equal(req.method, "POST");
+      return res.end(JSON.stringify({ secret: testSecret }));
+    }
+    if (path === "blacklist") return res.writeHead(404).end();
+    if (req.method === "PUT") {
+      assert.deepEqual(data, { length_min: 14, length_max: 128 });
+      policyRevision = data.length_min;
+      policyUpdates++;
+    }
+    return res.end(JSON.stringify({ length_min: policyRevision, length_max: 128 }));
   }
   if (path.startsWith(`users/${user}`)) {
     assert.equal(req.headers["x-csrf-token"], fresh);
@@ -169,6 +236,14 @@ const fixture = createServer(async (req, res) => {
     }
     if (path === `users/${user}/self`) {
       assert.equal(req.method, "PUT");
+      if (data.email) {
+        assert.deepEqual(data, {
+          email: "updated@example.test", language: "en", family_name: "Doe", given_name: "Jane",
+          user_values: { ...personal, city: "Montréal" },
+        });
+        extendedEdits++;
+        return res.writeHead(202).end(JSON.stringify({ id: user }));
+      }
       const expected = {
         language: "en",
         given_name: edits === 0 ? "Sky" : "Jane",
@@ -317,6 +392,9 @@ const fixture = createServer(async (req, res) => {
   assert.equal(data.redirect_uri, redirect);
   assert.equal(data.code_challenge_method, "S256");
   if (scenario.startsWith("pwdless")) assert(!Object.hasOwn(data, "password"));
+  if (scenario === "terms") {
+    return res.writeHead(206).end(JSON.stringify({ tos_await_code: termsToken, force_accept: true }));
+  }
   if (scenario === "pwdless-direct") {
     res.writeHead(202, { location: `${redirect}?code=ok&state=${state}` });
     return res.end();
@@ -476,6 +554,8 @@ try {
   assert.equal((await get(`${base}users`)).status, 403);
   assert.equal((await get(`${base}oidc/token`)).status, 403);
   assert.equal((await get(`${ui}access.css`)).status, 200);
+  assert.equal((await get(`${ui}catalog.js`)).status, 200);
+  assert.equal((await call(`${ui}catalog.js`)).status, 403);
   assert.equal((await call(`${ui}registration`, "GET", undefined, { cookie })).status, 403);
   assert.equal((await get(`${ui}registration`)).json().result, "closed");
   const registration = { email: "test@example.test", pow: "test-proof" };
@@ -510,6 +590,34 @@ try {
   assert.equal((await post(`${ui}password`, { password: id() })).json().result, "changed");
   assert.equal((await post(`${ui}password`, { password: id() })).status, 403);
   assert.equal((await post(`${ui}confirm`, { link })).json().result, "invalid");
+  const emailConfirmation = await post(ui + "confirm", {
+    link: origin + base + "users/" + user + "/email_confirm/" + code,
+  });
+  assert.equal(emailConfirmation.json().result, "emailVerified");
+  assert(!emailConfirmation.text.includes("hidden-provider-only"));
+  consumed = false;
+  const recover = (v) => post(ui + "recovery", v);
+  const registerKey = { action: "register", name: "Phone" };
+  assert.equal((await recover(registerKey)).status, 403);
+  assert.equal((await post(ui + "confirm", { link })).json().canRegister, true);
+  const promptKey = await recover(registerKey);
+  assert.equal(promptKey.json().result, "registerKey");
+  assert(!promptKey.text.includes(code));
+  const registrationProof = { action: "finish", credential: assertion(5), ticket: promptKey.json().ticket };
+  assert.equal((await recover(registrationProof)).json().result, "enrolled");
+  assert.equal((await recover(registrationProof)).status, 403);
+  const resetLink = link.replace("new_user", "password_reset");
+  assert.equal((await post(ui + "confirm", { link: resetLink })).json().canRegister, false);
+  assert.equal((await recover(registerKey)).status, 403);
+  const recovery = await recover({ action: "verify" });
+  assert.equal(recovery.json().result, "confirmKey");
+  assert(!recovery.text.includes(transaction));
+  const resetProof = await recover({ ...registrationProof, ticket: recovery.json().ticket });
+  assert.equal(resetProof.json().result, "confirmed");
+  assert(!resetProof.text.includes(hash));
+  scenario = "recovery";
+  assert.equal((await post(ui + "password", { password: id() })).json().result, "changed");
+  scenario = "";
   const form = { ...registration, password: id() };
   assert.equal((await post(`${base}pow`)).text, "test-proof");
   assert.equal(
@@ -575,7 +683,7 @@ try {
   }
   scenario = "";
   assert.equal((await post(auth, form)).json().result, "rejected");
-  assert.equal((await post(auth, form)).json().result, "provider");
+  assert.equal((await post(auth, form)).json().result, "unsupported");
   assert.equal((await post(auth, form)).status, 403);
   const returned = await post(auth, { ...form, cloudPrivacy: true });
   assert.equal(returned.json().result, "return");
@@ -584,7 +692,11 @@ try {
   const retire = () => call("/private/finish", "POST", { handle }, privateHeaders);
   const completed = await retire();
   assert.equal(completed.status, 204);
-  assert.match(completed.headers["x-hotel-cloud-receipt"], /^\d+\.[\w-]{43}$/);
+  assert.match(completed.headers["x-hotel-cloud-receipt"], /^v2\.\d+\.personal\.[\w-]+\.[\w-]{43}$/);
+  assert.equal(
+    Buffer.from(completed.headers["x-hotel-cloud-receipt"].split(".")[3], "base64url").toString(),
+    "cloudPrivacyRead",
+  );
   assert.equal((await retire()).headers["x-hotel-cloud-receipt"], undefined);
   assert.equal((await get(`${ui}access.css`)).status, 403);
   // Only a native traveler login may bind a preselected tool. The business
@@ -625,7 +737,7 @@ try {
     const expected = createHash("sha256")
       .update(JSON.stringify(["ddh-login-tool/1", tool.pair, tool.name, tool.commitment]))
       .digest("base64url");
-    assert.equal(finished.headers["x-hotel-cloud-receipt"].split(".")[1], expected);
+    assert.equal(finished.headers["x-hotel-cloud-receipt"].split(".")[2], expected);
     console.log("Selected native login tool bound to the private receipt");
   }
   const openAccount = async (admin = false, mfa = false) => {
@@ -665,6 +777,36 @@ try {
     assert.equal(login.headers.location, undefined);
     return { headers, manage };
   };
+  {
+    const owner = id();
+    redirect = travelerCallback;
+    q.set("redirect_uri", redirect);
+    const start = await call("/private/grant", "POST",
+      { handle: owner, authorize: origin + auth + "?" + q }, privateHeaders);
+    const portal = await call("/_ddh/start/" + start.json().ticket);
+    const headers = { ...h, cookie: portal.headers["set-cookie"][0].split(";")[0] };
+    assert.equal((await call(auth + "?" + q, "GET", undefined, headers)).status, 200);
+    scenario = "terms";
+    const prompt = async () => {
+      const r = await call(auth, "POST", form, headers);
+      assert(!r.text.includes(termsToken));
+      assert.equal(r.json().result, "terms");
+      assert.equal(r.json().optional, false);
+      return r.json().id;
+    };
+    const decide = (id, accept) => call(ui + "terms", "POST", { id, accept }, headers);
+    assert.equal((await decide(await prompt())).json().result, "cancelled");
+    const stale = await prompt();
+    identityTerms++;
+    assert.equal((await decide(stale, true)).status, 409);
+    assert.equal((await decide(await prompt(), false)).status, 409);
+    assert.equal(decisions, 0);
+    const valid = await prompt();
+    assert.equal((await decide(valid, true)).json().result, "return");
+    assert.equal((await decide(valid, true)).status, 403);
+    assert.equal(decisions, 1);
+    scenario = "";
+  }
   const { headers, manage } = await openAccount();
   assert.equal((await call(auth, "POST", form, headers)).status, 403);
   assert.equal((await call(`${ui}provider`, "POST", {}, headers)).status, 403);
@@ -677,6 +819,26 @@ try {
   const me = await manage({ action: "view" });
   assert.equal(me.json().email, registration.email);
   assert(!me.text.includes(user));
+  const tools = (scope) => ({ action: "tools", scope });
+  const tool = (key, target = {}, data = {}, confirmation) => ({
+    action: "tool", form: { key, target, data }, confirmation,
+  });
+  const personalTools = (await manage(tools("user"))).json();
+  assert.equal(personalTools.version, "0.38.3");
+  assert(personalTools.actions.length > 20);
+  assert(personalTools.actions.every((op) => op.scope === "user"));
+  assert.equal((await manage(tools("admin"))).status, 403);
+  assert.equal((await manage(tool("policy.password"))).status, 403);
+  assert.equal((await manage(tool("self.devices", { self: "another" }))).status, 403);
+  assert.equal((await manage(tool("self.profile", {}, { roles: ["admin"] }))).status, 403);
+  const extra = { city: "Montréal", email: "updated@example.test" };
+  const editMore = (approval) => manage(tool("self.profile", {}, extra, approval));
+  const preview = (await editMore()).json();
+  assert.equal(preview.result, "reviewTool");
+  assert.equal(extendedEdits, 0);
+  assert.equal((await editMore(preview.id)).json().status, 202);
+  assert.equal((await editMore(preview.id)).status, 409);
+  assert.equal(extendedEdits, 1);
   subject = "other";
   assert.equal((await manage({ action: "view" })).status, 403);
   subject = user;
@@ -830,6 +992,45 @@ try {
   identityRole = true;
   assert.equal((await (await openAccount(true)).manage(users)).status, 403);
   assert.equal((await (await openAccount(false, true)).manage(users)).status, 403);
+  assert.equal((await (await openAccount(true)).manage(tools("admin"))).status, 403);
+  assert.equal((await (await openAccount(false, true)).manage(tools("admin"))).status, 403);
+  const directory = (await admin.manage(tools("admin"))).json();
+  assert(directory.actions.length > 120);
+  assert(directory.actions.every((op) => op.scope === "admin"));
+  assert(!directory.actions.some((op) => op.watch));
+  assert.equal((await admin.manage(tool("user.get", { id: "nested/path" }))).status, 403);
+  assert.equal((await admin.manage(tool("user.get", { id: "one" }, { override: true }))).status, 403);
+  assert.equal((await admin.manage(tool("block.list"))).status, 404);
+  assert.equal((await admin.manage(tool("policy.set", {}, { length_min: "14", length_max: 128 }))).status, 403);
+  const setPolicy = (token, min = 14) =>
+    admin.manage(tool("policy.set", {}, { length_min: min, length_max: 128 }, token));
+  const abandoned = (await setPolicy()).json();
+  assert.equal((await admin.manage(tools("admin"))).status, 200);
+  assert.equal((await setPolicy(abandoned.id)).status, 409);
+  const changedPayload = (await setPolicy()).json();
+  assert.equal((await setPolicy(changedPayload.id, 16)).status, 409);
+  const changedSource = (await setPolicy()).json();
+  policyRevision++;
+  assert.equal((await setPolicy(changedSource.id)).status, 409);
+  const missingRole = (await setPolicy()).json();
+  identityRole = false;
+  assert.equal((await setPolicy(missingRole.id)).status, 403);
+  identityRole = true;
+  assert.equal((await setPolicy(missingRole.id)).status, 409);
+  assert.equal(policyUpdates, 0);
+  const save = (await setPolicy()).json();
+  const both = await Promise.all([setPolicy(save.id), setPolicy(save.id)]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 409]);
+  assert.equal(policyUpdates, 1);
+  const clients = await admin.manage(tool("client.list"));
+  assert.equal(clients.status, 200);
+  assert(!clients.text.includes(testSecret));
+  const reveal = (token) => admin.manage(tool("client.secret", { id: "demo" }, {}, token));
+  const challenge = await reveal();
+  assert(!challenge.text.includes(testSecret));
+  assert.equal((await reveal(challenge.json().id)).json().data.secret, testSecret);
+  assert.equal((await reveal(challenge.json().id)).status, 409);
+  console.log("Identity management: pinned fields, role, consent, target drift, replay and redaction OK");
   const list = await admin.manage(users);
   assert(!list.text.includes(firstPageToken));
   const page = await admin.manage({ action: "page", id: list.json().next });

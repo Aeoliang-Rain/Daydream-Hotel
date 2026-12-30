@@ -1,6 +1,10 @@
 import type { Transport } from "./host.js";
 
 export type TableMode = "strict" | "mixed" | "free";
+/** A table permission is independent of value validation and file consent. */
+export type TablePermission = "own" | "members" | "readOnly" | "admin";
+export type TableDescription = { mode: TableMode; permission: TablePermission };
+export type PublishedTables = Record<string, Record<string, TableDescription>>;
 export type RecordSchema = {
   version: number;
   kv?: boolean;
@@ -8,14 +12,13 @@ export type RecordSchema = {
     string,
     {
       mode?: TableMode;
-      share?: "personal" | "read" | "write";
+      permission?: TablePermission;
       overwrite?: boolean;
       columns?: Record<
         string,
         {
           type: "text" | "boolean" | "integer" | "number" | "uuid" | "json";
           required?: boolean;
-          ownerOnly?: boolean;
         }
       >;
     }
@@ -23,6 +26,8 @@ export type RecordSchema = {
   queries?: Record<string, { version: number; sql: string }>;
 };
 export interface RecordContext {
+  /** Supplied by the connected hotel backend for this operation only. */
+  readonly dreamCall?: string;
   dream: string;
   version: string;
   digest: string;
@@ -34,8 +39,6 @@ export interface ManagedRow {
   revision: string;
   owner: string;
   values: Record<string, unknown>;
-  readers?: string[];
-  writers?: string[];
 }
 type Filter = Record<string, string | number | boolean>;
 export interface RecordSelection {
@@ -48,14 +51,6 @@ export type RecordChange =
   | { kind: "create"; table: string; values: ManagedRow["values"] }
   | ({ kind: "update"; table: string; id: string; values: ManagedRow["values"] } & Expected)
   | { kind: "delete"; table: string; id: string; revision: string }
-  | {
-      kind: "share";
-      table: string;
-      id: string;
-      revision: string;
-      readers: string[];
-      writers: string[];
-    }
   | { kind: "kvSet"; key: string; value: unknown; revision?: string; overwrite?: boolean }
   | { kind: "kvDelete"; key: string; revision: string };
 export type RecordResult = { changes: { id: string; revision: string }[]; replay: boolean };
@@ -118,7 +113,7 @@ export function recordAdministration(call: Transport) {
   return {
     settings: () => call<RecordPolicy>("recordPolicy"),
     draft: (draft: RecordSchema, privateData = false) =>
-      call<{ revision: number; tables: Record<string, TableMode> }>("recordPolicy", {
+      call<{ revision: number; tables: Record<string, TableDescription> }>("recordPolicy", {
         draft,
         private: privateData,
       }),
@@ -130,7 +125,7 @@ export function recordAdministration(call: Transport) {
             dream: string;
             resource: string;
             modes: TableMode[];
-            tables: Record<string, TableMode>;
+            tables: Record<string, TableDescription>;
           }[];
         }
       >("recordPolicy", { modes, offset }),
@@ -160,7 +155,13 @@ export function cloudRecords(
     manifestVersion: 1,
   };
   const invoke = <T>(operation: unknown) =>
-    authorized ? authorized<T>(operation) : call<T>("records", { ...fixed, operation });
+    authorized
+      ? authorized<T>(operation)
+      : call<T>("records", {
+          ...fixed,
+          ...(context.dreamCall ? { dreamCall: context.dreamCall } : {}),
+          operation,
+        });
   const commit = (actions: RecordChange[], request = crypto.randomUUID() as string) =>
     invoke<RecordResult>({ kind: "commit", request, actions });
   const subscribe = (selection: RecordSelection) =>

@@ -1,9 +1,17 @@
 import "./PushSurface.css";
 import { Button } from "@fluentui/react-components";
 import { useEffect, useRef, useState } from "react";
-import type { Account, Listing } from "../../../platform/sdk/src/client";
+import { type Account, client } from "../../../platform/sdk/src/client";
 import { type PushItem, pushDelivery } from "../../../platform/sdk/src/push";
-import { changed, enter, localSignal } from "./PushBridge";
+import { revokedDevice } from "./DeviceGrant";
+import {
+  type NoticeChange,
+  changed,
+  clearSignals,
+  enter,
+  localSignal,
+  signalOwner,
+} from "./PushBridge";
 import { native, notificationStream, post, rpc } from "./connection";
 
 const delivery = pushDelivery(rpc);
@@ -17,6 +25,17 @@ export function PushSurface({
   const handler = useRef(open);
   handler.current = open;
   const select = useRef<(id: string) => void>(() => {});
+  const owner = signalOwner(account);
+  useEffect(() => {
+    const revoke = (event: Event) => {
+      if (revokedDevice(event, "notifications")) clearSignals(undefined, true, owner);
+    };
+    window.addEventListener("hotel-device-revoked", revoke);
+    return () => {
+      clearSignals(undefined, false, owner);
+      window.removeEventListener("hotel-device-revoked", revoke);
+    };
+  }, [owner]);
   useEffect(() => {
     void revision;
     if (account.product !== "traveler" || account.disconnected) return;
@@ -40,25 +59,50 @@ export function PushSurface({
       }
     }
     select.current = (id) => void visit(id);
-    const refresh = () => reset((v) => v + 1);
+    let serial = 0;
+    const invalidated = new Map<string, number>();
+    const key = (item: { dream: string; category: string }) =>
+      JSON.stringify([item.dream, item.category]);
+    const refresh = (event: Event) => {
+      const scope = (event as CustomEvent<NoticeChange>).detail;
+      if (!scope) {
+        reset((v) => v + 1);
+        return;
+      }
+      if (scope.owner && scope.owner !== signalOwner(account)) return;
+      if (scope.kinds.includes("remote")) {
+        invalidated.set(key(scope), ++serial);
+        set((rows) =>
+          rows.filter((row) => row.dream !== scope.dream || row.category !== scope.category),
+        );
+      }
+    };
     async function collect() {
       if (signal.aborted) return;
+      const before = serial;
       const { items } = await delivery.pull();
       if (!items.length || signal.aborted) return;
-      const apps = await rpc<Listing[]>("catalog", {}, signal);
+      const apps = await client(<T,>(command: string, data?: unknown) =>
+        rpc<T>(command, data, signal),
+      ).listings(items.map((item) => item.dream));
       for (const item of items) {
         if (signal.aborted) return;
         const app = apps.find((a) => a.id === item.dream && a.digest === item.digest);
-        if (!app) continue;
+        if (!app || (invalidated.get(key(item)) ?? 0) > before) continue;
         set((old) =>
           [...old.filter((n) => n.id !== item.id), { ...item, title: app.title }].slice(-24),
         );
         if (native) {
           await post("reminders", { op: "wake", ...item }, signal).catch(() => {});
         } else
-          localSignal(account, app.title, () => {
-            if (!signal.aborted) void visit(item.id);
-          });
+          localSignal(
+            account,
+            app.title,
+            () => {
+              if (!signal.aborted) void visit(item.id);
+            },
+            { dream: item.dream, category: item.category, kind: "remote" },
+          );
       }
     }
     let adapter = false;

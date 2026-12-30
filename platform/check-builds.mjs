@@ -16,7 +16,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import pg from "pg";
 import { processFor, signerRole, startBuilder } from "./verify-builder.mjs";
 import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 
@@ -37,7 +37,7 @@ writeFileSync(seed, Buffer.from(signing.privateKey.export({ format: "jwk" }).d, 
 const adminKey = randomBytes(32).toString("hex");
 const travelerKey = randomBytes(32).toString("hex");
 const samples = new Map();
-const relay = readFileSync(new URL("./examples/relay/dream.json", import.meta.url));
+const relay = readFileSync(new URL("./fixtures/programs/relay/dream.json", import.meta.url));
 const revision = (n) => n.toString(16).padStart(40, "0");
 const unavailable = new Set();
 const blocked = new Set();
@@ -194,13 +194,16 @@ async function stop() {
     await closed;
   }
 }
-async function rpc(command, data = {}, status = 200, subject = "maker") {
+async function rpc(command, data = {}, status = 200, subject = "maker", asTraveler = false) {
   if (command === "publish") await prepareEditionTerms(db);
   const admin = subject === "admin" || subject === "old";
-  const traveler = subject === "sample-reader";
+  const traveler = asTraveler || subject === "sample-reader";
   const res = await fetch(`${endpoint}/v2`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-hotel-key": admin ? adminKey : traveler ? travelerKey : key },
+    headers: {
+      "content-type": "application/json",
+      "x-hotel-key": admin ? adminKey : traveler ? travelerKey : key,
+    },
     body: JSON.stringify({
       instance,
       subject: admin ? "admin" : subject,
@@ -433,9 +436,23 @@ try {
     );
   }
   if (!process.env.TEST_RUST_KIT) {
+    const { verifyCreators } = await import("./verify-creators.mjs");
+    await verifyCreators({
+      instance,
+      root,
+      rpc,
+      db,
+      until,
+      base,
+      revision,
+      serve: (n, bytes) => samples.set(revision(n), bytes),
+    });
     const { verifyExamples } = await import("./verify-examples.mjs");
     await verifyExamples({
-      db, create, queue, until,
+      db,
+      create,
+      queue,
+      until,
       publish: (data) => rpc("publish", data),
       traveler: (cmd, data) => rpc(cmd, data, 200, "sample-reader"),
       serve: (n, bytes) => samples.set(revision(n), bytes),

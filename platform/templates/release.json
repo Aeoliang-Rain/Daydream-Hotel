@@ -1,0 +1,5 @@
+{
+  "version": "0.1.0",
+  "sdkVersion": "0.5.1",
+  "projects": ["manual", "notes", "points"]
+}

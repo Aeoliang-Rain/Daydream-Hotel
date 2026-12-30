@@ -114,7 +114,7 @@ export const sensitiveField =
 export const namedPage = (task: Task) =>
   task.kind === "open" && typeof task.input.path === "string" && task.input.path !== "/";
 
-export function pageSpec(p: Program | { format: "daydream.library/1" }, task: Task) {
+export function pageSpec(p: Program, task: Task) {
   validate(task, task.account);
   ensure(namedPage(task) && p.format === "daydream.dream/1" && publicPages(p) && localDisplay(p));
   const spec = p.actions.find(

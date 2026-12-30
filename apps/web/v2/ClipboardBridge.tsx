@@ -14,6 +14,7 @@ import { attachments } from "../../../platform/sdk/src/files";
 import type { Invocation, Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { References, checked, limit, pasted, textPart } from "./ClipboardData";
+import { deviceGrant } from "./DeviceGrant";
 import { rpc } from "./connection";
 import { useDialogFocusRestore } from "./dialogFocus";
 
@@ -229,10 +230,10 @@ export function clipboardBridge(
   foreground: () => boolean,
   data: { read: (input: Record<string, unknown>) => Promise<unknown> },
   probe: Probe = rpc,
-  installed = false,
+  verifiedLogin = false,
 ) {
   const references = new References();
-  let revision: string | undefined;
+  const revisions = new Map<Format, string>();
   const signal = new AbortController();
   const declared = program.clipboard?.find((d) => d.layer === source);
   const active = () => !signal.signal.aborted && foreground();
@@ -245,7 +246,7 @@ export function clipboardBridge(
       references.clear();
       cancel();
     },
-    async invoke(call: Invocation, gesture: boolean) {
+    async invoke(call: Invocation, gesture: boolean, dreamCall?: string) {
       const op = call.name.slice("clipboard.".length);
       const input = call.input;
       if (op === "release") {
@@ -262,12 +263,14 @@ export function clipboardBridge(
         throw Error("UNDECLARED_OPERATION");
       if (!gesture) throw Error("FOREGROUND_REQUIRED");
       let pinned: string | undefined;
+      const grant = deviceGrant(dreamCall);
       // Each step can withdraw a device preset, never opt this request into it.
-      let automaticWrite = installed && direction === "write";
+      let automaticWrite = verifiedLogin && direction === "write";
       async function check(bytes: number) {
         guard();
         const info = await probe("check", {
           ...context,
+          ...grant.next(op === "status"),
           validationOnly: true,
           clipboardProbe: { source, direction, format, bytes },
         });
@@ -276,9 +279,10 @@ export function clipboardBridge(
           throw Error("CLIPBOARD_DENIED");
         automaticWrite &&= info.result.automaticDevice === true;
         // A temporary grant must not survive a revoke followed by a new grant.
-        if (revision !== info.result.revision) {
-          references.clear();
-          revision = info.result.revision;
+        const revision = info.result.revision;
+        if (direction === "read" && revisions.get(format) !== revision) {
+          references.clear(format);
+          revisions.set(format, revision);
         }
         pinned ??= revision;
         if (pinned !== revision) throw Error("CLIPBOARD_POLICY_CHANGED");
@@ -286,87 +290,98 @@ export function clipboardBridge(
         if (bytes > maximum) throw Error("CLIPBOARD_LIMIT");
         return maximum;
       }
-      const maximum = await check(0);
-      if (op === "status")
-        return {
-          available: maximum > 0 && available(direction, format),
-          maximum,
-          requiresGesture: true,
-        };
-      if (!maximum) throw Error("CLIPBOARD_LIMIT");
-      if (!available(direction, format) && op !== "upload") throw Error("DEVICE_UNSUPPORTED");
-      if (op === "read") {
-        const value = await ask({ kind: "read", format, maximum, active });
-        if (value === true) throw Error("CLIPBOARD_DENIED");
-        const bytes = checked(value, maximum);
-        await check(bytes);
-        if (typeof value === "string") return { format, text: value, bytes };
-        if (format === "image" || format === "file") return references.hold(value, format);
-        throw Error("CLIPBOARD_DENIED");
-      }
-      if (op === "write") {
-        let content: string | Blob;
-        if (format === "text" || format === "rich") {
-          if (typeof input.text !== "string") throw Error("CLIPBOARD_EMPTY");
-          content = textPart(input.text, format, maximum);
-        } else content = references.require(input.handle, format);
-        const bytes = checked(content, maximum);
-        await check(bytes);
-        const recheck = async () => {
+      try {
+        const maximum = await check(0);
+        if (op === "status")
+          return {
+            available: maximum > 0 && available(direction, format),
+            maximum,
+            requiresGesture: true,
+          };
+        if (!maximum) throw Error("CLIPBOARD_LIMIT");
+        if (!available(direction, format) && op !== "upload") throw Error("DEVICE_UNSUPPORTED");
+        if (op === "read") {
+          const value = await ask({ kind: "read", format, maximum, active });
+          if (value === true) throw Error("CLIPBOARD_DENIED");
+          const bytes = checked(value, maximum);
           await check(bytes);
-          if (typeof content !== "string") references.require(input.handle, format);
-        };
-        if (automaticWrite) await recheck();
-        guard();
-        if (automaticWrite) {
-          await write({ kind: "write", format, content, maximum, active });
-        } else {
-          await ask({ kind: "write", format, content, maximum, active, recheck });
+          if (typeof value === "string") return { format, text: value, bytes };
+          if (format === "image" || format === "file") return references.hold(value, format);
+          throw Error("CLIPBOARD_DENIED");
         }
-        guard();
-        return { format, bytes, written: true };
-      }
-      const folder = program.resources.find(
-        (r) =>
-          r.id === input.resource &&
-          r.location === "cloud" &&
-          r.kind === "folder" &&
-          r.access === "owner" &&
-          !r.encrypted,
-      );
-      if (!folder || !["image", "file"].includes(format)) throw Error("UNDECLARED_OPERATION");
-      const blob = references.require(input.handle, format);
-      const bytes = checked(blob, maximum);
-      await ask({ kind: "upload", format, maximum, content: blob, folder: folder.id, active });
-      await check(bytes);
-      references.require(input.handle, format);
-      references.release(input.handle);
-      const request = crypto.randomUUID();
-      const files = attachments({
-        request: async <T,>(command: string, value: unknown) => {
+        if (op === "write") {
+          let content: string | Blob;
+          if (format === "text" || format === "rich") {
+            if (typeof input.text !== "string") throw Error("CLIPBOARD_EMPTY");
+            content = textPart(input.text, format, maximum);
+          } else content = references.require(input.handle, format);
+          const bytes = checked(content, maximum);
           await check(bytes);
-          const result = await data.read({
-            resource: folder.id,
-            operation: { ...(value as object), command },
-          });
+          const recheck = async () => {
+            await check(bytes);
+            if (typeof content !== "string") references.require(input.handle, format);
+          };
+          if (automaticWrite) await recheck();
           guard();
-          return result as T;
-        },
-      });
-      const id = await files.upload(blob, {
-        beforeBegin: async (file) => {
-          await check(bytes);
-          await rpc(
-            "consentUpload",
-            { dream: context.dream, folder: folder.id, ...file },
-            signal.signal,
-          );
-        },
-        name: format === "image" ? "clipboard-image" : "clipboard-file",
-        request,
-        signal: signal.signal,
-      });
-      return { id, bytes, format };
+          if (automaticWrite) {
+            await write({ kind: "write", format, content, maximum, active });
+          } else {
+            await ask({ kind: "write", format, content, maximum, active, recheck });
+          }
+          guard();
+          return { format, bytes, written: true };
+        }
+        const folder = program.resources.find(
+          (r) =>
+            r.id === input.resource &&
+            r.location === "cloud" &&
+            r.kind === "folder" &&
+            r.access === "owner" &&
+            !r.encrypted,
+        );
+        if (!folder || !["image", "file"].includes(format)) throw Error("UNDECLARED_OPERATION");
+        const blob = references.require(input.handle, format);
+        const bytes = checked(blob, maximum);
+        await ask({ kind: "upload", format, maximum, content: blob, folder: folder.id, active });
+        await check(bytes);
+        references.require(input.handle, format);
+        references.release(input.handle);
+        const request = crypto.randomUUID();
+        const files = attachments({
+          request: async <T,>(command: string, value: unknown) => {
+            await check(bytes);
+            const result = await data.read({
+              resource: folder.id,
+              operation: { ...(value as object), command },
+            });
+            guard();
+            return result as T;
+          },
+        });
+        const id = await files.upload(blob, {
+          beforeBegin: async (file) => {
+            await check(bytes);
+            await rpc(
+              "consentUpload",
+              { dream: context.dream, folder: folder.id, ...file },
+              signal.signal,
+            );
+          },
+          name: format === "image" ? "clipboard-image" : "clipboard-file",
+          request,
+          signal: signal.signal,
+        });
+        return { id, bytes, format };
+      } finally {
+        const end = grant.finish();
+        if (end && dreamCall && !signal.signal.aborted)
+          void probe("check", {
+            ...context,
+            ...end,
+            validationOnly: true,
+            clipboardProbe: { source, direction, format, bytes: 0 },
+          }).catch(() => {});
+      }
     },
   };
 }

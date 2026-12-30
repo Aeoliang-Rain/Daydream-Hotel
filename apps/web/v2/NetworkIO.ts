@@ -9,8 +9,18 @@ import { native, rpc } from "./connection";
 
 export type Ask = (route: NetworkRoute) => Promise<boolean>;
 type Frame = { text?: string; chunk?: string; pending?: boolean; done?: boolean; status?: number };
-type Scope = NetworkContext & { lease: string };
+type Scope = NetworkContext & {
+  lease: string;
+  channel: string;
+  localSession: string;
+  localChannel: string;
+};
+type Run = { session: string; channel: string };
+type Proof = () => RecordContext & { source: string; localSession: string; localChannel: string };
 type Wire = {
+  protocol: NetworkRoute["protocol"];
+  channel?: string;
+  validate: () => Promise<void>;
   read: () => Promise<Frame>;
   write: (text: string, finish: boolean) => Promise<void>;
   close: () => void;
@@ -20,47 +30,121 @@ function ensure(value: unknown, error = "NETWORK_DENIED"): asserts value {
 }
 const size = (s: string) => new TextEncoder().encode(s).length;
 const release = (lease: string) => void rpc("releaseNetwork", { lease }).catch(() => {});
-async function nativeWire(scope: Scope, text: string): Promise<Wire> {
-  const { channel } = await rpc<{ channel: string }>("netIO", { operation: "open", scope, text });
+async function nativeWire(context: NetworkContext, proof: Proof, text: string): Promise<Wire> {
+  // The native backend resolves the destination, obtains local permission
+  // and consumes the lease. No transport token is held by the renderer.
+  const { channel, protocol } = await rpc<{
+    channel: string;
+    protocol: NetworkRoute["protocol"];
+  }>("netIO", { ...context, ...proof(), operation: "open", text });
   return {
-    read: () => rpc<Frame>("netIO", { operation: "read", channel }),
-    write: (text, finish) => rpc("netIO", { operation: "write", channel, text, finish }),
+    protocol,
+    channel,
+    validate: () => rpc("netIO", { ...proof(), operation: "read", channel, validateOnly: true }),
+    read: () => rpc<Frame>("netIO", { ...proof(), operation: "read", channel }),
+    write: (text, finish) =>
+      rpc("netIO", { ...proof(), operation: "write", channel, text, finish }),
     close: () => {
       void rpc("netIO", { operation: "close", channel }).catch(() => {});
     },
   };
 }
-function webEligible(route: NetworkRoute) {
-  // Browsers do not let the host pin DNS, exclude WebSocket cookies, or
-  // verify a LAN peer. Keep those paths on the actual native device.
-  return (
-    route.web === true &&
-    !route.cleartext &&
-    route.zone === "netPublic" &&
-    route.protocol !== "socket" &&
-    !(route.protocol === "stream" && route.method === "POST") &&
-    new URL(route.url).origin !== location.origin &&
-    new URL(route.url).protocol === "https:"
+
+// Repeat the public literal-address check in the actual browser. A remote
+// compatibility site cannot nominate its own loopback or a DNS alias.
+function publicAddress(host: string) {
+  if (host.startsWith("[")) {
+    const [first, second] = host.slice(1, -1).split(":");
+    const a = Number.parseInt(first ?? "", 16);
+    const b = Number.parseInt(second || "0", 16);
+    return (
+      a >= 0x2000 &&
+      a < 0x4000 &&
+      a !== 0x2002 &&
+      !(a === 0x2001 && (b <= 0x01ff || b === 0x0db8)) &&
+      !(a === 0x3fff && b <= 0x0fff)
+    );
+  }
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [a = 0, b = 0, c = 0] = host.split(".").map(Number);
+  return !(
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && ((b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99) || b === 168)) ||
+    (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) ||
+    (a === 203 && b === 0 && c === 113)
   );
 }
-async function browserWire(scope: Scope, text: string, valid: () => boolean): Promise<Wire> {
-  const controller = new AbortController();
+
+function webEligible(route: NetworkRoute) {
+  try {
+    const url = new URL(route.url);
+    return (
+      route.web === true &&
+      route.cleartext === false &&
+      route.zone === "netPublic" &&
+      (route.method === "GET"
+        ? ["request", "stream", "sse"].includes(route.protocol)
+        : route.method === "POST" && route.protocol === "request") &&
+      typeof route.approval === "string" &&
+      route.approval.length > 0 &&
+      url.origin !== location.origin &&
+      url.hostname !== location.hostname &&
+      url.protocol === "https:" &&
+      url.port !== "0" &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash &&
+      route.url.length <= 512 &&
+      (url.href === route.url || url.href === `${route.url}/`) &&
+      /^\/[A-Za-z0-9/_\-.]*$/.test(url.pathname) &&
+      !url.pathname.includes("//") &&
+      publicAddress(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+async function browserWire(
+  scope: Scope,
+  approved: NetworkRoute,
+  proof: Proof,
+  text: string,
+  valid: () => boolean,
+  controller: AbortController,
+): Promise<Wire> {
   const signal = controller.signal;
   let timer: number | undefined;
   let idle = performance.now();
+  signal.addEventListener(
+    "abort",
+    () => {
+      window.clearTimeout(timer);
+      release(scope.lease);
+    },
+    { once: true },
+  );
   function close() {
     controller.abort();
-    window.clearTimeout(timer);
   }
-  const meter = async (bytes: number) => {
+  const meter = async (bytes: number, heartbeat = false) => {
     ensure(valid() && !signal.aborted);
-    await rpc("network", { ...scope, op: "pulse", bytes }, signal);
+    const body = heartbeat
+      ? { ...scope, op: "pulse", bytes: 0 }
+      : { ...scope, ...proof(), op: "deliver", bytes };
+    await rpc("network", body, signal);
     ensure(valid() && !signal.aborted);
   };
   const poll = async () => {
     try {
       ensure(performance.now() - idle < 60000);
-      await meter(0);
+      await meter(0, true);
       timer = window.setTimeout(() => void poll(), 1500);
     } catch {
       close();
@@ -69,10 +153,21 @@ async function browserWire(scope: Scope, text: string, valid: () => boolean): Pr
   try {
     const route = await rpc<NetworkRoute>(
       "network",
-      { ...scope, op: "claim", bytes: size(text) },
+      { ...scope, ...proof(), op: "claim", bytes: size(text) },
       signal,
     );
-    ensure(valid() && webEligible(route), "NETWORK_BROWSER_ISOLATION");
+    ensure(
+      valid() &&
+        !signal.aborted &&
+        webEligible(route) &&
+        route.approval === approved.approval &&
+        route.url === approved.url &&
+        route.provider === scope.provider &&
+        route.service === scope.service &&
+        route.protocol === approved.protocol &&
+        route.method === approved.method,
+      "NETWORK_BROWSER_ISOLATION",
+    );
     timer = window.setTimeout(() => void poll(), 1500);
     const answer = await fetch(route.url, {
       method: route.method,
@@ -86,6 +181,11 @@ async function browserWire(scope: Scope, text: string, valid: () => boolean): Pr
       headers: route.protocol === "sse" ? { accept: "text/event-stream" } : {},
       body: route.method === "POST" ? text : undefined,
     });
+    ensure(valid() && !signal.aborted);
+    ensure(
+      !answer.redirected && (answer.status < 300 || answer.status >= 400),
+      "NETWORK_REDIRECT_DENIED",
+    );
     if (route.protocol === "sse")
       ensure(
         answer.ok &&
@@ -97,6 +197,9 @@ async function browserWire(scope: Scope, text: string, valid: () => boolean): Pr
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let chunk = new Uint8Array(0);
     return {
+      protocol: route.protocol,
+      channel: scope.channel,
+      validate: () => meter(0),
       async read() {
         idle = performance.now();
         if (!chunk.length) {
@@ -153,7 +256,7 @@ export class ServerEvents {
     }
   }
 }
-type Session = { scope: Scope; wire: Wire; decoder: TextDecoder; events?: ServerEvents };
+type Session = { wire: Wire; decoder: TextDecoder; events?: ServerEvents; preallowed: boolean };
 function part(row: Session, frame: Frame) {
   if (frame.text !== undefined) return frame.text;
   const bytes = frame.chunk
@@ -168,16 +271,48 @@ export function networkBridge(
   source: string,
   ask: Ask,
   online: () => boolean,
+  binding: () => Run | undefined,
+  preallowed: () => boolean,
 ) {
   const connections = new Map<string, Session>();
+  const pending = new Map<AbortController, boolean>();
+  const accepted = new Map<string, string>();
   let disposed = false;
+  let generation = 0;
   const valid = () => !disposed && online();
+  const reset = () => {
+    generation++;
+    accepted.clear();
+    for (const controller of pending.keys()) controller.abort();
+    for (const id of connections.keys()) close(id);
+  };
+  const revoke = () => {
+    if (native || preallowed()) return;
+    for (const [controller, usesPreset] of pending) {
+      if (usesPreset) controller.abort();
+    }
+    for (const [id, row] of connections) {
+      if (row.preallowed) close(id);
+    }
+  };
+  const disconnect = (event: Event) => {
+    if ((event as CustomEvent<string>).detail === identity.dream) reset();
+  };
+  const connection = (
+    globalThis.navigator as (Navigator & { connection?: EventTarget }) | undefined
+  )?.connection;
+  if (!native) {
+    window.addEventListener?.("offline", reset);
+    window.addEventListener?.("online", reset);
+    connection?.addEventListener("change", reset);
+    window.addEventListener?.("hotel-device-revoked", revoke);
+  }
+  window.addEventListener?.("hotel-network-disconnect", disconnect);
   function close(id: string) {
     const row = connections.get(id);
     if (row) {
       connections.delete(id);
       row.wire.close();
-      release(row.scope.lease);
     }
   }
   async function read(id: string, row: Session, all = false) {
@@ -186,12 +321,12 @@ export function networkBridge(
       const event = row.events?.next();
       if (event) {
         // Even an event already buffered locally needs a live lease.
-        await rpc("network", { ...row.scope, op: "pulse", bytes: 0 });
-        ensure(valid());
+        await row.wire.validate();
+        ensure(valid() && connections.get(id) === row);
         return event;
       }
       const frame = await row.wire.read();
-      ensure(valid());
+      ensure(valid() && connections.get(id) === row);
       if (frame.pending) {
         if (all) throw Error("NETWORK_TIMEOUT");
         return { pending: true };
@@ -224,8 +359,26 @@ export function networkBridge(
           service.length <= 48 &&
           (provider === "developer" || provider === "instance" || provider === "traveler"),
       );
+      const run = binding();
+      ensure(run?.session && run.channel, "NETWORK_CLOSED");
+      const start = generation;
+      const current = () =>
+        valid() &&
+        start === generation &&
+        binding()?.session === run.session &&
+        binding()?.channel === run.channel;
+      const proof = () => {
+        ensure(current(), "NETWORK_CLOSED");
+        // The current module ticket changes on each interaction. Never
+        // retain it in a lease, background renewal, or cleanup request.
+        return { ...identity, source, localSession: run.session, localChannel: run.channel };
+      };
       const scope: NetworkContext & { sdk: 5; protocolVersion: 5; manifestVersion: 1 } = {
-        ...identity,
+        dream: identity.dream,
+        version: identity.version,
+        digest: identity.digest,
+        epoch: identity.epoch,
+        hostSdkVersion: identity.hostSdkVersion,
         sdk: 5,
         protocolVersion: 5,
         manifestVersion: 1,
@@ -233,41 +386,81 @@ export function networkBridge(
         service,
         provider,
       };
-      const route = await networkStatus(rpc, scope);
-      ensure(valid());
-      if (!native && !webEligible(route)) throw Error("NETWORK_BROWSER_ISOLATION");
-      if (name === "net.status")
-        return {
-          url: route.url,
-          method: route.method,
-          protocol: route.protocol,
-          provider,
-          confirmEach: true,
-        };
-      ensure((route.method === "POST" && route.protocol === "request") || !data);
-      ensure((await ask(route)) && valid(), "NETWORK_CANCELLED");
-      const { lease } = await rpc<{ lease: string }>("network", {
-        ...scope,
-        op: "acquire",
-        approval: route.approval,
-      });
-      const request = { ...scope, lease };
-      const id = crypto.randomUUID();
+      let wire: Wire;
+      let dependsOnPreset = false;
+      if (native && name === "net.request") {
+        wire = await nativeWire(scope, proof, data);
+      } else {
+        const route = await networkStatus(rpc, { ...scope, ...proof() });
+        ensure(current());
+        if (!native && !webEligible(route)) throw Error("NETWORK_BROWSER_ISOLATION");
+        ensure(route.provider === provider && route.service === service);
+        if (name === "net.status") {
+          return {
+            url: route.url,
+            method: route.method,
+            protocol: route.protocol,
+            provider,
+            consentScope: "run",
+          };
+        }
+        ensure((route.method === "POST" && route.protocol === "request") || !data);
+        const key = JSON.stringify([run.session, source, service, provider]);
+        const target = JSON.stringify([route.approval, route.url, route.method, route.protocol]);
+        if (accepted.get(key) !== target) {
+          accepted.delete(key);
+          if (preallowed()) dependsOnPreset = true;
+          else {
+            ensure((await ask(route)) && current(), "NETWORK_CANCELLED");
+            accepted.set(key, target);
+          }
+        }
+        const permitted = () => current() && (!dependsOnPreset || preallowed());
+        const { lease, channel } = await rpc<{ lease: string; channel: string }>("network", {
+          ...scope,
+          ...proof(),
+          op: "acquire",
+          approval: route.approval,
+        });
+        if (!permitted()) {
+          release(lease);
+          throw Error("NETWORK_CLOSED");
+        }
+        const controller = new AbortController();
+        pending.set(controller, dependsOnPreset);
+        try {
+          wire = await browserWire(
+            {
+              ...scope,
+              lease,
+              channel,
+              localSession: run.session,
+              localChannel: run.channel,
+            },
+            route,
+            proof,
+            data,
+            permitted,
+            controller,
+          );
+        } finally {
+          pending.delete(controller);
+        }
+      }
+      const id = wire.channel ?? crypto.randomUUID();
       try {
-        ensure(valid());
-        const wire = await (native ? nativeWire(request, data) : browserWire(request, data, valid));
+        ensure(current() && (!dependsOnPreset || preallowed()));
         const row: Session = {
           wire,
-          scope: request,
+          preallowed: dependsOnPreset,
           decoder: new TextDecoder("utf-8", { fatal: true }),
         };
-        if (route.protocol === "sse") row.events = new ServerEvents();
+        if (wire.protocol === "sse") row.events = new ServerEvents();
         connections.set(id, row);
-        ensure(valid());
-        return route.protocol === "request" ? await read(id, row, true) : { channel: id };
+        return wire.protocol === "request" ? await read(id, row, true) : { channel: id };
       } catch (e) {
         if (connections.has(id)) close(id);
-        else release(lease);
+        else wire.close();
         throw e;
       }
     }
@@ -279,7 +472,7 @@ export function networkBridge(
       if (name === "net.read") return await read(id, row);
       if (name === "net.write") {
         await row.wire.write(data, input.finish === true);
-        ensure(valid());
+        ensure(valid() && connections.get(id) === row);
         return { written: true };
       }
       ensure(name === "net.close");
@@ -294,7 +487,14 @@ export function networkBridge(
     invoke,
     dispose() {
       disposed = true;
-      for (const id of connections.keys()) close(id);
+      reset();
+      if (!native) {
+        window.removeEventListener?.("offline", reset);
+        window.removeEventListener?.("online", reset);
+        connection?.removeEventListener("change", reset);
+        window.removeEventListener?.("hotel-device-revoked", revoke);
+      }
+      window.removeEventListener?.("hotel-network-disconnect", disconnect);
     },
   };
 }

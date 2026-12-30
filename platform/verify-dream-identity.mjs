@@ -4,16 +4,17 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import pg from "pg";
+import { workspaceSamples } from "./checks/workspace-samples.mjs";
 import { developer } from "./sdk/dist/developer.js";
 import { testPort } from "./transfer/test-port.mjs";
 import { signerRole, startBuilder } from "./verify-builder.mjs";
-import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
+import { agreement, prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 
 const url = process.env.TEST_DATABASE_URL;
 assert(/^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(url));
@@ -34,18 +35,22 @@ const make = () => {
 const upstream = make();
 const target = make();
 const clone = { ...target, name: dbName() };
-const library = JSON.parse(readFileSync(new URL("./examples/library/dream.json", import.meta.url)));
+const [journey] = workspaceSamples();
 const first = token();
 const second = token();
 const bad = token();
-const novel = (title) => ({ ...library, books: [{ title, author: "书库" }] });
+const novel = (title) => {
+  const copy = structuredClone(journey);
+  copy.layers.main.label = title;
+  return copy;
+};
 const files = new Map([
-  [first, library],
+  [first, journey],
   [second, novel("第二批")],
   [bad, novel("第三批")],
 ]);
 const git = createServer((req, res) => {
-  const rev = /^\/example\/library\/raw\/commit\/([a-f0-9]{64})\/dream.json$/.exec(req.url)?.[1];
+  const rev = /^\/example\/journey\/raw\/commit\/([a-f0-9]{64})\/dream.json$/.exec(req.url)?.[1];
   if (!files.has(rev) || req.headers.authorization || req.headers.cookie)
     return res.writeHead(404).end();
   res.end(JSON.stringify(files.get(rev)));
@@ -53,7 +58,7 @@ const git = createServer((req, res) => {
 git.listen(await testPort(), "127.0.0.1");
 await once(git, "listening");
 const origin = `http://127.0.0.1:${git.address().port}`;
-const details = { title: "云间书房", slug: "library", category: "阅读", summary: "书库" };
+const details = { title: "旅途记录", slug: "journey", category: "旅行", summary: "旅途手记" };
 async function server(hotel, pins, work) {
   const port = await testPort();
   const base = `http://127.0.0.1:${port}`;
@@ -93,7 +98,7 @@ async function server(hotel, pins, work) {
     stdio: "inherit",
   });
   async function rpc(command, data = {}, expected = 200, subject = "alice", product = "studio") {
-    if (command === "publish") await prepareEditionTerms(db);
+    if (command === "publish") await prepareEditionTerms(db, false);
     const reply = await fetch(`${base}/v2`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
@@ -168,12 +173,26 @@ async function server(hotel, pins, work) {
 const ctx = (dream, digest) => ({
   dream,
   digest,
-  version: library.version,
-  sdk: 4,
-  protocolVersion: 4,
+  version: journey.version,
+  sdk: 5,
+  protocolVersion: 5,
   hostSdkVersion: "0.5.1",
   manifestVersion: 1,
 });
+// Package terms and runtime permissions are separate even for identical
+// version labels. Never transfer a receipt, a grant or an acceptance to a
+// different local UUID just because the package bytes match.
+async function accept(travel, dream, digest, version = journey.version) {
+  const scope = { dream, digest };
+  const { snapshot, state } = await travel("legalRead", scope);
+  assert.equal(snapshot.scope, [dream, digest].join("@"));
+  assert.equal(state.accepted, false);
+  const before = await travel("permissions", { dream });
+  assert.equal((await travel("open", { ...ctx(dream, digest), version }, 403)).error, "DREAM_TERMS_REQUIRED");
+  assert.ok((await travel("legalAccept", { ...scope, ...agreement(snapshot) })).accepted);
+  assert.equal((await travel("legalRead", scope)).state.accepted, true);
+  assert.deepEqual(await travel("permissions", { dream }), before);
+}
 const created = [];
 await maint.connect();
 async function create(h, from) {
@@ -187,11 +206,12 @@ try {
   let b;
   let c;
   await server(upstream, null, async ({ rpc, dev, build, travel }) => {
-    const { id } = await dev.create({ ...details, source: `${origin}/example/library` });
+    const { id } = await dev.create({ ...details, source: `${origin}/example/journey` });
     await rpc("originReceipt", { dream: id }, 403);
     const hash = await build(id, first);
     await dev.publish(id, hash, null, "compatible");
-    await travel("grant", { dream: id, cap: "open" });
+    await accept(travel, id, hash);
+    await travel("allowProgram", { dream: id, digest: hash, allow: [] });
     a = await dev.originReceipt(id);
     assert.deepEqual(
       Object.keys(a).sort(),
@@ -219,7 +239,7 @@ try {
     await dev.withdraw(id, mismatch);
     await rpc("originReceipt", { dream: id }, 403);
     const { verifyLayerReleases } = await import("./verify-layer-releases.mjs");
-    await verifyLayerReleases({ files, origin, dev, travel, build });
+    await verifyLayerReleases({ files, origin, dev, travel, build, accept });
     console.log(
       "Source: signed public builds, same label, different digests. Unauthorized and withdrawn export denied.",
     );
@@ -250,11 +270,12 @@ try {
     ]) {
       await rpc("importOrigin", { ...initial, receipt: { ...a, [key]: value } }, code);
     }
-    const local = await dev.create({ ...details, source: `${origin}/example/library` });
+    const local = await dev.create({ ...details, source: `${origin}/example/journey` });
     await rpc("importOrigin", initial, 409);
     const localDigest = await build(local.id, first);
     await dev.publish(local.id, localDigest, null, "compatible");
-    await travel("grant", { dream: local.id, cap: "open" });
+    await accept(travel, local.id, localDigest);
+    await travel("allowProgram", { dream: local.id, digest: localDigest, allow: [] });
     const fresh = { ...details, slug: "imported" };
     app = (await dev.importOrigin(a, fresh)).id;
     assert.notEqual(app, a.immutableUpstreamAppId);
@@ -265,10 +286,12 @@ try {
     await dev.publish(app, a.packageManifestDigest, null, "compatible");
     const v1 = ctx(app, a.packageManifestDigest);
     const v2 = ctx(app, b.packageManifestDigest);
+    await travel("open", ctx(a.immutableUpstreamAppId, a.packageManifestDigest), 403);
+    await accept(travel, app, v1.digest);
     await travel("open", v1, 403);
-    await travel("grant", { dream: app, cap: "open" });
+    await travel("allowProgram", { dream: app, digest: v1.digest, allow: [] });
     await travel("open", v1);
-    await rpc("renameDream", { dream: app, base: "imported", slug: "library" }, 409);
+    await rpc("renameDream", { dream: app, base: "imported", slug: "journey" }, 409);
     await rpc("renameDream", { dream: app, base: "imported", slug: "owned" }, 409, "bob");
     await dev.renameDream(app, "imported", "renewed");
     await travel("open", v1);
@@ -284,6 +307,7 @@ try {
     await rpc("importOrigin", initial, 409);
     assert.equal(await build(app, second), b.packageManifestDigest);
     await dev.publish(app, b.packageManifestDigest, a.packageManifestDigest, "compatible");
+    await accept(travel, app, v2.digest);
     assert.deepEqual((await travel("open", v2)).result, files.get(second));
     await travel("open", ctx(local.id, b.packageManifestDigest), 403);
     await dev.publish(app, a.packageManifestDigest, b.packageManifestDigest, "force");

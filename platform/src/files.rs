@@ -168,25 +168,6 @@ async fn grant(t: &Transaction<'_>, user: Uuid, app: Uuid, cap: &str) -> Res<boo
     .await?
     .is_some())
 }
-async fn can_inherit(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<bool> {
-    if !grant(t, user, app, "read").await? {
-        return Ok(false);
-    }
-    match control::allowed(t, user, Some(app), "read").await {
-        Ok(()) => Ok(true),
-        Err(Fault(403, _)) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-async fn readable(t: &Transaction<'_>, user: Uuid, app: Uuid, record: &str) -> Res<bool> {
-    Ok(can_inherit(t, user, app).await?
-        && t.query_opt(
-            "SELECT 1 FROM live_record_size WHERE traveler_id=$1 AND dream_id=$2 AND k=$3",
-            &[&user, &app, &record],
-        )
-        .await?
-        .is_some())
-}
 async fn parts(t: &tokio_postgres::Transaction<'_>, file: Uuid) -> Res<Vec<Row>> {
     Ok(t.query("SELECT part,hash,object_key,bytes FROM attachment_chunk WHERE file_id=$1 AND part>=0 ORDER BY part",&[&file]).await?)
 }
@@ -276,25 +257,15 @@ async fn begin(
     if kind.starts_with("image/") && bytes > 16 * 1024 * 1024 {
         return Err(Fault(413, "IMAGE_TOO_LARGE"));
     }
-    let record = if v["recordKey"].is_null() {
-        None
-    } else {
-        let k = text(&v["recordKey"], 128)?;
-        if k.starts_with("@file/")
-            || k.starts_with("@sealed/")
-            || k.starts_with("@record/")
-            || !readable(t, user, app, k).await?
-        {
-            return Err(DENY);
-        }
-        Some(k)
-    };
+    if v.get("recordKey").is_some() {
+        return Err(BAD);
+    }
     let expected = hash(&v["checksum"])?;
-    if let Some(old)=t.query_opt("SELECT id,name,kind,bytes,expected,record_key,epoch,committed IS NOT NULL, cancelled OR expires<=now() FROM attachment WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3",&[&user,&app,&request]).await?{
- if old.get::<_,&str>(1)!=name||old.get::<_,&str>(2)!=kind||old.get::<_,i32>(3)!=bytes||old.get::<_,&str>(4)!=expected||old.get::<_,Option<&str>>(5)!=record||old.get::<_,i64>(6)!=epoch{return Err(CONFLICT)}
+    if let Some(old)=t.query_opt("SELECT id,name,kind,bytes,expected,epoch,committed IS NOT NULL, cancelled OR expires<=now() FROM attachment WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3",&[&user,&app,&request]).await?{
+ if old.get::<_,&str>(1)!=name||old.get::<_,&str>(2)!=kind||old.get::<_,i32>(3)!=bytes||old.get::<_,&str>(4)!=expected||old.get::<_,i64>(5)!=epoch{return Err(CONFLICT)}
  let file:Uuid=old.get(0);
- let done:bool=old.get(7);
- if !done && old.get::<_,bool>(8){return Err(EXPIRED)}
+ let done:bool=old.get(6);
+ if !done && old.get::<_,bool>(7){return Err(EXPIRED)}
  let received=parts(t,file).await?.into_iter().map(|p|p.get::<_,i32>(0)).collect::<Vec<_>>();
  return Ok(json!({"id":file,"received":received,"committed":done}))
  }
@@ -321,7 +292,7 @@ async fn begin(
         return Err(QUOTA);
     }
     if t.query_one("SELECT count(*) FROM attachment WHERE traveler_id=$1 AND committed IS NULL AND NOT cancelled AND expires>now() AND epoch=$2",&[&user,&epoch]).await?.get::<_,i64>(0)>=12{return Err(Fault(429,"UPLOAD_LIMIT"))}
-    let file:Uuid=t.query_one("INSERT INTO attachment(traveler_id,dream_id,request_id,bytes,kind,name,record_key,epoch,expected) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",&[&user,&app,&request,&bytes,&kind,&name,&record,&epoch,&expected]).await?.get(0);
+    let file:Uuid=t.query_one("INSERT INTO attachment(traveler_id,dream_id,request_id,bytes,kind,name,epoch,expected) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",&[&user,&app,&request,&bytes,&kind,&name,&epoch,&expected]).await?.get(0);
     Ok(json!({"id":file,"committed":false,"received":[]}))
 }
 async fn render_chunks(
@@ -508,15 +479,10 @@ pub(super) async fn plan_fetch(
     v: &Value,
 ) -> Res<FetchPlan> {
     let file = id(v, "id")?;
-    let row=t.query_opt("SELECT kind,bytes,record_key,expected FROM visible_attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3",&[&file,&user,&app]).await?.ok_or(MISSING)?;
-    if let Some(k) = row.get::<_, Option<&str>>(2)
-        && !readable(t, user, app, k).await?
-    {
-        return Err(MISSING);
-    }
+    let row=t.query_opt("SELECT kind,bytes,expected FROM visible_attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3",&[&file,&user,&app]).await?.ok_or(MISSING)?;
     let kind: String = row.get(0);
     let bytes: i32 = row.get(1);
-    let expected: String = row.get(3);
+    let expected: String = row.get(2);
     let variant = v["variant"].as_str().unwrap_or("original");
     if variant == "preview"
         && kind.starts_with("image/")
@@ -784,7 +750,6 @@ pub(crate) async fn prestage(
     let mut stage = FileStage::default();
     let data = &envelope["data"];
     let (effective_cmd, op) = match cmd {
-        "fileBegin" | "filePart" | "fileCommit" => (cmd, data),
         "privacyRead" => match data["operation"]["command"].as_str() {
             Some(c @ ("fileBegin" | "filePart" | "fileCommit")) => (c, &data["operation"]),
             Some("vaultPut") => ("vaultPut", &data["operation"]),
@@ -1009,12 +974,13 @@ pub(crate) async fn prestage(
                    AND ($4::uuid IS NULL OR a.request_id=$4)
                    AND a.epoch=(SELECT epoch FROM hotel_instance)
                    AND a.committed IS NULL AND NOT a.cancelled AND a.expires>clock_timestamp()
-                   AND (a.kind NOT LIKE 'image/%' OR
+                   AND ($6::boolean OR
                         EXISTS(SELECT 1 FROM grants_v2 g WHERE g.traveler_id=$2 AND g.dream_id=$3 AND g.cap='fileUpload')
                         OR EXISTS(SELECT 1 FROM upload_consent u WHERE u.traveler_id=$2 AND u.dream_id=$3
                                   AND u.request_id=a.request_id AND u.login_session=$5 AND u.epoch=a.epoch
+                                  AND u.folder_id IS NOT DISTINCT FROM (SELECT object_id FROM cloud_folder WHERE file_id=a.id)
                                   AND u.expires>clock_timestamp()))",
-                &[&file, &uid, &app, &req_filter, &login(envelope)],
+                &[&file, &uid, &app, &req_filter, &login(envelope), &(cmd == "sealed")],
             )
             .await
             .ok()??;
@@ -1064,11 +1030,6 @@ async fn publish(
     }
     if sum(&chunks) != expected {
         return Err(Fault(409, "CHECKSUM_MISMATCH"));
-    }
-    if let Some(record) = row.get::<_, Option<&str>>(7)
-        && !readable(t, user, app, record).await?
-    {
-        return Err(DENY);
     }
     // Recheck current ceilings including the outstanding reservation under the same lock.
     if control::limits(t, user, app, true).await?.exceeded {
@@ -1128,11 +1089,16 @@ async fn publish(
         &[&h, &payload],
     )
     .await?;
-    t.execute(
-        "UPDATE attachment SET committed=now() WHERE id=$1",
+    // The wall-clock lease might have expired while waiting for the
+    // shared storage lock. An expired reservation cannot become live.
+    t.query_opt(
+        "UPDATE attachment SET committed=clock_timestamp()
+         WHERE id=$1 AND committed IS NULL AND NOT cancelled AND expires>clock_timestamp()
+         RETURNING id",
         &[&file],
     )
-    .await?;
+    .await?
+    .ok_or(EXPIRED)?;
     t.execute("INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,gen_random_uuid())",&[&user,&app,&format!("@file/{file}"),&h]).await?;
     Ok(json!({"id":file,"committed":true}))
 }
@@ -1140,28 +1106,6 @@ async fn publish(
 mod file_consent;
 pub(crate) use file_consent::{consent, login};
 
-pub(crate) async fn execute(
-    t: &Transaction<'_>,
-    disk: &Volume,
-    scope: (Uuid, Uuid, i64),
-    cmd: &str,
-    envelope: &Value,
-    stage: &mut FileStage,
-    fetch_plan: &mut Option<FetchPlan>,
-) -> Res<Value> {
-    scoped(
-        t,
-        disk,
-        scope,
-        cmd,
-        &envelope["data"],
-        None,
-        login(envelope),
-        stage,
-        fetch_plan,
-    )
-    .await
-}
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn folder(
     t: &Transaction<'_>,
@@ -1176,7 +1120,7 @@ pub(crate) async fn folder(
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     let cmd = op["command"].as_str().ok_or(BAD)?;
-    if !op["recordKey"].is_null()
+    if op.get("recordKey").is_some()
         || (cmd == "fileBegin" && (op["kind"] == "application/ciphertext") != encrypted)
         || (encrypted
             && cmd == "fileRead"
@@ -1197,7 +1141,7 @@ pub(crate) async fn folder(
         (user, app, epoch),
         cmd,
         op,
-        Some(object),
+        object,
         session,
         stage,
         fetch_plan,
@@ -1211,15 +1155,14 @@ async fn scoped(
     scope: (Uuid, Uuid, i64),
     cmd: &str,
     v: &Value,
-    folder: Option<Uuid>,
+    folder: Uuid,
     session: Option<Uuid>,
     stage: &mut FileStage,
     fetch_plan: &mut Option<FetchPlan>,
 ) -> Res<Value> {
     let (user, app, epoch) = scope;
     if cmd != "fileList" {
-        // Check both request replay and direct UUID lookups. Even an old
-        // protocol-4 edition of the same dream cannot enumerate these files.
+        // A retry and a direct lookup must target the same authorized folder.
         let (query, target) = if cmd == "fileBegin" {
             (
                 "SELECT f.object_id FROM attachment a LEFT JOIN cloud_folder f ON f.file_id=a.id WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.request_id=$3",
@@ -1232,7 +1175,7 @@ async fn scoped(
             )
         };
         if let Some(row) = t.query_opt(query, &[&user, &app, &target]).await?
-            && row.get::<_, Option<Uuid>>(0) != folder
+            && row.get::<_, Option<Uuid>>(0) != Some(folder)
         {
             return Err(MISSING);
         }
@@ -1266,13 +1209,19 @@ async fn scoped(
         return Ok(Value::Null);
     }
     if cmd == "fileList" {
-        let inherit = can_inherit(t, user, app).await?;
         let cursor = if v["after"].is_null() {
             Uuid::nil()
         } else {
             id(v, "after")?
         };
-        let rows=t.query("SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,'checksum',a.expected,'recordKey',a.record_key,'created',a.committed) FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3 AND (SELECT f.object_id FROM cloud_folder f WHERE f.file_id=a.id) IS NOT DISTINCT FROM $5::uuid AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id) AND (a.record_key IS NULL OR ($4 AND EXISTS(SELECT 1 FROM live_record_size l WHERE l.traveler_id=$1 AND l.dream_id=$2 AND l.k=a.record_key))) ORDER BY a.id LIMIT 100",&[&user,&app,&cursor,&inherit,&folder]).await?;
+        let rows = t.query(
+            "SELECT jsonb_build_object('id',a.id,'name',a.name,'kind',a.kind,'bytes',a.bytes,
+                     'checksum',a.expected,'created',a.committed)
+             FROM visible_attachment a WHERE a.traveler_id=$1 AND a.dream_id=$2 AND a.id>$3
+               AND (SELECT f.object_id FROM cloud_folder f WHERE f.file_id=a.id) IS NOT DISTINCT FROM $4::uuid
+               AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id)
+             ORDER BY a.id LIMIT 100", &[&user,&app,&cursor,&folder],
+        ).await?;
         return Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()));
     }
     let request = id(v, "request")?;
@@ -1291,11 +1240,12 @@ async fn scoped(
         return Ok(json!({"removed":true}));
     }
     if !grant(t, user, app, cap).await? {
-        file_consent::check(t, scope, request, folder, session, cmd, v).await?;
+        file_consent::check(t, scope, request, Some(folder), session, cmd, v).await?;
     }
     if cmd == "fileBegin" {
         let reply = begin(t, disk, user, app, v, epoch, stage).await?;
-        if let Some(object) = folder {
+        {
+            let object = folder;
             let file = id(&reply, "id")?;
             t.execute(
                 "INSERT INTO cloud_folder(file_id,object_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
@@ -1320,7 +1270,7 @@ async fn upload(
 ) -> Res<Value> {
     let request = id(v, "request")?;
     let file = id(v, "id")?;
-    let row=t.query_opt("SELECT id,bytes,kind,expected,epoch,committed IS NOT NULL,cancelled OR expires<=now(),record_key FROM attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3 AND request_id=$4 FOR UPDATE",&[&file,&user,&app,&request]).await?.ok_or(MISSING)?;
+    let row=t.query_opt("SELECT id,bytes,kind,expected,epoch,committed IS NOT NULL,cancelled OR expires<=now() FROM attachment WHERE id=$1 AND traveler_id=$2 AND dream_id=$3 AND request_id=$4 FOR UPDATE",&[&file,&user,&app,&request]).await?.ok_or(MISSING)?;
     if row.get::<_, i64>(4) != epoch {
         return Err(EXPIRED);
     }
@@ -1365,6 +1315,7 @@ async fn upload(
     Ok(json!({"received":part}))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_vault_file(
     t: &Transaction<'_>,
     disk: &Volume,
@@ -1372,12 +1323,14 @@ pub(super) async fn publish_vault_file(
     object: Uuid,
     file: Uuid,
     checksum: &str,
+    session: Option<Uuid>,
+    binding: &Value,
     stage: &mut FileStage,
 ) -> Res<()> {
     control::allowed(t, user, Some(app), "fileUpload").await?;
     let row = t
         .query_opt(
-            "SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key
+            "SELECT a.id,a.bytes,a.kind,a.expected,a.request_id,a.name
            FROM attachment a JOIN cloud_folder f ON f.file_id=a.id
           WHERE a.id=$1 AND a.traveler_id=$2 AND a.dream_id=$3 AND f.object_id=$4
             AND a.expected=$5 AND a.epoch=$6 AND a.kind='application/ciphertext'
@@ -1388,10 +1341,20 @@ pub(super) async fn publish_vault_file(
         )
         .await?
         .ok_or(MISSING)?;
-    // Standalone and clipboard transfers cannot authorize a different
-    // operation that publishes a sealed record and its key wrappers.
-    if !grant(t, user, app, "open").await? || !grant(t, user, app, "fileUpload").await? {
+    if !grant(t, user, app, "open").await? {
         return Err(DENY);
+    }
+    if !grant(t, user, app, "fileUpload").await? {
+        let descriptor = json!({
+            "name": row.get::<_,&str>(5),
+            "kind": row.get::<_,&str>(2),
+            "bytes": row.get::<_,i32>(1),
+            "checksum": checksum,
+            "vault": binding,
+        });
+        file_consent::consume_vault(
+            t, (user,app,epoch), object, session, row.get(4), &descriptor,
+        ).await?;
     }
     publish(t, disk, user, app, &row, stage).await?;
     Ok(())
@@ -1417,7 +1380,6 @@ impl PrivateFile<'_> {
         if cmd == "fileBegin" {
             if v["kind"] != "application/ciphertext"
                 || v["name"] != "sealed.bin"
-                || !v["recordKey"].is_null()
                 || !(43..=16777216).contains(&v["bytes"].as_i64().ok_or(BAD)?)
             {
                 return Err(BAD);
@@ -1452,7 +1414,7 @@ impl PrivateFile<'_> {
         stage: &mut FileStage,
     ) -> Res<()> {
         control::allowed(t, self.user, Some(self.app), "fileUpload").await?;
-        let row=t.query_opt("SELECT a.id,a.bytes,a.kind,a.expected,a.epoch,false,false,a.record_key FROM secure_media m JOIN attachment a ON a.id=m.file_id WHERE m.file_id=$1 AND m.sender=$2 AND m.room=$3 AND m.message IS NULL AND a.traveler_id=$4 AND a.dream_id=$5 AND a.epoch=$6 AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp() FOR UPDATE OF m,a",&[&file,&self.device,&self.room,&self.user,&self.app,&self.epoch]).await?.ok_or(MISSING)?;
+        let row=t.query_opt("SELECT a.id,a.bytes,a.kind,a.expected FROM secure_media m JOIN attachment a ON a.id=m.file_id WHERE m.file_id=$1 AND m.sender=$2 AND m.room=$3 AND m.message IS NULL AND a.traveler_id=$4 AND a.dream_id=$5 AND a.epoch=$6 AND NOT a.cancelled AND a.committed IS NULL AND a.expires>clock_timestamp() FOR UPDATE OF m,a",&[&file,&self.device,&self.room,&self.user,&self.app,&self.epoch]).await?.ok_or(MISSING)?;
         publish(t, self.disk, self.user, self.app, &row, stage).await?;
         t.execute(
             "UPDATE secure_media SET message=$2 WHERE file_id=$1",
@@ -1470,12 +1432,16 @@ impl PrivateFile<'_> {
         control::allowed(t, self.user, Some(self.app), "fileRead").await?;
         let file = id(v, "id")?;
         let msg = id(v, "message")?;
-        let row=t.query_opt("SELECT d.traveler_id FROM secure_media f JOIN secure_message m ON m.n=f.message
-      JOIN device_identity d ON d.id=m.sender AND d.state='trusted'
-      JOIN live_record_size l ON l.traveler_id=d.traveler_id AND l.dream_id=$3 AND l.k=m.ledger_key
-      WHERE f.file_id=$1 AND m.room=$2 AND m.n>$4 AND NOT m.retracted AND m.message_id=$5
-      AND (m.sender=$6 OR EXISTS(SELECT 1 FROM secure_envelope e WHERE e.channel=m.channel AND e.sender=m.sender AND e.recipient=$6))",
-      &[&file,&self.room,&self.app,&since,&msg,&self.device]).await?.ok_or(MISSING)?;
+        let row = t.query_opt(
+            "SELECT d.traveler_id FROM secure_media f
+             JOIN secure_message m ON m.n=f.message AND m.room=f.room AND m.sender=f.sender
+             JOIN device_identity d ON d.id=m.sender
+             JOIN secure_live_reader r ON r.n=m.n AND r.room=m.room
+             JOIN secure_room room ON room.id=m.room AND room.dream=$3 AND room.data_epoch=$8
+             WHERE f.file_id=$1 AND m.room=$2 AND m.n>$4 AND m.message_id=$5
+               AND r.device=$6 AND r.account=$7",
+            &[&file,&self.room,&self.app,&since,&msg,&self.device,&self.user,&self.epoch],
+        ).await?.ok_or(MISSING)?;
         plan_fetch(
             t,
             row.get(0),

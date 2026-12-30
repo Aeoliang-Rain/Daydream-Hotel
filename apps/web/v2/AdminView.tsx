@@ -1,10 +1,19 @@
-import { Button, Switch, Tab, TabList, makeStyles, tokens } from "@fluentui/react-components";
+import {
+  Button,
+  SearchBox,
+  Switch,
+  Tab,
+  TabList,
+  makeStyles,
+  tokens,
+} from "@fluentui/react-components";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   type Account,
   type Listing,
   type LoginMethod,
   type LoginPolicy as Policy,
+  catalogPageSize,
   client,
 } from "../../../platform/sdk/src/client";
 import type { Settings } from "../../../platform/sdk/src/policy";
@@ -311,6 +320,14 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
   const tabsId = useId();
   const tabs = useRef<HTMLDivElement>(null);
   const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [catalogText, setCatalogText] = useState("");
+  const [catalogPage, setCatalogPage] = useState<{ q: string; offset: number; next?: number }>({
+    q: "",
+    offset: 0,
+  });
+  const catalogScope = useRef(catalogPage);
+  const catalogRead = useRef(0);
+  const [catalogBusy, readingCatalog] = useState(false);
 
   useLayoutEffect(() => {
     const bar = tabs.current;
@@ -334,18 +351,26 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
     };
   }, [section, tabsId]);
 
-  const refreshCatalog = useCallback(async () => {
-    list(await api.catalog());
-    setCatalogLoaded(true);
+  const loadCatalog = useCallback(async (q: string, offset: number) => {
+    const request = ++catalogRead.current;
+    readingCatalog(true);
+    try {
+      const page = await api.catalogPage({ q, offset });
+      if (request !== catalogRead.current) return;
+      catalogScope.current = { q, offset, next: page.next };
+      setCatalogPage(catalogScope.current);
+      list(page.items);
+      setCatalogLoaded(true);
+    } finally {
+      if (request === catalogRead.current) readingCatalog(false);
+    }
   }, []);
+  const refreshCatalog = useCallback(() => {
+    const { q, offset } = catalogScope.current;
+    return loadCatalog(q, offset);
+  }, [loadCatalog]);
   const refreshStorage = useCallback(async () => {
-    const [catalogApps, storageRows] = await Promise.all([
-      api.catalog(),
-      rpc<{ traveler: string; dream: string; bytes: number }[]>("storage"),
-    ]);
-    list(catalogApps);
-    setCatalogLoaded(true);
-    report(storageRows);
+    report(await rpc<{ traveler: string; dream: string; bytes: number }[]>("storage"));
     setStorageLoaded(true);
   }, []);
 
@@ -390,7 +415,41 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
               aria-labelledby="featured-dreams-title"
             >
               <h2 id="featured-dreams-title">精选梦境</h2>
-              {catalogLoaded && !apps.length && (
+              <form
+                aria-label="筛选已上架梦境"
+                className="row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  run(() => loadCatalog(catalogText.trim(), 0));
+                }}
+              >
+                <SearchBox
+                  aria-label="搜索已上架梦境"
+                  placeholder="名称、标识或类型"
+                  maxLength={256}
+                  value={catalogText}
+                  onChange={(_, data) => setCatalogText(data.value)}
+                />
+                <Button type="submit" disabled={catalogBusy}>
+                  搜索
+                </Button>
+                {catalogPage.q && (
+                  <Button
+                    type="button"
+                    disabled={catalogBusy}
+                    onClick={() => {
+                      setCatalogText("");
+                      run(() => loadCatalog("", 0));
+                    }}
+                  >
+                    显示全部
+                  </Button>
+                )}
+              </form>
+              {catalogLoaded && !apps.length && (catalogPage.q || catalogPage.offset > 0) && (
+                <output>此页没有匹配的梦境。</output>
+              )}
+              {catalogLoaded && !apps.length && !catalogPage.q && !catalogPage.offset && (
                 <>
                   <p>
                     暂无已上架的梦境。先核对登录与构建设置，再请造梦者在造梦空间提交首个梦境、发布条款并上架。
@@ -403,8 +462,8 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
               )}
               {apps.length > 0 && (
                 <p>
-                  已上架 {apps.length} 个梦境，其中 {apps.filter((app) => app.recommended).length}{" "}
-                  个已精选。打开开关即可在大厅推荐。
+                  本页已上架 {apps.length} 个梦境，其中{" "}
+                  {apps.filter((app) => app.recommended).length} 个已精选。打开开关即可在大厅推荐。
                 </p>
               )}
               {apps.map((x) => (
@@ -412,6 +471,7 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
                   className="adminSwitch"
                   key={x.id}
                   checked={x.recommended}
+                  disabled={catalogBusy}
                   label={x.title}
                   onChange={(event, v) => {
                     if (!allow(event)) return;
@@ -422,6 +482,30 @@ export function AdminView({ run, account }: { run: Run; account: Account }) {
                   }}
                 />
               ))}
+              {(catalogPage.offset > 0 || catalogPage.next !== undefined) && (
+                <div className="row">
+                  <Button
+                    disabled={catalogBusy || !catalogPage.offset}
+                    onClick={() =>
+                      run(() =>
+                        loadCatalog(
+                          catalogPage.q,
+                          Math.max(0, catalogPage.offset - catalogPageSize),
+                        ),
+                      )
+                    }
+                  >
+                    上一页
+                  </Button>
+                  <output>第 {Math.floor(catalogPage.offset / catalogPageSize) + 1} 页</output>
+                  <Button
+                    disabled={catalogBusy || catalogPage.next === undefined}
+                    onClick={() => run(() => loadCatalog(catalogPage.q, catalogPage.next!))}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              )}
             </section>
             <section
               className={styles.card}

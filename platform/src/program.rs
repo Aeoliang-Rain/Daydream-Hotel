@@ -80,6 +80,8 @@ struct Layer {
     label: Option<String>,
     #[serde(default)]
     services: Vec<Value>,
+    #[serde(default)]
+    intents: Vec<Value>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -136,6 +138,8 @@ fn concrete(text: &str) -> bool {
             | "用户信息"
             | "私人数据"
             | "用于优化体验"
+            | "提高用户体验" | "优化用户体验" | "业务需要" | "功能需要" | "提供服务" | "用于测试"
+            | "improveuserexperience" | "providebetterservice"
             | "优化体验"
             | "personaldata"
             | "private"
@@ -208,14 +212,13 @@ impl Resource {
         }
         if let Some(v) = &self.schema {
             require(self.kind == "database" && self.location == "cloud" && !self.encrypted)?;
-            records::validate(v, self.classification == "private")?;
+            records::validate(v)?;
         }
         if let Some(p) = &self.privacy
             && (p.revision == 0
                 || p.contents.is_empty()
                 || p.contents.len() > 16
-                || !label(&p.purpose, 240)
-                || p.purpose.chars().count() < 3
+                || !concrete(&p.purpose) || p.purpose == self.label || p.purpose == self.id
                 || p.contents.iter().collect::<BTreeSet<_>>().len() != p.contents.len()
                 || p.contents
                     .iter()
@@ -234,14 +237,26 @@ struct WindowRule {
     device: String,
     windows: Vec<String>,
     preferred: Option<String>,
+    backend: Option<String>,
+    input_any: Option<Vec<String>>,
+    orientation: Option<Vec<String>>,
+    min_width: Option<u32>,
+    min_height: Option<u32>,
+    preferred_width: Option<u32>,
+    preferred_height: Option<u32>,
+    required: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Requirements {
     #[serde(default)]
     window_rules: Vec<WindowRule>,
+    #[serde(default)]
+    only_declared_hosts: bool,
     offline: Option<String>,
     local_state: Option<String>,
+    #[serde(default)]
+    temporary_state: bool,
     platforms: Vec<String>,
     devices: Vec<String>,
     windows: Vec<String>,
@@ -259,11 +274,29 @@ struct Requirements {
 impl Requirements {
     fn check(&self) -> Res<()> {
         let mut seen = BTreeSet::new();
+        require(self.window_rules.len() <= 12
+            && (!self.only_declared_hosts || !self.window_rules.is_empty()))?;
         for rule in &self.window_rules {
+            let width = rule.preferred_width.unwrap_or(self.preferred_width);
+            let height = rule.preferred_height.unwrap_or(self.preferred_height);
             require(
                 self.platforms.contains(&rule.platform)
                     && self.devices.contains(&rule.device)
-                    && seen.insert((&rule.platform, &rule.device))
+                    && seen.insert((&rule.platform, &rule.device, &rule.backend))
+                    && rule.backend.as_deref().is_none_or(|kind|
+                        rule.platform == "web" && matches!(kind, "browser" | "remote"))
+                    && rule.input_any.as_ref().is_none_or(|inputs|
+                        !inputs.is_empty() && unique(inputs, 3)
+                        && inputs.iter().all(|x| self.input_any.contains(x)))
+                    && rule.orientation.as_ref().is_none_or(|axes|
+                        !axes.is_empty() && unique(axes, 2)
+                        && axes.iter().all(|x| self.orientation.contains(x)))
+                    && (1..=width).contains(&rule.min_width.unwrap_or(self.min_width))
+                    && (1..=height).contains(&rule.min_height.unwrap_or(self.min_height))
+                    && width <= 16384 && height <= 16384
+                    && rule.required.as_ref().is_none_or(|caps|
+                        unique(caps, 128) && caps.iter().all(|cap|
+                            self.required.contains(cap) || self.optional.contains(cap)))
                     && options(&rule.windows, &["fullscreen", "split", "window"])
                     && rule.windows.iter().all(|w| {
                         self.windows.contains(w)
@@ -331,9 +364,9 @@ impl Package {
     fn validate(&self, build_input: bool) -> Res<()> {
         require(
             self.format == FORMAT
-                && self.sdk == 5
-                && self.protocol_version == 5
-                && self.manifest_version == 1
+                && self.sdk == crate::PROTOCOL
+                && self.protocol_version == crate::PROTOCOL
+                && self.manifest_version == crate::PROGRAM_MANIFEST as u32
                 && self.version.len() <= 48
                 && semver::Version::parse(&self.version).is_ok()
                 && self.sdk_version.len() <= 128
@@ -352,6 +385,12 @@ impl Package {
                     None => count("frontend") == 0,
                 },
         )?;
+        if self.requirements.temporary_state {
+            let id = self.requirements.local_state.as_deref().ok_or(MISSING)?;
+            require(self.requirements.offline.as_deref()==Some("online") &&
+                self.resources.iter().filter(|r|r.location=="local").all(|r|
+                    r.id == id && r.classification=="ordinary" && !r.encrypted))?;
+        }
         if let Some(name) = &self.requirements.local_state {
             require(
                 count("local") == 1
@@ -373,6 +412,7 @@ impl Package {
                         && layer.secure.iter().any(|s| matches!(s.as_str(), "read" | "send"))
                         && (!layer.secure.iter().any(|s| s=="members") || layer.secure.iter().any(|s| s=="send"))))
                     && layer.services.len() <= 64
+                    && layer.intents.len() <= 64 && (layer.intents.is_empty() || layer.role == "local" && layer.kind != "js")
                     && layer.label.as_deref().is_none_or(|s| label(s, 96))
                     && layer.interface > 0
                     && layer.version.len() <= 48
@@ -447,7 +487,7 @@ impl Package {
                             l.role=="frontend" && self.default_frontend.as_ref()==Some(&a.layer) &&
                             (a.audience==["dream"] || pages) && a.risk=="low" && a.side_effect=="none" &&
                             l.allow.is_empty() && l.secure.is_empty() && l.imports.is_empty() && l.requires.is_empty() &&
-                            self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.members.is_empty() && self.resources.is_empty()
+                            self.connections.is_empty() && self.notifications.is_empty() && self.location.is_empty() && self.capture.is_empty() && self.clipboard.is_empty() && self.members.is_empty() && (a.audience==["dream"] || self.resources.is_empty())
                         } else {l.role!="frontend"})
                     && options(&a.audience, &["ui", "ai", "dream", "local"])
                     && matches!(
@@ -514,50 +554,10 @@ impl Package {
         Ok(())
     }
 }
-// A local forwarding policy is not a compute endpoint. Its only variable
-// part is a pair of short ASCII name lists. Never run guest JS in a signer.
+// Validate the fixed JS constructor and signed rule data without running any
+// guest code in the signing worker.
 pub(crate) fn is_local_policy(manifest: &Value, id: &str, layer: &Value) -> bool {
-    const TEMPLATE: &str = include_str!("../sdk/bin/local-policy.js.in");
-    let Some(source) = layer["body"]
-        .as_str()
-        .and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-    else {
-        return false;
-    };
-    let canonical = TEMPLATE.replace("\r\n", "\n");
-    let Some((start, end)) = canonical.trim().split_once("__POLICY__") else {
-        return false;
-    };
-    let Some(data) = source.strip_prefix(start).and_then(|s| s.strip_suffix(end)) else {
-        return false;
-    };
-    let Ok(lists) = serde_json::from_str::<[Vec<String>; 2]>(data) else {
-        return false;
-    };
-    let [operations, resources] = &lists;
-    layer["role"] == "local"
-        && layer["kind"] == "js"
-        && layer["interface"] == 1
-        && layer["services"].as_array().is_none_or(Vec::is_empty)
-        && !operations.is_empty()
-        && unique(operations, 64)
-        && unique(resources, 64)
-        && operations.iter().any(|s| s == "records.request") == !resources.is_empty()
-        && resources.iter().all(|name| {
-            manifest["resources"]
-                .as_array()
-                .is_some_and(|rs| rs.iter().any(|item| item["id"] == name.as_str()))
-        })
-        && manifest["actions"]
-            .as_array()
-            .is_some_and(|xs| xs.iter().all(|a| a["layer"] != id))
-        && manifest["layers"].as_object().is_some_and(|layers| {
-            layers
-                .values()
-                .any(|l| l["role"] == "frontend" && l["requires"][id] == 1)
-        })
-        && serde_json::to_string(&lists).is_ok_and(|expected| expected == data)
+    crate::device_runtime::business::policy(manifest, id, layer).is_ok()
 }
 
 pub(crate) fn resource_security(resource: &Value) -> Value {
@@ -628,6 +628,9 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
     // Do not let a null field silently select unprotected storage.
     let wire: Value=serde_json::from_slice(bytes).map_err(|_|MISSING)?;
     require(!wire["resources"].as_array().is_some_and(|rows|rows.iter().any(|r|r.get("verification")==Some(&Value::Null)||r.get("encryption")==Some(&Value::Null))))?;
+    require(!wire["requirements"]["windowRules"].as_array().is_some_and(|rules|
+        rules.iter().any(|rule| rule.as_object().is_none_or(|fields|
+            fields.values().any(Value::is_null)))))?;
     let data = wire;
     require(serde_json::to_vec(&data).is_ok_and(|v| v.len() <= MAX))?;
     if build_input {
@@ -661,20 +664,18 @@ pub(crate) fn parse(bytes: &[u8], build_input: bool) -> Res<Value> {
 // function code on the hotel. The device can recompute this digest from
 // the public descriptors and rehash every body it actually receives.
 pub(crate) fn package_digest(m: &Value) -> Res<String> {
+    require(m["format"] == FORMAT)?;
     let mut meta = m.clone();
-    if m["format"] == FORMAT {
-        for layer in meta["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
-            layer.as_object_mut().ok_or(MISSING)?.remove("body");
-        }
+    for layer in meta["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
+        layer.as_object_mut().ok_or(MISSING)?.remove("body");
     }
     Ok(digest(&serde_json::to_vec(&meta).map_err(|_| MISSING)?))
 }
 pub(crate) fn for_client(mut m: Value) -> Res<Value> {
-    if m["format"] == FORMAT {
-        for layer in m["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
-            if layer["role"] == "cloud" {
-                layer.as_object_mut().ok_or(MISSING)?.remove("body");
-            }
+    require(m["format"] == FORMAT)?;
+    for layer in m["layers"].as_object_mut().ok_or(MISSING)?.values_mut() {
+        if layer["role"] == "cloud" {
+            layer.as_object_mut().ok_or(MISSING)?.remove("body");
         }
     }
     Ok(m)
@@ -684,9 +685,9 @@ pub(crate) fn for_client(mut m: Value) -> Res<Value> {
 mod tests {
     use super::*;
     fn example() -> Value {
-        let m = compile(include_bytes!("../examples/manual/dream.json")).unwrap();
+        let m = compile(include_bytes!("../fixtures/programs/manual/dream.json")).unwrap();
         let report: Value =
-            serde_json::from_str(include_str!("../examples/manual/dream.lock.json")).unwrap();
+            serde_json::from_str(include_str!("../fixtures/programs/manual/dream.lock.json")).unwrap();
         assert_eq!(package_digest(&m).unwrap(), report["packageManifestDigest"]);
         m
     }
@@ -696,7 +697,7 @@ mod tests {
     #[test]
     fn agent_pages_have_no_effects_or_frontend_link_to_the_local_computation() {
         let mut m = example();
-        let radio = compile(include_bytes!("../examples/radio/dream.json")).unwrap();
+        let radio = compile(include_bytes!("../fixtures/programs/radio/dream.json")).unwrap();
         m["layers"]["player"] = radio["layers"]["player"].clone();
         m["actions"] = json!([{
             "layer": "main", "permission": "navigate", "audience": ["ai"],
@@ -718,15 +719,15 @@ mod tests {
     }
     #[test]
     fn service_rules_are_checked_before_signing() {
-        let mut m = compile(include_bytes!("../examples/compass/dream.json")).unwrap();
+        let mut m = compile(include_bytes!("../fixtures/programs/compass/dream.json")).unwrap();
         let services=&mut m["layers"]["compass"]["services"];
         services[0]["operation"]=json!("admin.configure");
         assert_eq!(check(&m).unwrap_err().1,"INVALID_MODULE_ACCESS");
     }
     #[test]
     fn independent_local_modules_are_signed_and_never_share_an_implicit_journal() {
-        let mut m = compile(include_bytes!("../examples/notes/dream.json")).unwrap();
-        let pulse = compile(include_bytes!("../examples/pulse/dream.json")).unwrap();
+        let mut m = compile(include_bytes!("../fixtures/programs/notes/dream.json")).unwrap();
+        let pulse = compile(include_bytes!("../fixtures/programs/pulse/dream.json")).unwrap();
         m["layers"]["meter"] = pulse["layers"]["meter"].clone();
         m["layers"]["main"]["requires"]["meter"] = json!(1);
         m["layers"]["main"]["allow"].as_array_mut().unwrap().push(json!("meter.packet"));
@@ -745,7 +746,7 @@ mod tests {
     }
     #[test]
     fn owner_storage_project_requires_local_backend() {
-        let mut package = compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
+        let mut package = compile(include_bytes!("../fixtures/programs/keepsake/dream.json")).unwrap();
         assert_eq!(features(&package), vec!["localCompute", "localState"]);
         package["layers"].as_object_mut().unwrap().remove("bridge");
         package["layers"]["main"]["requires"] = json!({});
@@ -771,6 +772,31 @@ mod tests {
         m["requirements"]["windows"] = json!(["fullscreen"]);
         assert!(check(&m).is_err());
     }
+    #[test]
+    fn host_requirements_are_strict_and_bound_to_the_declared_capabilities() {
+        let mut m = compile(include_bytes!("../fixtures/programs/radio/dream.json")).unwrap();
+        m["requirements"]["optional"] = json!(["fileRead"]);
+        m["requirements"]["onlyDeclaredHosts"] = json!(true);
+        assert!(check(&m).is_err());
+        let phone = json!({"platform":"android","device":"phone","windows":["fullscreen"],
+            "inputAny":["touch"],"orientation":["portrait"],"required":[]});
+        let desk = json!({"platform":"windows","device":"desktop","windows":["fullscreen","split"],
+            "preferred":"split","inputAny":["pointer"],"minWidth":480,"preferredWidth":860,
+            "required":["fileRead"]});
+        m["requirements"]["windowRules"] = json!([phone,desk]);
+        check(&m).unwrap();
+        for (key, bad) in [
+            ("minWidth", json!(861)), ("minWidth", json!(null)),
+            ("backend", json!("browser")), ("preferred", json!("window")),
+            ("inputAny", json!([])), ("orientation", json!(["wide"])),
+            ("required", json!(["other"])), ("required", json!(["fileRead","fileRead"])),
+        ] {
+            let mut invalid = m.clone();
+            invalid["requirements"]["windowRules"][1][key] = bad;
+            assert!(check(&invalid).is_err());
+        }
+    }
+
     #[test]
     fn verified_bytes_and_layer_boundary() {
         let mut m = example();
@@ -900,7 +926,7 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_wasm_structure_imports_start_and_excess_memory_before_signing() {
-        let base = compile(include_bytes!("../examples/radio/dream.json")).unwrap();
+        let base = compile(include_bytes!("../fixtures/programs/radio/dream.json")).unwrap();
         let mut over_mem = base.clone();
         over_mem["requirements"]["memoryMiB"] = json!(17);
         assert!(check(&over_mem).is_err());

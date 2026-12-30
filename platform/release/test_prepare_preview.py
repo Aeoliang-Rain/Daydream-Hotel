@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 TOOL = HERE / "prepare_preview.py"
 SERVER_NAME = "Daydream-Server-0.3.1-preview-linux-x64.tar.gz"
 SDK_NAME = "Daydream-SDK-0.5.1.zip"
+TEMPLATES = "daydream-templates-0.1.0.zip"
 MANIFEST = "SHA256SUMS"
 COMMIT = "ab" * 32
 LEGAL = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
@@ -27,10 +28,11 @@ SERVER = (
     "studio-web-0.3.1-preview-candidate.tar.gz",
     "admin-web-0.3.1-preview-candidate.tar.gz",
 )
+RUST_NODE = "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz"
 SDK = (
     "daydream-sdk-0.5.1.tgz",
     "daydream-guest-0.5.1.zip",
-    "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz",
+    RUST_NODE,
     "daydream-studio-rust-windows-x64-0.5.1.zip",
 )
 CLIENTS = {
@@ -61,6 +63,14 @@ def candidate(name, commit=COMMIT, channel="development"):
         fields = (f"commit={commit}", "version=0.3.1", "status=candidate")
         if name == SERVER[0]:
             fields = (*fields, f"channel={channel}")
+    return build_archive(fields)
+
+
+def rust_node(commit=COMMIT, version="0.5.1", status="candidate"):
+    return build_archive((f"commit={commit}", f"version={version}", f"status={status}"))
+
+
+def build_archive(fields):
     data = ("\n".join(fields) + "\n").encode("ascii")
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
@@ -78,9 +88,10 @@ class PreparePreviewTests(unittest.TestCase):
         self.source = self.root / "signed-source"
         self.source.mkdir()
         self.output = self.root / "prepared"
-        names = (*CLIENTS, *SERVER, *SDK, *LEGAL, RELEASE_README)
+        names = (*CLIENTS, *SERVER, *SDK, *LEGAL, TEMPLATES, RELEASE_README)
         self.inputs = {name: ("fixture for " + name + "\n").encode("ascii") for name in names}
         self.inputs.update({name: candidate(name) for name in SERVER})
+        self.inputs[RUST_NODE] = rust_node()
         for name, payload in self.inputs.items():
             (self.source / name).write_bytes(payload)
         self.pin = self.write_manifest(self.inputs, prefix="./")
@@ -111,6 +122,7 @@ class PreparePreviewTests(unittest.TestCase):
         result = self.call(pin)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertFalse(self.output.exists(), "failed verification left an output directory")
+        return result
 
     def verify_inner(self, files, expected_payloads):
         self.assertEqual(set(files), {*expected_payloads, *LEGAL, "README.md", MANIFEST})
@@ -127,10 +139,12 @@ class PreparePreviewTests(unittest.TestCase):
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["version"], "0.3.1-preview")
         self.assertEqual(receipt["sdk"], "0.5.1")
-        self.assertEqual(receipt["attachments"], 11)
+        self.assertEqual(receipt["attachments"], 12)
+        self.assertEqual(receipt["templates"], "0.1.0")
 
         output = {path.name: path.read_bytes() for path in self.output.iterdir()}
-        self.assertEqual(set(output), {*CLIENTS.values(), SERVER_NAME, SDK_NAME, MANIFEST})
+        self.assertEqual(set(output), {*CLIENTS.values(), SERVER_NAME, SDK_NAME, "Daydream-Templates-0.1.0.zip", MANIFEST})
+        self.assertEqual(output["Daydream-Templates-0.1.0.zip"], self.inputs[TEMPLATES])
         self.assertEqual(output[MANIFEST], checksum_text({name: payload for name, payload in output.items()
                                                          if name != MANIFEST}))
         self.assertEqual(receipt["sha256sums"], sha(output[MANIFEST]))
@@ -191,6 +205,21 @@ class PreparePreviewTests(unittest.TestCase):
         payload = candidate(name, commit="cd" * 32)
         (self.source / name).write_bytes(payload)
         self.rejected(self.write_manifest({**self.inputs, name: payload}))
+
+    def reject_rust_node(self, payload):
+        (self.source / RUST_NODE).write_bytes(payload)
+        pin = self.write_manifest({**self.inputs, RUST_NODE: payload})
+        result = self.rejected(pin)
+        self.assertIn("wrong Rust node identity", result.stderr)
+
+    def test_rust_node_from_another_commit_is_rejected(self):
+        self.reject_rust_node(rust_node(commit="cd" * 32))
+
+    def test_rust_node_with_software_instead_of_sdk_version_is_rejected(self):
+        self.reject_rust_node(rust_node(version="0.3.1"))
+
+    def test_rust_node_with_non_candidate_status_is_rejected(self):
+        self.reject_rust_node(rust_node(status="stable"))
 
     def test_link_cannot_stand_in_for_a_build_marker(self):
         name = SERVER[2]

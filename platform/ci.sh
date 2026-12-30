@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Invoked only after the existing compatibility suite, against its disposable database.
+# Build the platform against a disposable PostgreSQL database at the verified commit.
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}" "${TEST_DATABASE_URL:?}"
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
@@ -16,10 +16,14 @@ pnpm exec tsc -p platform/sdk
 node --test platform/sdk/test.mjs platform/sdk/program.test.mjs platform/sdk/agent.test.mjs
 bash platform/device/build.sh
 pnpm exec tsc -p apps/web/v2
+pnpm test:web
+node platform/check-identity-tools.mjs
+node platform/check-identity-connections.mjs
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
 sdk="$RUNNER_TEMP/project-sdk"
 mkdir -p "$sdk"
 npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.5.1.tgz"
+python3 -I -B platform/templates/package.py --out "$out" --cli "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 python3 platform/guest-kit.py "$out/daydream-guest-0.5.1.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 for product in traveler studio admin; do
   for version in 0.3.1 0.3.1-preview; do
@@ -66,6 +70,7 @@ for channel in development stable; do
   node verify.mjs "$dir"
   node check-tunnel.mjs "$dir"
   node check-identity.mjs "$dir"
+  node check-identity-flows.mjs "$dir"
   node transfer/check-prefix.mjs "$dir"
   node check-forge.mjs "$dir"
   if [[ "$channel" == development ]]; then
@@ -84,6 +89,7 @@ for channel in development stable; do
     (
       export TRANSFER_TEST_URL="${TEST_DATABASE_URL%/daydream_test}/postgres"
       export TRANSFER_TEST_DISPOSABLE=isolated
+      export TEST_CREATOR_RUNTIME=1
       if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
         bash check-build-isolation.sh "$dir"
       else
@@ -96,9 +102,8 @@ for channel in development stable; do
       TRANSFER_STUDIO_DATA=0 TRANSFER_STORAGE=source-s3 node transfer/check-recovery.mjs "$dir/hotel"
     )
   fi
-  cp ../LICENSE release.json README.md identity.md forgejo.md versions.md storage.md native-tunnel.conf "$dir/"
-  cp transfer/README.md "$dir/transfer.md"
-  cp functions.md records.md "$dir/"
+  cp ../LICENSE release.json native-tunnel.conf "$dir/"
+  python3 -I -B package-runtime-docs.py "$dir"
   cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
   cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
   cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"
@@ -107,8 +112,8 @@ for channel in development stable; do
 done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
-cp ../LICENSE transfer/deploy/{release.py,routes.py,README.md,hotel.env.example,daydream-hotel.service,routes.disabled.json,routes.example.json} "$deploy/"
-cp builder-role.sql builder.md daydream-compiler.socket daydream-builder.service "$deploy/"
+cp ../LICENSE transfer/deploy/{release.py,routes.py,entry.py,entry.example.json,README.md,hotel.env.example,daydream-hotel.service,routes.disabled.json,routes.example.json} "$deploy/"
+cp builder-role.sql builder.md forge-site.conf daydream-compiler.socket daydream-builder.service "$deploy/"
 # systemd requires @ in the installed template. Repository paths exclude it.
 install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"
 printf 'commit=%s\nversion=0.3.1\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"

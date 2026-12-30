@@ -1,9 +1,0 @@
-{
-  "operations": [
-    "records.request",
-    "journey.advance"
-  ],
-  "resources": [
-    "itinerary"
-  ]
-}

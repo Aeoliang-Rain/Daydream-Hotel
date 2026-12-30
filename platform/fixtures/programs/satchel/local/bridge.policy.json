@@ -1,0 +1,440 @@
+{
+  "routes": [
+    {
+      "intent": "bag.draft.get",
+      "operation": "records.request",
+      "input": {
+        "resource": "draft",
+        "operation": {
+          "kind": "get",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.draft.put",
+      "operation": "records.request",
+      "input": {
+        "resource": "draft",
+        "operation": {
+          "kind": "put",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "value": {
+            "text": {
+              "$": "text"
+            }
+          },
+          "parent": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.draft.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "draft",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.notes.get",
+      "operation": "records.request",
+      "input": {
+        "resource": "notes",
+        "operation": {
+          "kind": "get",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.notes.put",
+      "operation": "records.request",
+      "input": {
+        "resource": "notes",
+        "operation": {
+          "kind": "put",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "value": {
+            "text": {
+              "$": "text"
+            }
+          },
+          "parent": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.notes.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "notes",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.notes.share",
+      "operation": "records.request",
+      "input": {
+        "resource": "notes",
+        "operation": {
+          "kind": "share",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privateNotes.get",
+      "operation": "records.request",
+      "input": {
+        "resource": "privateNotes",
+        "operation": {
+          "kind": "get",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privateNotes.put",
+      "operation": "records.request",
+      "input": {
+        "resource": "privateNotes",
+        "operation": {
+          "kind": "put",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "value": {
+            "text": {
+              "$": "text"
+            }
+          },
+          "parent": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privateNotes.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "privateNotes",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privateNotes.share",
+      "operation": "records.request",
+      "input": {
+        "resource": "privateNotes",
+        "operation": {
+          "kind": "share",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.localDraw.preview",
+      "operation": "records.request",
+      "input": {
+        "resource": "localDraw",
+        "operation": {
+          "kind": "preview",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.localDraw.pick",
+      "operation": "records.request",
+      "input": {
+        "resource": "localDraw",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.localDraw.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "localDraw",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.media.preview",
+      "operation": "records.request",
+      "input": {
+        "resource": "media",
+        "operation": {
+          "kind": "preview",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.media.pick",
+      "operation": "records.request",
+      "input": {
+        "resource": "media",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.media.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "media",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.media.share",
+      "operation": "records.request",
+      "input": {
+        "resource": "media",
+        "operation": {
+          "kind": "share",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePhotos.preview",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePhotos",
+        "operation": {
+          "kind": "preview",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePhotos.pick",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePhotos",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePhotos.remove",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePhotos",
+        "operation": {
+          "kind": "remove",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePhotos.share",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePhotos",
+        "operation": {
+          "kind": "share",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+          "revision": {
+            "$": "revision"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePlain.syncPull",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePlain",
+        "operation": {
+          "kind": "syncPull"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePlain.syncCachedRead",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePlain",
+        "operation": {
+          "kind": "syncCachedRead",
+          "authorize": {
+            "$": "authorize"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePlain.commit",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePlain",
+        "operation": {
+          "kind": "commit",
+          "actions": [
+            {
+              "kind": "kvSet",
+              "key": "b9ac75d3-8bb8-4637-b814-84b62f53aa01",
+              "value": {
+                "text": {
+                  "$": "text"
+                }
+              },
+              "overwrite": true
+            }
+          ]
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePlainFolder.syncPull",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePlainFolder",
+        "operation": {
+          "kind": "syncPull"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePlainFolder.syncCachedRead",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePlainFolder",
+        "operation": {
+          "kind": "syncCachedRead",
+          "authorize": {
+            "$": "authorize"
+          }
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.localDraw.pickNew",
+      "operation": "records.request",
+      "input": {
+        "resource": "localDraw",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.media.pickNew",
+      "operation": "records.request",
+      "input": {
+        "resource": "media",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "bag.privatePhotos.pickNew",
+      "operation": "records.request",
+      "input": {
+        "resource": "privatePhotos",
+        "operation": {
+          "kind": "pick",
+          "object": "b9ac75d3-8bb8-4637-b814-84b62f53aa01"
+        }
+      },
+      "display": "all"
+    }
+  ]
+}

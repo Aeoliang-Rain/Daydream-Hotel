@@ -165,11 +165,12 @@ async fn main() {
     } else {
         match command.as_str() {
             "keygen" => new_keys(&path),
+            "prepare" => database::prepare(&path).await,
             "serve" => gateway::serve(path).await,
             "issue" => issue::issue(&path).await,
             "backup" | "verify" | "restore" | "witness" => service::execute(&command, &path).await,
             _ => Err(
-                "USAGE: hotel-transfer keygen|issue|backup|verify|witness|restore|serve ABSOLUTE_PATH",
+                "USAGE: hotel-transfer keygen|prepare|issue|backup|verify|witness|restore|serve ABSOLUTE_PATH",
             ),
         }
     };

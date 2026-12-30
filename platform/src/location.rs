@@ -91,13 +91,10 @@ pub(crate) async fn check(
     };
     control::allowed(t, uid, Some(app), mode).await?;
     control::allowed(t, uid, Some(app), precision).await?;
-    let revision: i64 = t
-        .query_one("SELECT policy_revision FROM hotel_instance", &[])
-        .await?
-        .get(0);
     let interval = control::runtime(t, uid, app)
         .await?
         .location_interval_ms
         .unwrap_or(1000);
-    Ok(json!({"allowed":true,"revision":revision.to_string(),"locationIntervalMs":interval}))
+    let revision = control::device_revision(t, uid, app, &[mode, precision], interval).await?;
+    Ok(json!({"allowed":true,"revision":revision,"locationIntervalMs":interval}))
 }

@@ -1,5 +1,6 @@
-//! Native device identity belongs to the host, not the transient WebView origin.
+//! The hotel local backend retains device custody across WebView instances.
 use super::*;
+mod transient;
 use daydream_device::{
     DeviceVault,
     password_wrap::{PasswordWrapScope, UnlockGuard},
@@ -9,7 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex as StdMutex, OnceLock},
+    sync::Mutex as StdMutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -30,14 +31,7 @@ fn allows_cached_custody_verification(op: &str) -> bool {
     matches!(
         op,
         "status"
-            | "issue"
-            | "prepare"
-            | "delivery"
-            | "settle"
-            | "reopen"
-            | "mlsGenerateKeyPackage"
             | "mlsGenerateKeyPackages"
-            | "mlsRecoverScope"
             | "mlsCreateGroup"
             | "mlsPrepareAddMember"
             | "mlsPrepareRemoveMember"
@@ -48,6 +42,14 @@ fn allows_cached_custody_verification(op: &str) -> bool {
             | "mlsProcessCommit"
             | "mlsEncryptApplication"
             | "mlsDecryptApplication"
+            | "mlsPrepareDelivery"
+            | "mlsPendingMembership"
+            | "mlsQueueDelivery"
+            | "mlsListPendingDeliveries"
+            | "mlsDiscardDelivery"
+            | "mlsPendingDelivery"
+            | "mlsSettleDelivery"
+            | "mlsOpenDelivery"
             | "mlsExportSecret"
             | "mlsGroupSummary"
             | "mlsLeaveLocal"
@@ -65,16 +67,18 @@ struct CachedVaultEntry {
 #[derive(Default)]
 pub(super) struct VaultSessionCache {
     entry: Option<CachedVaultEntry>,
+    temporary: Option<transient::Device>,
 }
 
 impl VaultSessionCache {
     pub(super) fn clear(&mut self) {
         self.entry = None;
+        self.temporary = None;
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.entry.is_none()
+        self.entry.is_none() && self.temporary.is_none()
     }
 
     fn take_if_fresh(&mut self, label: &str, file_len: u64, modified: Option<SystemTime>) -> Option<DeviceVault> {
@@ -129,32 +133,6 @@ fn display_dream_id(dream_id: &str) -> &str {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HostPasswordScope {
-    instance_id: String,
-    user_id: String,
-    dream_id: String,
-    resource_id: String,
-    key_version: u32,
-    #[serde(default)]
-    location: Option<String>,
-}
-
-fn device_supports_scope_location() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        serde_json::from_value::<PasswordWrapScope>(json!({
-            "instanceId": "inst",
-            "userId": "user",
-            "dreamId": "dream",
-            "resourceId": "res",
-            "keyVersion": 1,
-            "location": "local"
-        }))
-        .is_ok()
-    })
-}
 #[cfg(windows)]
 mod dpapi;
 #[cfg(target_os = "android")]
@@ -496,9 +474,6 @@ where
         return Err(CustodyError::Unavailable);
     }
     let args = &v["args"];
-    let text = |name: &str| args[name].as_str().ok_or(());
-    let ctx = || args["context"].to_string();
-    let now = i64::try_from(now_unix).map_err(|_| CustodyError::Unavailable)?;
     fn parse(wire: Result<String, daydream_device::Error>) -> Safe<Value> {
         serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())
     }
@@ -523,23 +498,23 @@ where
             return res;
         }
         if op == "passwordWrapKey" {
-            let (_, vault_scope_json, _) = parse_validated_password_scope(args, instance, user)?;
+            let (_, scope_json) = parse_validated_password_scope(args, instance, user)?;
             let mut password = secret_bytes(args, "password", "passwordB64", 1, 1024, false)?;
             let mut data_key = secret_bytes(args, "dataKey", "dataKeyB64", 32, 32, false)?;
             let wrapped = parse(vault.password_wrap_key(
                 std::mem::take(&mut *password),
                 std::mem::take(&mut *data_key),
-                &vault_scope_json,
+                &scope_json,
             ));
             cache_store(cache, vault, disk_meta);
             return Ok(wrapped?);
         }
         if is_read_only_mls_or_password_op(op) {
-            let pending = perform_mls_or_password(&mut vault, op, args);
+            let pending = perform_mls_or_password(&mut vault, op, args, managed_room(v));
             cache_store(cache, vault, disk_meta);
             return Ok(pending?.into_value()?);
         }
-        let pending = perform_mls_or_password(&mut vault, op, args)?;
+        let pending = perform_mls_or_password(&mut vault, op, args, managed_room(v))?;
         // Persist the updated MLS/vault state atomically before releasing any output or secret.
         create_with(&path, label, &vault, &seal)?;
         disk_meta = fs::metadata(&path)
@@ -548,89 +523,7 @@ where
         cache_store(cache, vault, disk_meta);
         return Ok(pending.into_value()?);
     }
-    let result = match op {
-        "attest" => {
-            let out = vault
-                .attest(
-                    &args["challenge"].to_string(),
-                    text("action")?,
-                    &args["target"].to_string(),
-                    now,
-                )
-                .map(Value::String)
-                .map_err(|_| ());
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "permit" => {
-            let out = vault
-                .permit(
-                    &args["challenge"].to_string(),
-                    &args["approved"].to_string(),
-                    now,
-                )
-                .map(Value::String)
-                .map_err(|_| ());
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "storageSeal" => {
-            let out = parse(vault.storage_seal(
-                &ctx(),
-                &args["targets"].to_string(),
-                text("text")?.to_owned(),
-            ));
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "storageOpen" => {
-            let out = vault
-                .storage_open(&ctx(), &args["delivery"].to_string())
-                .map(Value::String)
-                .map_err(|_| ());
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "storageShare" => {
-            let out = parse(vault.storage_share(
-                &ctx(),
-                &args["delivery"].to_string(),
-                &args["targets"].to_string(),
-            ));
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "issue" => parse(vault.issue(now))?,
-        "prepare" => parse(vault.prepare(
-            &ctx(),
-            &args["recipients"].to_string(),
-            text("messageId")?,
-            text("text")?.to_string(),
-            now,
-            args["file"].as_str().map(str::to_owned),
-        ))?,
-        "delivery" => {
-            let out = parse(vault.delivery(&ctx(), text("messageId")?, false));
-            cache_store(cache, vault, disk_meta);
-            return Ok(out?);
-        }
-        "settle" => {
-            vault
-                .delivery(&ctx(), text("messageId")?, true)
-                .map_err(|_| ())?;
-            Value::Null
-        }
-        "reopen" => Value::String(
-            vault
-                .reopen(
-                    &ctx(),
-                    &args["sender"].to_string(),
-                    &args["envelope"].to_string(),
-                    &args["message"].to_string(),
-                )
-                .map_err(|_| ())?,
-        ),
-        "clear" => {
+    if op == "clear" {
             if let Some(c) = cache {
                 c.clear();
             }
@@ -643,15 +536,73 @@ where
             #[cfg(target_os = "android")]
             crate::android::erase(label)?;
             return Ok(Value::Null);
+    }
+    let result = apply_device(&mut vault, op, args, now_unix);
+    cache_store(cache, vault, disk_meta);
+    result
+}
+
+fn apply_device(
+    vault: &mut DeviceVault,
+    op: &str,
+    args: &Value,
+    now_unix: u64,
+) -> Result<Value, CustodyError> {
+    let text = |name: &str| args[name].as_str().ok_or(());
+    let ctx = || args["context"].to_string();
+    let now = i64::try_from(now_unix).map_err(|_| CustodyError::Unavailable)?;
+    fn parse(wire: Result<String, daydream_device::Error>) -> Safe<Value> {
+        serde_json::from_str(&wire.map_err(|_| ())?).map_err(|_| ())
+    }
+    let result = match op {
+        "attest" => {
+            let out = vault
+                .attest(
+                    &args["challenge"].to_string(),
+                    text("action")?,
+                    &args["target"].to_string(),
+                    now,
+                )
+                .map(Value::String)
+                .map_err(|_| ());
+            out?
+        }
+        "permit" => {
+            let out = vault
+                .permit(
+                    &args["challenge"].to_string(),
+                    &args["approved"].to_string(),
+                    now,
+                )
+                .map(Value::String)
+                .map_err(|_| ());
+            out?
+        }
+        "storageSeal" => {
+            let out = parse(vault.storage_seal(
+                &ctx(),
+                &args["targets"].to_string(),
+                text("text")?.to_owned(),
+            ));
+            out?
+        }
+        "storageOpen" => {
+            let out = vault
+                .storage_open(&ctx(), &args["delivery"].to_string())
+                .map(Value::String)
+                .map_err(|_| ());
+            out?
+        }
+        "storageShare" => {
+            let out = parse(vault.storage_share(
+                &ctx(),
+                &args["delivery"].to_string(),
+                &args["targets"].to_string(),
+            ));
+            out?
         }
         _ => return Err(CustodyError::Unavailable),
     };
-    // Advance the ratchet, consumed keys and durable outbox in a single replacement.
-    create_with(&path, label, &vault, &seal)?;
-    disk_meta = fs::metadata(&path)
-        .ok()
-        .map(|m| (m.len(), m.modified().ok()));
-    cache_store(cache, vault, disk_meta);
     Ok(result)
 }
 
@@ -678,11 +629,11 @@ fn parse_validated_password_scope(
     args: &Value,
     instance: &str,
     user: &str,
-) -> Result<(HostPasswordScope, String, String), CustodyError> {
+) -> Result<(PasswordWrapScope, String), CustodyError> {
     if !args["scope"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let parsed_scope: HostPasswordScope =
+    let parsed_scope: PasswordWrapScope =
         serde_json::from_value(args["scope"].clone()).map_err(|_| CustodyError::Unavailable)?;
     if parsed_scope.instance_id != instance
         || parsed_scope.user_id != user
@@ -692,39 +643,19 @@ fn parse_validated_password_scope(
     {
         return Err(CustodyError::Unavailable);
     }
-    if let Some(ref loc) = parsed_scope.location
-        && !matches!(loc.as_str(), "local" | "cloud")
-    {
+    let resolved_location = parsed_scope.location.as_str();
+    if !matches!(resolved_location, "local" | "cloud") {
         return Err(CustodyError::Unavailable);
     }
-    let resolved_location = parsed_scope.location.as_deref().unwrap_or("cloud");
     if let Some(arg_loc) = args.get("location").filter(|v| !v.is_null())
         && arg_loc.as_str() != Some(resolved_location)
     {
         return Err(CustodyError::Unavailable);
     }
-    let guard_scope_json = json!({
-        "instanceId": parsed_scope.instance_id,
-        "userId": parsed_scope.user_id,
-        "dreamId": parsed_scope.dream_id,
-        "resourceId": parsed_scope.resource_id,
-        "keyVersion": parsed_scope.key_version,
-        "location": resolved_location,
-    })
-    .to_string();
-    let vault_scope_json = if device_supports_scope_location() {
-        guard_scope_json.clone()
-    } else {
-        json!({
-            "instanceId": parsed_scope.instance_id,
-            "userId": parsed_scope.user_id,
-            "dreamId": parsed_scope.dream_id,
-            "resourceId": parsed_scope.resource_id,
-            "keyVersion": parsed_scope.key_version,
-        })
-        .to_string()
-    };
-    Ok((parsed_scope, vault_scope_json, guard_scope_json))
+    let scope_json = serde_json::to_value(&parsed_scope)
+        .map_err(|_| CustodyError::Unavailable)?
+        .to_string();
+    Ok((parsed_scope, scope_json))
 }
 
 fn load_and_verify_vault<F>(
@@ -781,9 +712,9 @@ where
     if !args["wrapped"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let (_parsed_scope, vault_scope_json, guard_scope_json) =
+    let (_, scope_json) =
         parse_validated_password_scope(args, instance, user)?;
-    let key = guard_scope_key(instance, user, &guard_scope_json);
+    let key = guard_scope_key(instance, user, &scope_json);
     let guard_file = guard_path(vault_path);
     // Fail closed if the guard file exists but is unreadable or tampered.
     let mut guards = load_guard_map(&guard_file, label, seal)?;
@@ -806,7 +737,7 @@ where
     match vault.password_unwrap_key(
         std::mem::take(&mut *password),
         &args["wrapped"].to_string(),
-        &vault_scope_json,
+        &scope_json,
     ) {
         Ok(raw) => {
             let unwrapped = Zeroizing::new(raw);
@@ -891,7 +822,7 @@ where
     }
     let create_mode = matches!(op, "passwordWrapKeyPrompt" | "passwordSealPayloadPrompt");
     let payload_mode = matches!(op, "passwordSealPayloadPrompt" | "passwordOpenPayloadPrompt");
-    let (scope, _vault_scope_json, guard_scope_json) =
+    let (scope, scope_json) =
         parse_validated_password_scope(args, instance, user)?;
     let path = root.join(label);
     let summary = {
@@ -907,7 +838,7 @@ where
         if !create_mode {
             let pre_now = now_fn()?;
             let guard_file = guard_path(&path);
-            let key = guard_scope_key(instance, user, &guard_scope_json);
+            let key = guard_scope_key(instance, user, &scope_json);
             let guards = load_guard_map(&guard_file, label, seal)?;
             if let Some(existing) = guards.get(&key)
                 && existing.check_allowed(pre_now).is_err()
@@ -944,14 +875,14 @@ where
     // Re-sample wall clock strictly AFTER prompt_fn returns and AFTER locking `.lock`.
     let post_prompt_now = now_fn()?;
     if create_mode {
-        let (_, vault_scope_json, _) = parse_validated_password_scope(args, instance, user)?;
+        let (_, scope_json) = parse_validated_password_scope(args, instance, user)?;
         let mut pw = secret;
         if payload_mode {
             let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 0, 1_048_576, true)?;
             let sealed_json = vault
                 .password_seal_payload(
                     std::mem::take(&mut *pw),
-                    &vault_scope_json,
+                    &scope_json,
                     std::mem::take(&mut *plaintext),
                 )
                 .map_err(|_| CustodyError::Unavailable)?;
@@ -962,7 +893,7 @@ where
                 .password_wrap_key(
                     std::mem::take(&mut *pw),
                     std::mem::take(&mut *data_key),
-                    &vault_scope_json,
+                    &scope_json,
                 )
                 .map_err(|_| CustodyError::Unavailable)?;
             serde_json::from_str(&wrapped_json).map_err(|_| CustodyError::Unavailable)
@@ -1012,9 +943,9 @@ where
     if !args["sealed"].is_object() {
         return Err(CustodyError::Unavailable);
     }
-    let (_parsed_scope, vault_scope_json, guard_scope_json) =
+    let (_, scope_json) =
         parse_validated_password_scope(args, instance, user)?;
-    let key = guard_scope_key(instance, user, &guard_scope_json);
+    let key = guard_scope_key(instance, user, &scope_json);
     let guard_file = guard_path(vault_path);
     let mut guards = load_guard_map(&guard_file, label, seal)?;
     if let Some(existing) = guards.get(&key)
@@ -1036,7 +967,7 @@ where
     match vault.password_open_payload(
         std::mem::take(&mut *password),
         &args["sealed"].to_string(),
-        &vault_scope_json,
+        &scope_json,
     ) {
         Ok(raw) => {
             let plain = Zeroizing::new(raw);
@@ -1070,9 +1001,7 @@ const MAX_SAFE_EPOCH: u64 = 9_007_199_254_740_991;
 fn is_mls_or_password_op(op: &str) -> bool {
     matches!(
         op,
-        "mlsGenerateKeyPackage"
-            | "mlsGenerateKeyPackages"
-            | "mlsRecoverScope"
+        "mlsGenerateKeyPackages"
             | "mlsCreateGroup"
             | "mlsPrepareAddMember"
             | "mlsPrepareRemoveMember"
@@ -1083,6 +1012,14 @@ fn is_mls_or_password_op(op: &str) -> bool {
             | "mlsProcessCommit"
             | "mlsEncryptApplication"
             | "mlsDecryptApplication"
+            | "mlsPrepareDelivery"
+            | "mlsPendingMembership"
+            | "mlsQueueDelivery"
+            | "mlsListPendingDeliveries"
+            | "mlsDiscardDelivery"
+            | "mlsPendingDelivery"
+            | "mlsSettleDelivery"
+            | "mlsOpenDelivery"
             | "mlsExportSecret"
             | "mlsGroupSummary"
             | "mlsLeaveLocal"
@@ -1101,6 +1038,9 @@ fn is_read_only_mls_or_password_op(op: &str) -> bool {
     matches!(
         op,
         "mlsGroupSummary"
+            | "mlsListPendingDeliveries"
+            | "mlsPendingDelivery"
+            | "mlsPendingMembership"
             | "mlsExportSecret"
             | "passwordWrapKey"
             | "passwordUnwrapKey"
@@ -1169,7 +1109,45 @@ fn secret_bytes(
     Err(())
 }
 
-fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> Safe<PendingOutput> {
+fn managed_room(v: &Value) -> bool {
+    v["business"].get("session").is_some()
+}
+
+// Both managed rooms and creator-routed groups require a fresh dispatch.
+// Persisted group ownership cannot authenticate an individual operation.
+fn needs_room_proof(op: &str) -> bool {
+    op == "permit" || op.starts_with("mls")
+}
+
+fn room_business<'a>(op: &str, request: &'a Value) -> Safe<&'a Value> {
+    let b = &request["business"];
+    let args = &request["args"];
+    if b["dreamCall"].as_str().is_none_or(str::is_empty)
+        || b["device"].as_str().is_none_or(str::is_empty)
+        || b["device"] != request["generation"]
+    {
+        return Err(());
+    }
+    if op != "permit" {
+        // Native device-host sends binary arguments only as Base64. An
+        // alternate array must not override the bytes approved by the backend.
+        if b["dream"].as_str().is_none_or(str::is_empty)
+            || b["dream"] != args["dream"]
+            || b["device"] != args["deviceId"]
+            || ["plaintext", "aad", "label", "context"].iter().any(|k| args.get(*k).is_some())
+        {
+            return Err(());
+        }
+    }
+    Ok(b)
+}
+
+fn perform_mls_or_password(
+    vault: &mut DeviceVault,
+    op: &str,
+    args: &Value,
+    managed: bool,
+) -> Safe<PendingOutput> {
     let string_arg = |name: &str, max: usize| {
         args[name]
             .as_str()
@@ -1180,16 +1158,21 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
     if op.starts_with("mls")
         && !matches!(
             op,
-            "mlsRecoverScope"
-                | "mlsCreateGroup"
+            "mlsCreateGroup"
                 | "mlsJoinFromWelcome"
-                | "mlsGenerateKeyPackage"
                 | "mlsGenerateKeyPackages"
         )
     {
         vault
             .mls_require_dream(gid()?, string_arg("dream", 36)?)
             .map_err(|_| ())?;
+        vault.mls_require_mode(gid()?, managed).map_err(|_| ())?;
+        if managed && matches!(op,
+            "mlsEncryptApplication" | "mlsDecryptApplication" | "mlsPrepareDelivery"
+                | "mlsExportSecret" | "mlsPrepareSelfUpdate"
+        ) {
+            return Err(());
+        }
     }
     let commit = || string_arg("commitB64", 349_528);
     let tree = || {
@@ -1204,7 +1187,6 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
         Ok(PendingOutput::Json(parsed))
     };
     match op {
-        "mlsGenerateKeyPackage" => parse_json(vault.mls_generate_key_package()),
         "mlsGenerateKeyPackages" => {
             let count = args["count"]
                 .as_u64()
@@ -1212,9 +1194,7 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
                 .ok_or(())? as u32;
             parse_json(vault.mls_generate_key_packages(count))
         }
-        "mlsRecoverScope" => {
-            parse_json(vault.mls_recover_scope(gid()?, string_arg("dream", 36)?, epoch()?, tree()?))
-        }
+        "mlsCreateGroup" if managed => parse_json(vault.mls_create_room(gid()?, string_arg("dream", 36)?)),
         "mlsCreateGroup" => parse_json(vault.mls_create_scoped(gid()?, string_arg("dream", 36)?)),
         "mlsPrepareAddMember" => {
             parse_json(vault.mls_prepare_add_member(gid()?, string_arg("packageB64", 87_384)?))
@@ -1238,6 +1218,12 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
                 .map_err(|_| ())?;
             Ok(PendingOutput::Json(Value::Null))
         }
+        "mlsJoinFromWelcome" if managed => parse_json(vault.mls_join_room(
+            string_arg("welcomeB64", 349_528)?,
+            gid()?,
+            epoch()?,
+            string_arg("dream", 36)?,
+        )),
         "mlsJoinFromWelcome" => parse_json(vault.mls_join_scoped(
             string_arg("welcomeB64", 349_528)?,
             gid()?,
@@ -1245,6 +1231,55 @@ fn perform_mls_or_password(vault: &mut DeviceVault, op: &str, args: &Value) -> S
             string_arg("dream", 36)?,
         )),
         "mlsProcessCommit" => parse_json(vault.mls_process_commit(gid()?, commit()?, tree()?)),
+        "mlsPendingMembership" if managed => parse_json(
+            vault.mls_pending_membership(gid()?, epoch()?, tree()?),
+        ),
+        "mlsQueueDelivery" if managed => {
+            // The backend checks the Base64 representation. Do not admit a
+            // second byte-array field that could select different input.
+            if args.get("plaintext").is_some() || args.get("aad").is_some() {
+                return Err(());
+            }
+            let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 1, 49_152, false)?;
+            let aad = secret_bytes(args, "aad", "aadB64", 1, 512, false)?;
+            let file = if args.get("fileId").is_some() {
+                Some(string_arg("fileId", 36)?.to_owned())
+            } else {
+                None
+            };
+            parse_json(vault.mls_queue_delivery(
+                gid()?, string_arg("id", 36)?, std::mem::take(&mut *plaintext), &aad, file,
+            ))
+        }
+        "mlsListPendingDeliveries" if managed => {
+            parse_json(vault.mls_list_pending_deliveries(gid()?))
+        }
+        "mlsDiscardDelivery" if managed => {
+            let discarded = vault.mls_discard_delivery(
+                gid()?, string_arg("id", 36)?, string_arg("ciphertextB64", 87_384)?,
+            ).map_err(|_| ())?;
+            Ok(PendingOutput::Json(Value::Bool(discarded)))
+        }
+        "mlsPendingDelivery" if managed => {
+            parse_json(vault.mls_pending_delivery(gid()?, string_arg("id", 36)?))
+        }
+        "mlsSettleDelivery" if managed => {
+            let settled = vault.mls_settle_delivery(
+                gid()?, string_arg("id", 36)?, string_arg("ciphertextB64", 87_384)?,
+            ).map_err(|_| ())?;
+            Ok(PendingOutput::Json(Value::Bool(settled)))
+        }
+        "mlsPrepareDelivery" => {
+            let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 1, 49_152, false)?;
+            let aad = secret_bytes(args, "aad", "aadB64", 1, 512, false)?;
+            parse_json(vault.mls_prepare_delivery(gid()?, std::mem::take(&mut *plaintext), &aad))
+        }
+        "mlsOpenDelivery" => {
+            let raw = vault
+                .mls_open_delivery(gid()?, string_arg("ciphertextB64", 87_384)?)
+                .map_err(|_| ())?;
+            Ok(PendingOutput::SecretJson(Zeroizing::new(raw)))
+        }
         "mlsEncryptApplication" => {
             let group = gid()?;
             let mut plaintext = secret_bytes(args, "plaintext", "plaintextB64", 0, 1_048_576, false)?;
@@ -1326,16 +1361,10 @@ fn verify_custody_access(
     c: &Connection,
     h: &HeaderMap,
     local_only: bool,
-    needs_export: bool,
+    relies_on_export_grant: bool,
 ) -> Outcome<()> {
     c.binding.verify(h)?;
-    if !c.binding.policy.keys {
-        return Err(fail(StatusCode::CONFLICT, "EPHEMERAL_IDENTITY"));
-    }
-    if needs_export
-        && !c
-            .choices
-            .allows_local_permission(login_policy::LoginPermission::KeyExport)
+    if relies_on_export_grant && !c.choices.allows_local_permission(login_policy::LoginPermission::KeyExport)
     {
         return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
     }
@@ -1353,6 +1382,7 @@ pub(super) async fn handle(
     Json(v): Json<Value>,
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
+    let v = Arc::new(v);
     let op = v["op"].as_str().ok_or_else(bad)?;
     if s.product != "traveler"
         || !(matches!(
@@ -1362,11 +1392,6 @@ pub(super) async fn handle(
                 | "clear"
                 | "attest"
                 | "permit"
-                | "issue"
-                | "prepare"
-                | "delivery"
-                | "settle"
-                | "reopen"
                 | "storageSeal"
                 | "storageOpen"
                 | "storageShare"
@@ -1405,19 +1430,16 @@ pub(super) async fn handle(
             ctx_loc == Some("local")
         }
         "passwordSealPayloadPrompt" | "passwordOpenPayloadPrompt" => {
-            let scope_loc = v["args"]["scope"]["location"].as_str();
-            if let Some(sl) = scope_loc
-                && !matches!(sl, "local" | "cloud")
-            {
-                return Err(bad());
-            }
-            let effective_scope_loc = scope_loc.unwrap_or("cloud");
+            let effective_scope_loc = match v["args"]["scope"]["location"].as_str() {
+                Some(loc @ ("local" | "cloud")) => loc,
+                _ => return Err(bad()),
+            };
             if let Some(arg_loc) = v["args"].get("location").filter(|x| !x.is_null())
                 && arg_loc.as_str() != Some(effective_scope_loc)
             {
                 return Err(bad());
             }
-            scope_loc == Some("local")
+            effective_scope_loc == "local"
         }
         _ => false,
     };
@@ -1438,10 +1460,13 @@ pub(super) async fn handle(
         context_gen,
         cached_owner,
         custody_vault,
+        temporary,
+        ask_export,
     ) = {
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(signed_out)?;
-        verify_custody_access(c, &h, local_only, needs_export)?;
+        verify_custody_access(c, &h, local_only, false)?;
+        if !local_only { c.binding.services.require(crate::Service::Business)?; }
         let cookie = if local_only {
             c.session.clone().unwrap_or_default()
         } else {
@@ -1473,6 +1498,8 @@ pub(super) async fn handle(
             c.binding.generation.clone(),
             cached_owner,
             c.custody_cache.clone(),
+            !c.binding.policy.keys,
+            needs_export && !c.choices.allows_local_permission(login_policy::LoginPermission::KeyExport),
         )
     };
 
@@ -1481,6 +1508,7 @@ pub(super) async fn handle(
     let same_connection = |c: &Connection| {
         c.session_gen == session_gen
             && c.binding.generation == context_gen
+            && c.binding.policy.keys != temporary
             && Arc::ptr_eq(&c.custody_cache, &custody_vault)
     };
     let revalidate = |c: &Connection| {
@@ -1488,7 +1516,7 @@ pub(super) async fn handle(
         if !same_connection(c) {
             return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
         }
-        verify_custody_access(c, &h, local_only, needs_export)
+        verify_custody_access(c, &h, local_only, needs_export && !ask_export)
     };
 
     let user = if let Some(owner) = cached_owner {
@@ -1545,7 +1573,45 @@ pub(super) async fn handle(
         user
     };
 
-    if op == "clear" {
+    // Check each actual request before entering either persistent or
+    // temporary custody. Return the result to the same live transaction.
+    let controlled = needs_room_proof(op);
+    if controlled {
+        let b = room_business(op, &v)
+            .map_err(|()| fail(StatusCode::FORBIDDEN, "OPERATION_DENIED"))?;
+        let lock = s.connection.lock().await;
+        let c = lock.as_ref().ok_or_else(signed_out)?;
+        revalidate(c)?;
+        c.runs.verify_room_device(op, b, &v["args"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+    }
+    let finish = |c: &Connection, result: Result<Value, CustodyError>| -> Outcome<Json<Value>> {
+        revalidate(c)?;
+        let value = result.map_err(map_custody_error)?;
+        if controlled {
+            c.runs.accepted_room_device(op, &v["business"], &v["args"], &value)
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        }
+        Ok(Json(value))
+    };
+
+    if ask_export {
+        let target = match op {
+            "mlsExportSecret" => v["args"]["groupIdB64"].as_str().filter(|s| s.len() <= 172).ok_or_else(bad)?.to_owned(),
+            _ => {
+                let (scope, _) = parse_validated_password_scope(&v["args"], &instance, &user)
+                    .map_err(map_custody_error)?;
+                format!("{} / {}（版本 {}）", scope.dream_id, scope.resource_id, scope.key_version)
+            }
+        };
+        let detail = format!("酒店 {instance}\n旅者 {user}\n操作 {op}\n对象 {target}\n本次访问密钥材料。仅在你本人发起时允许。");
+        if !choices::confirm_action("仅允许本次访问密钥", &detail).await {
+            return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+        }
+        let lock = s.connection.lock().await;
+        revalidate(lock.as_ref().ok_or_else(signed_out)?)?;
+    }
+    if op == "clear" && !temporary {
         let list = match read_account_snapshot(&http, &entry, &routing, &cookie, "devices").await {
             Ok(list) => list,
             Err(err) => {
@@ -1572,9 +1638,37 @@ pub(super) async fn handle(
         {
             return Err(fail(StatusCode::CONFLICT, "DEVICE_CHANGED"));
         }
+        let device = v["generation"].as_str().ok_or_else(bad)?;
+        let detail = format!("酒店 {instance}\n旅者 {user}\n设备 {device}\n将清除此设备在本机的密钥和未发送数据。未备份的加密历史可能永久丢失。");
+        if !choices::confirm_action("清除本机设备密钥", &detail).await {
+            return Err(fail(StatusCode::FORBIDDEN, "PERSONAL_CONFIRMATION_CANCELLED"));
+        }
+        let lock = s.connection.lock().await;
+        revalidate(lock.as_ref().ok_or_else(signed_out)?)?;
+    }
+
+    if temporary {
+        // A transient session must never consult, create or remove the
+        // persistent device file. In particular a new identity cannot
+        // attest a long-lived enrollment or replace an existing user key.
+        if matches!(op, "attest" | "clear") {
+            return Err(fail(StatusCode::FORBIDDEN, "TEMPORARY_DEVICE"));
+        }
+        let session = (session_gen, context_gen.clone());
+        let cache = custody_vault.clone();
+        let request = v.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            transient::operate(&cache, session, &instance, &user, &request, prompted_password)
+        }).await;
+        let lock = s.connection.lock().await;
+        return finish(
+            lock.as_ref().ok_or_else(signed_out)?,
+            result.unwrap_or(Err(CustodyError::Unavailable)),
+        );
     }
 
     if prompted_password {
+        let v = v.clone();
         let result = tokio::task::spawn_blocking(move || {
             let label = namespace(&entry, &instance, &user)?;
             let prompt = reserve_password_prompt(&PASSWORD_PROMPT_GATE)?;
@@ -1611,6 +1705,7 @@ pub(super) async fn handle(
     // Serialize per-connection vault access via the dedicated `custody_vault` mutex (never
     // holding `s.connection` across `spawn_blocking` DPAPI/disk I/O).
     let mut cache_guard = custody_vault.clone().lock_owned().await;
+    let v = v.clone();
     let result = tokio::task::spawn_blocking(move || {
         let label = namespace(&entry, &instance, &user)?;
         let now_unix = current_unix_secs().map_err(|_| CustodyError::Unavailable)?;
@@ -1626,14 +1721,11 @@ pub(super) async fn handle(
         )
     })
     .await;
-    {
-        let lock = s.connection.lock().await;
-        revalidate(lock.as_ref().ok_or_else(signed_out)?)?;
-    }
-    result
-        .unwrap_or(Err(CustodyError::Unavailable))
-        .map(Json)
-        .map_err(map_custody_error)
+    let lock = s.connection.lock().await;
+    finish(
+        lock.as_ref().ok_or_else(signed_out)?,
+        result.unwrap_or(Err(CustodyError::Unavailable)),
+    )
 }
 
 // This ABI exists only in the isolated emulator artifact. Exercise the actual
@@ -1735,6 +1827,92 @@ mod tests {
     }
 
     #[test]
+    fn native_room_commands_are_bound_to_scoped_mls() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let dream = "11111111-1111-4111-8111-111111111111";
+        let room = "00000000-0000-0000-0000-000000000001";
+        let message = "22222222-2222-4222-8222-222222222222";
+        let gid = STANDARD.encode(1u128.to_be_bytes());
+        let mut vault = DeviceVault::new("hotel", "alice", "pc").unwrap();
+        let basic = json!({"deviceId":"pc", "dream":dream, "groupIdB64":gid});
+        for op in [
+            "permit", "mlsGenerateKeyPackages", "mlsCreateGroup", "mlsJoinFromWelcome",
+            "mlsPrepareAddMember", "mlsPrepareRemoveMember", "mlsPrepareSelfUpdate",
+            "mlsConfirmPendingCommit", "mlsDiscardPendingCommit", "mlsProcessCommit",
+            "mlsGroupSummary", "mlsEncryptApplication", "mlsDecryptApplication",
+            "mlsExportSecret", "mlsLeaveLocal", "mlsPrepareDelivery", "mlsOpenDelivery",
+            "mlsQueueDelivery", "mlsPendingDelivery", "mlsSettleDelivery", "mlsPendingMembership",
+            "mlsListPendingDeliveries", "mlsDiscardDelivery",
+        ] {
+            assert!(needs_room_proof(op));
+            assert!(room_business(op, &Value::Null).is_err());
+        }
+        assert!(!needs_room_proof("status"));
+        let mut explicit = json!({
+            "generation": "pc", "args": basic,
+            "business": {"device":"pc", "dream":dream, "dreamCall":"issued"},
+        });
+        assert!(!managed_room(&explicit));
+        room_business("mlsGroupSummary", &explicit).unwrap();
+        for key in ["dreamCall", "device", "dream"] {
+            let mut missing = explicit.clone();
+            missing["business"][key] = Value::Null;
+            assert!(room_business("mlsGroupSummary", &missing).is_err());
+        }
+        for key in ["plaintext", "aad", "label", "context"] {
+            let mut mixed = explicit.clone();
+            mixed["args"][key] = json!([0]);
+            assert!(room_business("mlsEncryptApplication", &mixed).is_err());
+        }
+        explicit["args"]["deviceId"] = json!("changed");
+        assert!(room_business("mlsDecryptApplication", &explicit).is_err());
+        let mut act = |op: &str, args: &Value, managed| {
+            perform_mls_or_password(&mut vault, op, args, managed)?.into_value()
+        };
+        act("mlsCreateGroup", &basic, true).unwrap();
+        assert!(act("mlsGroupSummary", &basic, false).is_err());
+        let mut request = basic.clone();
+        request["id"] = json!(message);
+        request["plaintextB64"] = json!(STANDARD.encode("room text"));
+        request["aadB64"] = json!(STANDARD.encode(
+            json!(["daydream.delivery/1",room,"room",message,null,null]).to_string(),
+        ));
+        let mut mixed = request.clone();
+        mixed["plaintext"] = json!([65]);
+        assert!(act("mlsQueueDelivery", &mixed, true).is_err());
+        let first = act("mlsQueueDelivery", &request, true).unwrap();
+        assert!(act("mlsListPendingDeliveries", &basic, false).is_err());
+        assert_eq!(
+            act("mlsListPendingDeliveries", &basic, true).unwrap(),
+            json!([{"id": message, "attachment": false}])
+        );
+        let mut pending = basic.clone();
+        pending["id"] = json!(message);
+        assert_eq!(act("mlsPendingDelivery", &pending, true).unwrap(), first);
+        pending["ciphertextB64"] = json!("other");
+        assert!(act("mlsSettleDelivery", &pending, true).is_err());
+        assert!(act("mlsDiscardDelivery", &pending, true).is_err());
+        assert_eq!(act("mlsPendingDelivery", &pending, true).unwrap(), first);
+        pending["ciphertextB64"] = first["ciphertextB64"].clone();
+        for op in ["mlsOpenDelivery", "mlsDecryptApplication", "mlsLeaveLocal"] {
+            assert!(act(op, &pending, false).is_err());
+        }
+        assert!(act("mlsDecryptApplication", &pending, true).is_err());
+        let own = act("mlsOpenDelivery", &pending, true).unwrap();
+        assert_eq!(own["plaintextB64"], request["plaintextB64"]);
+        assert_eq!(act("mlsSettleDelivery", &pending, true).unwrap(), true);
+        assert!(act("mlsPendingDelivery", &pending, true).unwrap().is_null());
+        let second = act("mlsQueueDelivery", &request, true).unwrap();
+        assert!(act("mlsDiscardDelivery", &pending, true).is_err());
+        pending["ciphertextB64"] = second["ciphertextB64"].clone();
+        assert!(act("mlsDiscardDelivery", &pending, false).is_err());
+        assert_eq!(act("mlsDiscardDelivery", &pending, true).unwrap(), true);
+        assert_eq!(act("mlsListPendingDeliveries", &basic, true).unwrap(), json!([]));
+        assert!(act("mlsSettleDelivery", &pending, true).is_err());
+    }
+
+    #[test]
     fn native_custody_exposes_mls_lifecycle_and_password_wrap() {
         use base64::engine::general_purpose::STANDARD;
 
@@ -1792,15 +1970,15 @@ mod tests {
 
         // 2. Bob generates KeyPackage; Alice prepares + confirms AddMember -> epoch 1
         let kp_bob = bob_call(json!({
-            "op": "mlsGenerateKeyPackage",
+            "op": "mlsGenerateKeyPackages",
             "generation": bob_gen,
-            "args": {"deviceId": bob_gen}
+            "args": {"deviceId": bob_gen, "count": 1}
         }))
         .unwrap();
         let add_bob = alice_call(json!({
             "op": "mlsPrepareAddMember",
             "generation": alice_gen,
-            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid, "packageB64": kp_bob["packageB64"]}
+            "args": {"deviceId": alice_gen, "dream":"11111111-1111-4111-8111-111111111111", "groupIdB64": gid, "packageB64": kp_bob["packages"][0]["packageB64"]}
         }))
         .unwrap();
         let g1 = alice_call(json!({
@@ -1987,6 +2165,7 @@ mod tests {
             "userId": alice_user,
             "dreamId": Uuid::new_v4().to_string(),
             "resourceId": "diary",
+            "location": "cloud",
             "keyVersion": 1
         });
         let wrapped = alice_call(json!({
@@ -2059,6 +2238,7 @@ mod tests {
             "userId": user,
             "dreamId": Uuid::new_v4().to_string(),
             "resourceId": "diary",
+            "location": "cloud",
             "keyVersion": 1
         })
         .to_string();
@@ -2175,6 +2355,7 @@ mod tests {
             "userId": user,
             "dreamId": Uuid::new_v4().to_string(),
             "resourceId": "vault-diary",
+            "location": "cloud",
             "keyVersion": 1
         });
         let wrapped = call_at(
@@ -2243,9 +2424,7 @@ mod tests {
 
         let gpath = guard_path(&root.join(&label));
         let persisted = load_guard_map(&gpath, &label, &crypt).unwrap();
-        let mut guard_scope = scope.clone();
-        guard_scope["location"] = json!("cloud");
-        let scope_key = guard_scope_key(&instance, &user, &guard_scope.to_string());
+        let scope_key = guard_scope_key(&instance, &user, &scope.to_string());
         assert_eq!(persisted.get(&scope_key), Some(&UnlockGuard::default()));
 
         // Swapping the vault file over the .guard file fails closed even for the correct password.
@@ -2277,6 +2456,7 @@ mod tests {
             "userId": user,
             "dreamId": "dream-prompt",
             "resourceId": "vault-diary",
+            "location": "cloud",
             "keyVersion": 1
         });
         let data_key = vec![0x5Au8; 32];
@@ -2572,12 +2752,13 @@ mod tests {
             "args": {"deviceId": "dev-1", "groupIdB64": "YWJj", "label": [1], "len": 32}
         });
 
-        // 1. Script preset does NOT include high-risk KeyExport -> 403 LOCAL_PERMISSION_DENIED.
+        // A missing preselection still follows the normal authorization path.
+        // This test has no reachable hotel, so it never opens a real dialog.
         let err = handle(State(host.clone()), h.clone(), Json(req.clone()))
             .await
             .unwrap_err();
-        assert_eq!(err.0, StatusCode::FORBIDDEN);
-        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+        assert_ne!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+        assert_ne!(err.0, StatusCode::OK);
 
         // 2. Grant KeyExport via custom policy -> passes local permission gate (reaches unreachable hotel 502).
         {
@@ -2611,9 +2792,10 @@ mod tests {
             assert!(!c.choices.allows_local_permission(LoginPermission::KeyExport));
             assert!(c.choices.allows_local_permission(LoginPermission::Notifications));
         }
+        // A later request starts a fresh check and cannot use the old grant.
         let err = handle(State(host), h, Json(req)).await.unwrap_err();
-        assert_eq!(err.0, StatusCode::FORBIDDEN);
-        assert_eq!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+        assert_ne!(err.1.0["error"], "LOCAL_PERMISSION_DENIED");
+        assert_ne!(err.0, StatusCode::OK);
     }
 
     #[test]

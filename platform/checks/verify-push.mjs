@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { notificationPreferences, notifications, pushDelivery } from "../sdk/dist/push.js";
 import { signedExample } from "../verify-sessions.mjs";
 import { agreement } from "../verify-legal.mjs";
+import { attachBusiness } from "./business.mjs";
 
 // In the disposable database each inbox check takes a share lock on its
 // binding. Holding those two bindings lets us count actual refresh queries,
@@ -76,6 +77,50 @@ export async function verifyPush(args) {
     };
     const call = (command, data, status = 200) =>
       rpc(command, data, "traveler", status, subject, undefined, visit, false, legalSequence);
+    if (subject === "push-a") {
+      const approval={dream,digest,allow:["localCompute"],temporary:["localCompute"]};
+      await call("allowProgram",{...approval,temporary:["read"]},409);
+      await call("allowProgram",{...approval,temporary:["localCompute","localCompute"]},409);
+      await call("allowProgram",approval);
+      assert(!(await call("permissions",{dream})).includes("localCompute"));
+      await call("check",ctx,403);
+      await call("open",{...ctx,download:true},403);
+      const once=await call("open",ctx);
+      assert.equal(once.offline,undefined);
+      assert.equal((await call("check",ctx)).state,"CURRENT");
+      assert.ok((await call("capabilities",{dream})).available.includes("localCompute"));
+      await call("open",ctx,403);
+      const otherLogin=randomUUID();
+      const other=(command,data,status)=>rpc(command,data,"traveler",status,subject,undefined,otherLogin,false,legalSequence);
+      await other("check",{...ctx,pushSession:visit},403);
+      assert.ok(!(await other("capabilities",{dream},200)).available.includes("localCompute"));
+      await other("allowProgram",{...approval,review:["localCompute"]},200);
+      await other("open",ctx,200);
+      await other("endCloudLogin",{},200);
+      await other("check",ctx,403);
+      await other("close",{dream},200);
+      await call("check",ctx);
+      await call("close",{dream});
+      assert.ok(!(await call("capabilities",{dream})).available.includes("localCompute"));
+      await call("check",ctx,403);
+      await call("open",ctx,403);
+      await call("allowProgram",{...approval,review:["localCompute"]});
+      await db.query("UPDATE program_run_grant SET pending_until=now()-interval '5 minutes' WHERE traveler_id=$1 AND dream_id=$2",[uid,dream]);
+      await call("open",ctx,403);
+      await call("allowProgram",{...approval,review:["localCompute"]});
+      await call("open",ctx);
+      for(const mode of ["disabled","open"]){
+        const {revision}=await rpc("sdkPolicy",{dream},"admin");
+        await rpc("setSdkPolicy",{dream,revision,cap:"localCompute",mode,rules:[]},"admin");
+        await call("check",ctx,403);
+      }
+      await call("allowProgram",{...approval,review:["localCompute"]});
+      await call("open",ctx);
+      await call("revoke",{dream,cap:"localCompute"});
+      await call("check",ctx,403);
+      assert(!(await call("permissions",{dream})).includes("localCompute"));
+      console.log("PASS run approval consumed by one open, not by download, isolated by login, close, expiry and revocation");
+    }
     await call("allowProgram", { dream, digest, allow: ["localCompute"] });
     ctx.epoch = (await call("open", ctx)).epoch;
     const member = (
@@ -128,8 +173,48 @@ export async function verifyPush(args) {
   };
   assert.equal(notifications.send("timer").name, "notifications.send");
   const items = async (who = b) => (await who.inbox.pull()).items;
-  assert.equal((await a.api.list()).items[0].state.instant, "CONSENT_REQUIRED");
+  assert.equal((await a.api.list()).items.find((s)=>s.category.id==="timer").state.instant, "CONSENT_REQUIRED");
   await request("instant", {}, 403);
+  const atOnce = Math.floor(Date.now() / 1000) + 10800;
+  const onePlan = { ...ctx, category: "timer", kind: "scheduled", at: atOnce, request: randomUUID(), decision: "once" };
+  const consent = (body, code = 200) => a.call("notifications", { ...body, op: "consent" }, code);
+  await consent({ ...onePlan, repeat: "weekly" }, 400);
+  await consent({ ...onePlan, kind: "remote", at: undefined, member: b.member }, 403);
+  const { receipt } = await consent(onePlan);
+  assert.ok(receipt);
+  const sendOnce = (overrides = {}, code = 200) =>
+    a.call("notifications", { ...onePlan, receipt, op: "send", ...overrides }, code);
+  await sendOnce({ at: atOnce + 60 }, 403);
+  await sendOnce({ request: randomUUID() }, 403);
+  await sendOnce({ category: "bills" }, 403);
+  await sendOnce({ decision: "login" }, 403);
+  await b.call("notifications", { ...onePlan, receipt, op: "send" }, 403);
+  assert.equal((await sendOnce()).basis, "once");
+  await sendOnce({}, 403);
+  await request("scheduled", { at: atOnce + 10 }, 403);
+  assert.equal((await a.api.list()).items.find((s) => s.category.id === "timer").preference, undefined);
+  const clickOnce = (code = 200) =>
+    a.call("notifications", { ...ctx, op: "status", category: "timer", receipt }, code);
+  await clickOnce(403);
+  await db.query("UPDATE push_consent SET due=extract(epoch FROM now())::bigint-10 WHERE receipt=$1", [receipt]);
+  assert.equal((await clickOnce()).scheduled, "AUTHORIZED");
+  const deny = { ...onePlan, category: "bills", request: randomUUID(), decision: "deny" };
+  await consent(deny);
+  await consent({ ...deny, decision: "login" }, 403);
+  const categoryStates = (await a.api.list()).items;
+  assert.equal(categoryStates.find((s) => s.category.id === "bills").state.scheduled, "DENIED");
+  assert.equal(categoryStates.find((s) => s.category.id === "timer").state.scheduled, "CONSENT_REQUIRED");
+  await consent({ ...onePlan, decision: "always", request: randomUUID() });
+  const scheduled = (await a.api.list()).items.find((s) => s.category.id === "timer");
+  assert.equal(scheduled.state.scheduled, "AUTHORIZED");
+  assert.equal(scheduled.state.remote, "CONSENT_REQUIRED");
+  await request("scheduled", { at: atOnce + 100 });
+  await a.api.save("timer", { ...scheduled.preference, denied: ["remote"] });
+  assert.equal((await clickOnce()).scheduled, "AUTHORIZED");
+  await a.api.save("timer", { ...scheduled.preference, denied: ["scheduled"], kinds: [] });
+  await clickOnce(403);
+  await request("scheduled", { at: atOnce + 200 }, 403);
+  console.log("PASS single consent, immutable account, mode, category and due time, no replay or periodic use, independent revocation");
   assert.deepEqual(
     (await b.inbox.device()).channels.filter((c) => c.enabled).map((c) => c.channel),
     ["hotel"],
@@ -156,7 +241,24 @@ export async function verifyPush(args) {
   await control("notifyScheduled", "disabled");
   await request("scheduled", {}, 403);
   await request("instant");
+  const reduced = { ...allow, kinds: ["scheduled", "remote"], denied: ["instant"] };
+  const saved = await a.api.save("timer", reduced);
+  assert.deepEqual(saved.cleared, ["instant"]);
+  assert.deepEqual(saved.preference.kinds, reduced.kinds);
+  assert.equal(saved.state.instant, "DENIED");
+  assert.notEqual(saved.state.scheduled, "AUTHORIZED");
+  await request("instant", {}, 403);
+  await request("scheduled", {}, 403);
+  assert.equal((await a.api.save("timer", { ...reduced, muted: true })).preference.muted, true);
+  await a.api.save("timer", { ...reduced, kinds: ["remote"] });
+  // Saving the stale copy would now re-add the disabled mode.
+  await a.call("notifications", { ...ctx, op: "save", category: "timer", preference: reduced }, 403);
+  const current = (await a.api.list()).items.find((item) => item.category.id === "timer");
+  assert.deepEqual(current.preference.kinds, ["remote"]);
+  assert.equal(current.state.instant, "DENIED");
   await control("notifyScheduled", "open");
+  await a.api.save("timer", allow);
+  console.log("PASS disabled mode remains suspended without blocking other refusals or allowing stale restoration");
   await request("scheduled", {}, 400);
   const at = Math.floor(Date.now() / 1000) + 7200;
   const dueMinute = Math.floor(at / 60) % 1440;
@@ -292,7 +394,9 @@ export async function verifyPushStream({ db, alice, session, send }) {
     return reply;
   };
   await call("allowProgram", { dream: ctx.dream, digest: ctx.digest, allow: ["localCompute"] });
-  ctx.epoch = (await call("open", ctx)).epoch;
+  const opened = await call("open", ctx);
+  ctx.epoch = opened.epoch;
+  const dispatch = await attachBusiness(call, ctx, opened);
   const {
     rows: [{ member }],
   } = await db.query("SELECT member FROM app_member WHERE account=$1 AND dream=$2", [
@@ -334,14 +438,16 @@ export async function verifyPushStream({ db, alice, session, send }) {
       return value;
     }
     assert.match(await event(), /^: ?live$/);
-    await call("notifications", {
-      ...ctx,
+    const {ticket,present} = await dispatch("timer.remote", {member});
+    const receipt = await call("notifications", {
+      ...ctx, dreamCall:ticket,
       category: "timer",
       kind: "remote",
       member,
       op: "send",
       request: randomUUID(),
     });
+    await present(receipt);
     assert.match(await event(), /^event: ?wake\ndata: ?1$/);
     const { items } = await inbox.pull();
     assert.equal(items.length, 1);

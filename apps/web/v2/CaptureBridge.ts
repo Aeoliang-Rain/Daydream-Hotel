@@ -6,8 +6,10 @@ import {
 } from "../../../platform/sdk/src/capture";
 import type { Invocation, Program } from "../../../platform/sdk/src/program";
 
+import { type DeviceAuth, deviceGrant, revokedDevice } from "./DeviceGrant";
+
 export type Intent = Pick<CaptureDeclaration, "device" | "background" | "purpose" | "processor">;
-type Decision = { allowed: boolean; automaticDevice?: boolean };
+type Decision = { allowed: boolean; automaticDevice?: boolean; revision: string };
 export type CaptureEvent =
   | { name: "capture.chunk"; value: CapturePacket }
   | {
@@ -36,10 +38,12 @@ export interface CaptureDriver {
   visible(): boolean;
   foreground(): boolean;
   available(intent: Intent): boolean;
-  verify(intent: Intent, signal: AbortSignal): Promise<Decision>;
+  verify(intent: Intent, signal: AbortSignal, auth: DeviceAuth): Promise<Decision>;
+  release?(intent: Intent, auth: DeviceAuth): Promise<void>;
   prepare?(
     intent: Intent,
     signal: AbortSignal,
+    dreamCall?: string,
   ): Promise<(chunk: CapturePacket) => Promise<unknown>>;
   request(intent: Intent, automatic: boolean, signal: AbortSignal): Promise<MediaStream>;
   record(device: Device, s: MediaStream): MediaRecorder;
@@ -85,7 +89,9 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
   function stopAll(why = "CAPTURE_STOPPED") {
     for (const job of jobs.values()) job.stop(why);
   }
-  async function start(intent: Intent) {
+  async function start(intent: Intent, dreamCall?: string) {
+    const grant = deviceGrant(dreamCall);
+    let revision: string;
     if (jobs.has(intent.device) || [...jobs.values()].some((v) => !v.started))
       fault("CAPTURE_BUSY");
     const session = crypto.randomUUID();
@@ -115,6 +121,8 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
       if (signal.aborted) return;
       jobs.delete(intent.device);
       hold.abort();
+      const end = grant.finish();
+      if (end) void driver.release?.(intent, end).catch(() => {});
       clearTimeout(timeout);
       clearInterval(timer);
       remove?.();
@@ -137,10 +145,23 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
           .catch(() => {});
     }
     async function verify() {
-      const result = await driver.verify(intent, signal);
-      if (!valid() || !result.allowed || (slot.automatic && result.automaticDevice !== true))
+      const result = await driver.verify(intent, signal, grant.next());
+      if (
+        !valid() ||
+        !result.allowed ||
+        result.revision !== revision ||
+        (slot.automatic && result.automaticDevice !== true)
+      )
         fault("CAPTURE_REVOKED");
       deadline = performance.now() + 2500;
+    }
+    function renew() {
+      review ??= verify()
+        .catch((e) => stop(reason(e)))
+        .finally(() => {
+          review = undefined;
+        });
+      return review;
     }
     function refresh() {
       if (!valid()) {
@@ -155,22 +176,22 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
       }
       if (!review && (background !== hidden || performance.now() >= deadline)) {
         background = hidden;
-        review = verify()
-          .catch((e) => stop(reason(e)))
-          .finally(() => {
-            review = undefined;
-          });
+        void renew();
       }
     }
     async function begin() {
-      const check = await driver.verify(intent, signal);
+      const check = await driver.verify(intent, signal, grant.next());
       if (!alive() || !driver.foreground() || !check.allowed || signal.aborted)
         fault("FOREGROUND_REQUIRED");
+      if (!/^\d+$/.test(check.revision)) fault("CAPTURE_REVOKED");
+      revision = check.revision;
       // Background continuation requires separate explicit consent. Screen
       // capture always needs the system chooser in a fresh user gesture.
       slot.automatic =
         check.automaticDevice === true && !intent.background && intent.device !== "screen";
-      const process = intent.processor ? await driver.prepare?.(intent, signal) : undefined;
+      const process = intent.processor
+        ? await driver.prepare?.(intent, signal, dreamCall)
+        : undefined;
       if (intent.processor && !process) fault("NATIVE_REQUIRED");
       if (signal.aborted || !valid() || !driver.foreground()) fault("CAPTURE_STOPPED");
       const media = await driver.request(intent, slot.automatic, signal);
@@ -209,7 +230,10 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
             const chunk = process ? 9216 : 12288;
             for (let i = 0; i < bytes.length; i += chunk) {
               refresh();
-              await review;
+              if (!valid()) return;
+              // Validate the effective grant again after buffering. A brief
+              // revoke/reopen between heartbeats must discard the segment.
+              await renew();
               if (!valid()) return;
               const packet = {
                 session,
@@ -220,6 +244,8 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
               };
               if (process) {
                 const result = await process(packet);
+                if (!valid()) return;
+                await renew();
                 if (!valid()) return;
                 await driver.deliver(
                   {
@@ -252,7 +278,7 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
       throw Error(reason(error));
     }
   }
-  async function invoke(call: Invocation, gesture: boolean) {
+  async function invoke(call: Invocation, gesture: boolean, dreamCall?: string) {
     if (!alive() || call.version !== 1) fault("SESSION_CLOSED");
     const input = call.input;
     if (call.name === "capture.stop") {
@@ -283,7 +309,7 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
     };
     if (call.name === "capture.status") {
       if (!driver.available(intent)) return { supported: false };
-      const result = await driver.verify(intent, new AbortController().signal);
+      const result = await driver.verify(intent, new AbortController().signal, { dreamCall });
       return {
         supported: alive() && result.allowed === true,
         active: jobs.get(intent.device)?.started === true,
@@ -296,15 +322,18 @@ export function captureBridge(program: Program, layer: string, driver: CaptureDr
     )
       fault("FOREGROUND_REQUIRED");
     if (!driver.available(intent)) fault("DEVICE_UNAVAILABLE");
-    return start(intent);
+    return start(intent, dreamCall);
   }
   return {
     invoke,
     recheck() {
       for (const slot of jobs.values()) slot.refresh();
     },
-    revokeDevice() {
-      for (const slot of jobs.values()) if (slot.automatic) slot.stop("CAPTURE_REVOKED");
+    revokeDevice(event?: Event) {
+      for (const [device, slot] of jobs) {
+        const permission = device === "microphone" ? "foregroundMicrophone" : "foregroundCamera";
+        if (slot.automatic && revokedDevice(event, permission)) slot.stop("CAPTURE_REVOKED");
+      }
     },
     stopAll,
     dispose() {

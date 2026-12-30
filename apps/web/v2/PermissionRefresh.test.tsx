@@ -4,21 +4,32 @@ import type { Listing } from "../../../platform/sdk/src/client";
 import { Permission } from "./runtime";
 
 const test = vi.hoisted(() => ({
+  platform: "android",
+  browser: false,
+  storageStatus: vi.fn(),
   grants: [] as string[],
   canStore: false,
   connected: true,
 }));
+vi.mock("./browser/connection", () => ({ browserBackend: () => test.browser }));
 vi.mock("./connection", () => ({
-  native: true,
+  get native() {
+    return test.platform !== "web";
+  },
   windowsClient: false,
-  hostPlatform: "android",
+  get hostPlatform() {
+    return test.platform;
+  },
   desktopTarget: "",
   preferences: {},
   hotelReachable: () => true,
   rpc: async (op: string) => {
     if (!test.connected) throw Error("OFFLINE");
     if (op === "permissions") return [...test.grants];
-    if (op === "offlineStatus") return { canStore: test.canStore, installed: false };
+    if (op === "offlineStatus") {
+      test.storageStatus();
+      return { canStore: test.canStore, installed: false };
+    }
     if (op === "revoke") test.grants = [];
     return {};
   },
@@ -55,7 +66,15 @@ const item: Listing = {
     requirements: { localState: "draft" },
   },
 };
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  test.grants = [];
+  test.connected = true;
+  test.canStore = false;
+  test.browser = false;
+  test.platform = "android";
+  test.storageStatus.mockClear();
+});
 it("checks retention before granting and reconciles grants on open failure, revocation and reconnection", async () => {
   const errors: unknown[] = [];
   const run = (fn: () => Promise<unknown>) => {
@@ -98,3 +117,79 @@ it("checks retention before granting and reconciles grants on open failure, revo
   await waitFor(() => expect(test.grants).toEqual([]));
   await screen.findByText("授权并打开");
 });
+
+it.each([
+  { host: "browser", retain: false, temporary: true, check: false },
+  { host: "browser", retain: true, temporary: false, check: true },
+  { host: "browser", retain: undefined, temporary: false, check: true },
+  { host: "remote", retain: true, temporary: true, check: false },
+  { host: "windows", retain: false, temporary: false, check: true },
+  { host: "android", retain: false, temporary: false, check: true },
+])(
+  "checks a declared online journal on $host with retention $retain",
+  async ({ host, retain, temporary, check }) => {
+    test.platform = host === "browser" || host === "remote" ? "web" : host;
+    test.browser = host === "browser";
+    const entry = {
+      ...item,
+      manifest: {
+        ...item.manifest,
+        localObjects: false,
+        requirements: { localState: "ledger", temporaryState: true, offline: "online" },
+      },
+    };
+    const open = vi.fn(async () => {});
+    render(
+      <Permission
+        entry={entry}
+        run={(fn) => void fn()}
+        launcher={{ open, close: vi.fn(), retainLocalData: retain }}
+      />,
+    );
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "授权并打开" });
+    expect(test.storageStatus).toHaveBeenCalledTimes(Number(check));
+    expect(button.disabled).toBe(!temporary);
+    if (temporary) {
+      const message = screen.getByText(/长期授权不会延长数据保留时间/);
+      expect(message.textContent).toContain(host === "browser" ? "浏览器" : "此站点");
+      fireEvent.click(button);
+      await waitFor(() => expect(open).toHaveBeenCalledOnce());
+    } else {
+      expect(screen.queryByText(/长期授权不会延长数据保留时间/)).toBeNull();
+      expect(open).not.toHaveBeenCalled();
+    }
+  },
+);
+
+it.each([
+  { temporaryState: false, offline: "online", localObjects: false },
+  { temporaryState: true, offline: "verified", localObjects: false },
+  { temporaryState: true, offline: "online", localObjects: true },
+])(
+  "does not downgrade a persistent browser store for $offline and local objects $localObjects",
+  async ({ temporaryState, offline, localObjects }) => {
+    test.platform = "web";
+    test.browser = true;
+    const entry = {
+      ...item,
+      manifest: {
+        ...item.manifest,
+        localObjects,
+        requirements: { localState: "ledger", temporaryState, offline },
+      },
+    };
+    const open = vi.fn();
+    render(
+      <Permission
+        entry={entry}
+        run={(fn) => void fn()}
+        launcher={{ open, close: vi.fn(), retainLocalData: false }}
+      />,
+    );
+    const button = await screen.findByRole<HTMLButtonElement>("button", { name: "授权并打开" });
+    expect(test.storageStatus).toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+    expect(screen.queryByText(/长期授权不会延长数据保留时间/)).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+  },
+);

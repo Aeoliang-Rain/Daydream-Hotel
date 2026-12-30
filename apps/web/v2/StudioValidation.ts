@@ -1,10 +1,15 @@
-import { validVerification } from "../../../platform/sdk/src/privacy-declaration";
+import { uiActions } from "../../../platform/sdk/src/action-dependencies";
+import {
+  validResourcePrivacy,
+  validVerification,
+} from "../../../platform/sdk/src/privacy-declaration";
 import {
   type Program,
   bytes,
   supportsProgram,
   verifyProgram,
 } from "../../../platform/sdk/src/program";
+import { validWindowRules } from "../../../platform/sdk/src/windows";
 import { invokeWorker } from "./StudioWasm";
 import { boundWasm } from "./StudioWasmCheck";
 const check = (v: unknown, code = "INVALID_PACKAGE") => {
@@ -35,17 +40,6 @@ function set(xs: string[], choices?: string[]) {
     new Set(xs).size === xs.length &&
     xs.every((v) => key(v) && (!choices || choices.includes(v))) &&
     (!choices || xs.length > 0)
-  );
-}
-function concrete(value: string) {
-  const generic =
-    /^(?:个人信息|隐私数据|用户数据|用户信息|私人数据|用于优化体验|优化体验|personaldata|private|privatedata|userdata|data|other|todo|tbd|测试数据)$/i;
-  return (
-    text(value) &&
-    [...value].length >= 3 &&
-    !generic.test(value.replace(/[^\p{L}\p{N}]/gu, "")) &&
-    !/(:\/\/|@|-----begin|bearer |sk-|\d{7})/i.test(value) &&
-    / |[^\p{ASCII}]/u.test(value)
   );
 }
 export async function hash(bytes: Uint8Array<ArrayBuffer>) {
@@ -92,12 +86,7 @@ export async function validateSource(raw: string, lock?: string) {
       r.preferredHeight >= r.minHeight &&
       r.preferredWidth >= r.minWidth,
   );
-  for (const rule of r.windowRules ?? [])
-    check(
-      r.platforms.includes(rule.platform) &&
-        r.devices.includes(rule.device) &&
-        set(rule.windows, r.windows),
-    );
+  check(validWindowRules(r), "WINDOW_RULES");
   for (const resource of p.resources) {
     check(
       key(resource.id) &&
@@ -106,24 +95,7 @@ export async function validateSource(raw: string, lock?: string) {
         ["cloud", "local"].includes(resource.location),
     );
     check(validVerification(resource), "INVALID_VAULT_POLICY");
-    const privacy = resource.privacy;
-    if (resource.classification === "private") {
-      if (!privacy) throw Error("PRIVACY_DESCRIPTION_REQUIRED");
-      const { contents, purpose, revision } = privacy;
-      check(
-        Number.isSafeInteger(revision) &&
-          revision > 0 &&
-          text(purpose) &&
-          [...purpose].length >= 3 &&
-          Array.isArray(contents) &&
-          contents.length > 0 &&
-          contents.length <= 16 &&
-          new Set(contents).size === contents.length &&
-          contents.every((v) => concrete(v) && ![purpose, resource.id, resource.label].includes(v)),
-        "PRIVACY_DESCRIPTION_REQUIRED",
-      );
-    } else
-      check(resource.classification === "ordinary" && !privacy, "PRIVACY_DESCRIPTION_REQUIRED");
+    check(validResourcePrivacy(resource), "PRIVACY_DESCRIPTION_REQUIRED");
   }
   check(
     p.defaultFrontend &&
@@ -171,23 +143,10 @@ export async function validateSource(raw: string, lock?: string) {
       boundWasm(content, 16 * 16);
       await invokeWorker(content, undefined, 16, 3000, new AbortController().signal);
     }
-    for (const name of l.allow ?? []) {
-      const a = p.actions.find((x) => x.name === name);
-      const targetLayer = a ? p.layers[a.layer] : undefined;
-      const direct = a ? Object.hasOwn(l.requires, a.layer) : false;
-      const oneHop =
-        a && targetLayer?.role === "cloud"
-          ? Object.entries(l.requires).some(([mid, iface]) => {
-              const local = p.layers[mid];
-              return (
-                local?.role === "local" &&
-                local.interface === iface &&
-                local.requires[a.layer] === targetLayer.interface
-              );
-            })
-          : false;
+    if (l.allow?.length) {
+      const reachable = new Set(uiActions(p, name).map((action) => action.name));
       check(
-        a && l.role === "frontend" && (direct || oneHop) && a.audience.includes("ui"),
+        l.allow.every((action) => reachable.has(action)),
         "DEPENDENCIES",
       );
     }

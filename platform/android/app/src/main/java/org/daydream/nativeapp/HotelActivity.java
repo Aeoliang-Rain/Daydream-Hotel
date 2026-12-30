@@ -51,6 +51,7 @@ public final class HotelActivity extends Activity {
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
         if (code == CaptureConsent.REQUEST) CaptureConsent.finish(this, permissions, results);
+        if (code == ReminderReceiver.REQUEST) ReminderReceiver.finishRequest(this);
         if (location != null && code == LocationPermission.REQUEST) location.finishRequest();
     }
     static final long STOP_TIMEOUT_MS = 500L;
@@ -253,31 +254,30 @@ public final class HotelActivity extends Activity {
     private static boolean openLogin(String url,int callback,boolean tunnel,long attempt) {
         HotelActivity activity=owner;
         if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
-            url==null||!LoginActivity.valid(Uri.parse(url))||callback<1024||callback>65535)return false;
+            url==null||!tunnel||!LoginActivity.valid(Uri.parse(url))||callback<1024||callback>65535)return false;
         try{
             activity.loginAttempt = attempt;
             activity.startActivityForResult(new Intent(activity, LoginActivity.class)
                 .putExtra("target",url).putExtra("callback",callback)
-                .putExtra("tunnel",tunnel?callback:0), loginRequest(attempt));
+                .putExtra("tunnel",callback), loginRequest(attempt));
             return true;
         } catch (RuntimeException unavailable) {
             if (activity.loginAttempt == attempt) activity.loginAttempt = 0;
             return false;
         }
     }
-    private static boolean openApproval(String url,String token,int tunnel) {
+    private static boolean openApproval(String url,int tunnel) {
         HotelActivity activity=owner;
         if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
-            url==null||token==null||!ApprovalActivity.valid(Uri.parse(url)))return false;
+            url==null||!ApprovalActivity.valid(Uri.parse(url)))return false;
         try {
             Intent target;
-            if(token.isEmpty() && tunnel==0){
+            if(tunnel==0){
                 target=new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE);
             } else {
-                if(tunnel==0?!token.matches("[A-Za-z0-9_-]{43}"):
-                    (tunnel<1024||tunnel>65535||!token.isEmpty()))return false;
+                if(tunnel<1024||tunnel>65535)return false;
                 target=new Intent(activity,ApprovalActivity.class)
-                    .putExtra("target",url).putExtra("activation",token).putExtra("tunnel",tunnel);
+                    .putExtra("target",url).putExtra("tunnel",tunnel);
             }
             activity.startActivity(target);
             return true;
@@ -449,6 +449,13 @@ public final class HotelActivity extends Activity {
         }
     }
 
+    // The native account backend supplies both endpoints. No WebView decision is accepted.
+    private static int reviewConnection(String requestJson) {
+        return "approve".equals(
+                launchLocalJsonDialog(requestJson, LocalConsentActivity.MODE_ROUTE, "核对连接变更"))
+                ? 1 : 0;
+    }
+
     // Called by a Rust worker after the hotel confirmed the traveler identity.
     // Launches the isolated :localconsent process with FLAG_SECURE and zero JS bridge.
     @SuppressWarnings("deprecation")
@@ -511,16 +518,18 @@ public final class HotelActivity extends Activity {
             });
         }
     }
-    private static int chooseForRead(String summary){return ask(summary,true);}
+    private static int chooseForRead(String summary){return ask(summary,true,false,false);}
+    private static int confirmAction(String summary){return ask(summary,true,true,false);}
+    private static int chooseForNetwork(String summary){return ask(summary,true,false,true);}
     @SuppressWarnings("deprecation")
-    private static int ask(String summary, boolean privacy) {
+    private static int ask(String summary, boolean privacy, boolean confirmation, boolean network) {
         int cancelled = privacy ? 0 : -1;
         HotelActivity activity = owner;
         if (activity == null || summary == null ||
                 android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             return cancelled;
         }
-        long until = android.os.SystemClock.elapsedRealtime() + 110000;
+        long until = android.os.SystemClock.elapsedRealtime() + (confirmation ? 90000 : 110000);
         PendingConsent pending = new PendingConsent(UUID.randomUUID().toString(), privacy, until);
         try {
             while (owner == activity && !activity.foreground &&
@@ -539,8 +548,12 @@ public final class HotelActivity extends Activity {
                 long remain = Math.max(1000L, until - android.os.SystemClock.elapsedRealtime());
                 Intent intent = new Intent(activity, LocalConsentActivity.class)
                         .putExtra(LocalConsentActivity.EXTRA_MODE,
+                                confirmation ? LocalConsentActivity.MODE_CONFIRM :
+                                network ? LocalConsentActivity.MODE_NETWORK :
                                 privacy ? LocalConsentActivity.MODE_READ : LocalConsentActivity.MODE_LOGIN)
                         .putExtra(LocalConsentActivity.EXTRA_TITLE,
+                                confirmation ? "白日梦酒店 · 仅限本次操作" :
+                                network ? "白日梦酒店 · 确认梦境联网" :
                                 privacy ? "白日梦酒店 · 即将读取本地隐私数据" : "本次登录的本机权限")
                         .putExtra(LocalConsentActivity.EXTRA_SUMMARY, summary)
                         .putExtra(LocalConsentActivity.EXTRA_REQUEST_ID, pending.requestId)
@@ -637,6 +650,7 @@ public final class HotelActivity extends Activity {
         foreground = true;
         pausedSession = -1;
         if (location != null) location.resumeFiles();
+        applyOrientation(getResources().getConfiguration());
     }
     @Override protected void onPause() {
         foreground = false;
@@ -656,6 +670,45 @@ public final class HotelActivity extends Activity {
     private static final class HotelView extends WebView {
         final MutableContextWrapper context;
         final Uri origin;
+        String direction = "shell";
+        WebMessagePort displayPort;
+
+        void resetDisplay() {
+            if (displayPort != null) release(displayPort::close);
+            displayPort = null;
+            direction = "shell";
+        }
+
+        // Transferred only to this WebView's local main document. The channel carries
+        // display hints, never an account, grant, dream identity or business command.
+        private boolean isHotelDocument(String url) {
+            if (url == null) return false;
+            Uri target = Uri.parse(url);
+            return origin.getScheme().equals(target.getScheme())
+                    && origin.getEncodedAuthority().equals(target.getEncodedAuthority())
+                    && ("/".equals(target.getPath()) || "/index.html".equals(target.getPath()));
+        }
+        void connectDisplay(String url) {
+            // Activation consumes the initial URL fragment before onPageFinished.
+            if (displayPort != null || !"traveler".equals(BuildConfig.PRODUCT)
+                    || !isHotelDocument(url) || !isHotelDocument(getUrl())) return;
+            WebMessagePort[] channel = createWebMessageChannel();
+            displayPort = channel[0];
+            displayPort.setWebMessageCallback(new WebMessagePort.WebMessageCallback() {
+                @Override public void onMessage(WebMessagePort port, WebMessage message) {
+                    if (port != displayPort) return;
+                    String request = message.getData();
+                    if (!"portrait".equals(request) && !"landscape".equals(request)
+                            && !"both".equals(request) && !"shell".equals(request)) return;
+                    direction = request;
+                    HotelActivity host = owner;
+                    if (host != null && host.activeHotel(HotelView.this)) {
+                        host.applyOrientation(host.getResources().getConfiguration());
+                    }
+                }
+            });
+            postWebMessage(new WebMessage("daydream-display-1", new WebMessagePort[]{channel[1]}), origin);
+        }
 
         HotelView(MutableContextWrapper context, Uri origin) {
             super(context);
@@ -788,9 +841,7 @@ public final class HotelActivity extends Activity {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::navigateBack);
         }
         DaydreamUi.applySystemBars(this, DaydreamUi.isNight(this));
-        if (getResources().getConfiguration().smallestScreenWidthDp < 600) {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
-        }
+        applyOrientation(getResources().getConfiguration());
         Object previous = getLastNonConfigurationInstance();
         if (previous instanceof RetainedWindow retained) {
             offered = retained;
@@ -825,8 +876,27 @@ public final class HotelActivity extends Activity {
         });
     }
 
+    static int displayOrientation(int smallestWidth, String direction) {
+        if (smallestWidth >= 600) return ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+        if ("landscape".equals(direction)) return ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        if ("both".equals(direction)) return ActivityInfo.SCREEN_ORIENTATION_USER;
+        return ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+    }
+
+    private void applyOrientation(Configuration config) {
+        HotelView page = browser;
+        int desired = displayOrientation(config.smallestScreenWidthDp,
+                page == null ? "shell" : page.direction);
+        if (getRequestedOrientation() != desired) setRequestedOrientation(desired);
+        if (page != null && page.displayPort != null) {
+            String shape = config.smallestScreenWidthDp < 600 ? "phone" : "tablet";
+            release(() -> page.displayPort.postMessage(new WebMessage(shape)));
+        }
+    }
+
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        applyOrientation(newConfig);
         boolean night = DaydreamUi.isNight(newConfig);
         DaydreamUi.applySystemBars(this, night);
         if (activeNotice != null && !activeNotice.isComplete()) {
@@ -920,6 +990,7 @@ public final class HotelActivity extends Activity {
     private void openHotel(String receipt) {
         activeNotice = null;
         System.loadLibrary("daydream_native");
+        if ("traveler".equals(BuildConfig.PRODUCT)) NetworkMonitor.install(getApplicationContext());
         if (offered != null) {
             RetainedWindow previous = offered;
             offered = null;
@@ -966,6 +1037,7 @@ public final class HotelActivity extends Activity {
                 page.context.setBaseContext(this);
                 browser = page;
                 mountBrowser();
+                applyOrientation(getResources().getConfiguration());
                 page.onResume();
                 acceptShortcut(getIntent());
                 return;
@@ -1062,6 +1134,16 @@ public final class HotelActivity extends Activity {
         browser.setWebViewClient(new WebViewClient(){
             @Override public void onPageStarted(WebView w, String target, android.graphics.Bitmap icon) {
                 if (location != null) location.files.cancel();
+                if (w == browser) {
+                    browser.resetDisplay();
+                    applyOrientation(getResources().getConfiguration());
+                }
+            }
+            @Override public void onPageFinished(WebView w, String target) {
+                if (w == browser) {
+                    browser.connectDisplay(target);
+                    applyOrientation(getResources().getConfiguration());
+                }
             }
             @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest req){
                 Uri u=req.getUrl();
@@ -1125,6 +1207,7 @@ public final class HotelActivity extends Activity {
     private static void releasePage(HotelView page, long abandonedGeneration) {
         try {
             if (page != null) {
+                release(page::resetDisplay);
                 release(page::stopLoading);
                 release(page::destroy);
             }
@@ -1137,6 +1220,7 @@ public final class HotelActivity extends Activity {
         }
     }
     @Override protected void onDestroy(){
+        ReminderReceiver.finishRequest(this);
         if (claiming != null) {
             claiming.discard();
             claiming = null;

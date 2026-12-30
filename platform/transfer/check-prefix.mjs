@@ -1,14 +1,14 @@
 // Isolated OIDC test issuer. Never use test signing identities for deployment.
+import { admissionMatrix, throughHotel } from "../checks/web-admission-matrix.mjs";
+import { confirmWeb } from "../checks/web-confirm.mjs";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
+import { id, processesIn, testIssuer } from "../checks/loopback-login.mjs";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { syntheticPolicy, syntheticReceipt } from "../verify-legal.mjs";
+import { syntheticReceipt } from "../verify-legal.mjs";
 import { testPort } from "./test-port.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ddh-route-"));
@@ -18,85 +18,21 @@ const member = randomUUID();
 const auth = "https://auth.example.test";
 const issuer = `${auth}/auth/v1/`;
 const path = "/daydream/hotel/";
-const id = () => randomBytes(32).toString("base64url");
 const products = ["traveler", "studio", "admin"];
 const keys = Object.fromEntries(products.map((p) => [p, id()]));
 const site = (p) => `https://${p}.example.test`;
 const cb = (p) => `${site(p) + path}client/callback`;
-const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-const header = { alg: "EdDSA", kid: "one", typ: "JWT" };
-const encoded = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
-let ticket;
-const provider = createServer(async (req, res) => {
-  res.setHeader("content-type", "application/json");
-  const send = (value) => res.end(JSON.stringify(value));
-  if (req.url === "/ready")
-    return send({ id: instance, legal: syntheticPolicy, modes: ["external"], loginRevision: 0 });
-  if (req.url === "/jwks")
-    return send({
-      keys: [{ ...publicKey.export({ format: "jwk" }), kid: "one", alg: "EdDSA", use: "sig" }],
-    });
-  if (req.url === "/v2") return send({ id: member, name: "test" });
-  if (req.url !== "/token") {
-    res.statusCode = 404;
-    return send({});
-  }
-  let body = "";
-  for await (const buf of req) body += buf;
-  const q = new URLSearchParams(body);
-  assert.equal(q.get("redirect_uri"), cb(ticket.product));
-  assert.equal(q.get("client_id"), ticket.product);
-  assert.equal(
-    createHash("sha256").update(q.get("code_verifier")).digest("base64url"),
-    ticket.challenge,
-  );
-  const now = Math.floor(Date.now() / 1000);
-  const claims = {
-    aud: ticket.product,
-    iss: issuer,
-    sub: member,
-    nonce: ticket.nonce,
-    iat: now,
-    exp: now + 300,
-    auth_time: now,
-  };
-  const content = `${encoded(header)}.${encoded(claims)}`;
-  send({
-    id_token: `${content}.${sign(null, Buffer.from(content), privateKey).toString("base64url")}`,
-  });
-});
+const { provider, codes } = testIssuer({ auth, instance, member, products, cb });
 provider.listen(await testPort(), "127.0.0.1");
 await once(provider, "listening");
 const base = `http://127.0.0.1:${provider.address().port}`;
-const processes = [];
-async function start(name, env, ok = true) {
-  const bind = `127.0.0.1:${await testPort()}`;
-  const child = spawn(join(bins, name + (process.platform === "win32" ? ".exe" : "")), [], {
-    cwd: root,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "ignore"],
-    env: {
-      SystemRoot: process.env.SystemRoot,
-      PATH: process.env.PATH,
-      TEMP: root,
-      HOME: root,
-      HOTEL_BIND: bind,
-      ...env,
-    },
-  });
-  processes.push(child);
-  let listening = false;
-  child.stdout.on("data", (part) => {
-    listening ||= part.toString().includes("listening on");
-  });
-  for (let n = 0; n < 200 && !listening && child.exitCode === null; n++) await delay(25);
-  assert.equal(listening, ok);
-  if (!ok) assert.notEqual(child.exitCode, null);
-  return `http://${bind}`;
-}
+const { start, stop } = processesIn(root, bins);
 
 try {
-  const identity = { IDENTITY_ORIGIN: auth, IDENTITY_UPSTREAM: base };
+  const identity = {
+    IDENTITY_ORIGIN: auth, IDENTITY_UPSTREAM: base, IDENTITY_UI: "hotel",
+    HOTEL_VISIT_KEY: id(), PRIVACY_HOTEL_ENTRY: base,
+  };
   for (const p of products) {
     identity[`IDENTITY_KEY_${p.toUpperCase()}`] = keys[p];
     identity[`IDENTITY_WEB_CALLBACK_${p.toUpperCase()}`] = cb(p);
@@ -141,6 +77,11 @@ try {
       OIDC_JWKS: `${base}/jwks`,
       OIDC_TOKEN: `${base}/token`,
     };
+    // Distinguish a missing gateway from a disabled web deployment.
+    await start(product, { ...env, ENABLE_WEB: "1", PUBLIC_PATH: path }, false);
+    env.IDENTITY_GATEWAY = gate;
+    await start(product, { ...env, ENABLE_WEB: "1", PUBLIC_PATH: path }, false);
+    env.IDENTITY_KEY = keys[product];
     await start(product, env, false);
     if (product === "traveler")
       for (const invalid of ["/second", "/a//", "//evil/", "/a/../b/", "/%2f/", "/a?x/"])
@@ -157,10 +98,13 @@ try {
         headers: { origin, "x-daydream": "4" },
       });
       assert.equal(login.status, 200);
-      const cookie = login.headers.get("set-cookie").split(";")[0];
-      const q = new URL((await login.json()).authorize).searchParams;
+      const cookie = login.headers.getSetCookie().find((s) =>
+        s.startsWith("__Host-ddh-" + product + "-pending=")).split(";")[0];
+      const startUrl = new URL((await login.json()).authorize);
+      assert.equal(startUrl.origin, auth);
+      const { q, target } = await throughHotel({ gateway: gate, startUrl, product, complete });
       assert.equal(q.get("redirect_uri"), cb(product));
-      ticket = { product, nonce: q.get("nonce"), challenge: q.get("code_challenge") };
+      assert.equal(target.origin + target.pathname, cb(product));
       assert.equal(await grant(product, q, cb(product)), 200);
       if (product === "traveler")
         assert.equal(await grant(product, q, `${origin}/client/callback`, noBindings), 403);
@@ -172,24 +116,30 @@ try {
       ]) {
         assert.equal(await grant(product, q, bad), bad.includes("?") ? 400 : 403);
       }
-      const url = `${endpoint}/client/callback?state=${q.get("state")}${complete ? "&code=one" : ""}`;
+      const url = endpoint + "/client/callback" + target.search;
       const reply = await fetch(url, { headers: { cookie }, redirect: "manual" });
       assert.equal(reply.status, 303);
-      assert.equal(reply.headers.get("location"), path + (complete ? "" : "?cancelled"));
+      if (complete) {
+        await confirmWeb(endpoint, reply, { product, prefix: path, completed: (response) => {
+          assert.equal(response.headers.location, path);
+          assert(response.headers["set-cookie"].some((v) =>
+            /HttpOnly; SameSite=Strict; Path=\/; Max-Age=\d+; Secure/.test(v)
+          ));
+        } });
+      } else {
+        assert.equal(reply.headers.get("location"), path + "?cancelled");
+      }
       assert.equal((await fetch(url, { headers: { cookie }, redirect: "manual" })).status, 401);
-      if (complete)
-        assert(
-          /HttpOnly; SameSite=Strict; Path=\/; Max-Age=\d+; Secure/.test(
-            reply.headers.get("set-cookie"),
-          ),
-        );
+
     }
     console.log(
       product,
       "disabled by default, exact identity origin, product callback, S256, redirect, cancel and replay OK",
     );
   }
+  await admissionMatrix({ products, base, auth, keys, start, root, id, instance, member, syntheticReceipt });
+  assert.equal(codes.size, 0, "unredeemed authorization code");
 } finally {
-  for (const child of processes) if (child.exitCode === null) child.kill();
+  await stop();
   provider.close();
 }

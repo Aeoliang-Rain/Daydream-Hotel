@@ -4,25 +4,29 @@ import {
   type RecordPolicy,
   type RecordSchema,
   type TableMode,
+  type TablePermission,
   recordAdministration,
 } from "../../../platform/sdk/src/records";
 import { rpc } from "./connection";
 
+import { tableModes as labels, tablePermissions } from "./TableDescriptions";
+
 const api = recordAdministration(rpc);
-const labels = { strict: "严格", mixed: "混合", free: "自由" };
+
 const modes: TableMode[] = ["strict", "mixed", "free"];
 const names = (allowed: TableMode[]) =>
   modes
     .filter((x) => allowed.includes(x))
     .map((x) => labels[x])
     .join("、") || "无";
-const example = (mode: TableMode) =>
+const example = (mode: TableMode, permission: TablePermission) =>
   JSON.stringify(
     {
       version: 1,
       tables: {
         journey: {
           mode,
+          permission,
           columns:
             mode === "free"
               ? {}
@@ -37,10 +41,13 @@ const example = (mode: TableMode) =>
     2,
   );
 
-function StudioTables({ settings }: { settings: RecordPolicy }) {
+export function StudioTables({ settings }: { settings: RecordPolicy }) {
   const allowed = modes.filter((x) => settings.modes.includes(x));
-  const [selected, pick] = useState(allowed[0]);
-  const [draft, edit] = useState(selected ? example(selected) : "");
+  const [selected, pick] = useState<TableMode | undefined>(
+    allowed.includes("strict") ? "strict" : undefined,
+  );
+  const [permission, setPermission] = useState<TablePermission>("own");
+  const [draft, edit] = useState(selected ? example(selected, "own") : "");
   const [changed, mark] = useState(false);
   const [protectedData, protect] = useState(false);
   const [busy, wait] = useState(false);
@@ -64,7 +71,9 @@ function StudioTables({ settings }: { settings: RecordPolicy }) {
       const result = await api.draft(schema, protectedData);
       if (result.revision !== settings.revision) throw Error("REVIEW_REQUIRED");
       const summary = Object.entries(result.tables)
-        .map(([id, mode]) => `${id} · ${labels[mode]}`)
+        .map(([id, { mode, permission }]) =>
+          [id, `${labels[mode]}结构`, tablePermissions[permission]].join(" · "),
+        )
         .join("，");
       show(summary || "仅使用键值存储");
     } catch (error) {
@@ -73,7 +82,7 @@ function StudioTables({ settings }: { settings: RecordPolicy }) {
         reason === "TABLE_MODE_DISABLED" || reason === "REVIEW_REQUIRED"
           ? "酒店已调整开放范围，请保留草稿并重新读取。"
           : reason === "INVALID_RECORD"
-            ? "校验失败。请检查表名、字段类型、模式和共享范围。"
+            ? "校验失败。请检查表名、字段类型、结构模式和表权限。"
             : "未能校验，请检查连接或重新读取。",
       );
     } finally {
@@ -84,26 +93,51 @@ function StudioTables({ settings }: { settings: RecordPolicy }) {
     <div className="stack">
       <span>本酒店允许的表结构 · {names(allowed)}</span>
       {allowed.length > 0 ? (
-        <Field label="新建表的默认模式">
-          <Select
-            disabled={busy}
-            value={selected && allowed.includes(selected) ? selected : allowed[0]}
-            onChange={(e) => {
-              const next = e.target.value as TableMode;
-              pick(next);
-              if (!changed) {
-                edit(example(next));
+        <>
+          <Field label="新建表示例的结构模式">
+            <Select
+              disabled={busy || changed}
+              value={selected && allowed.includes(selected) ? selected : ""}
+              onChange={(e) => {
+                const next = e.target.value as TableMode;
+                pick(next);
+                if (!changed) {
+                  edit(example(next, permission));
+                  reset();
+                }
+              }}
+            >
+              {!allowed.includes("strict") && (
+                <option value="" disabled>
+                  严格结构未开放，请选择结构
+                </option>
+              )}
+              {allowed.map((x) => (
+                <option value={x} key={x}>
+                  {labels[x]}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field label="新建表示例的权限" hint="未指定时为本人读写。结构模式不改变访问权限。">
+            <Select
+              value={permission}
+              disabled={busy || changed}
+              onChange={(event) => {
+                const next = event.target.value as TablePermission;
+                setPermission(next);
+                if (selected) edit(example(selected, next));
                 reset();
-              }
-            }}
-          >
-            {allowed.map((x) => (
-              <option value={x} key={x}>
-                {labels[x]}
-              </option>
-            ))}
-          </Select>
-        </Field>
+              }}
+            >
+              {Object.entries(tablePermissions).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </Select>
+          </Field>
+        </>
       ) : (
         <p>管理员尚未开放数据表，可校验仅使用键值存储的定义。</p>
       )}
@@ -127,7 +161,12 @@ function StudioTables({ settings }: { settings: RecordPolicy }) {
           }}
         />
       </Field>
-      {changed && <small>模式选择仅影响新建示例，已编辑的草稿保持原样。</small>}
+      {changed && (
+        <small>
+          正在编辑草稿。每张表可分别设置 mode 和
+          permission，省略时默认为严格结构和本人读写。以酒店校验结果为准。
+        </small>
+      )}
       <Checkbox
         label="按隐私数据库校验，仅限本人"
         checked={protectedData}
@@ -225,10 +264,10 @@ function AdminTables({
               </bdi>
               <ul>
                 {Object.entries(db.tables)
-                  .filter(([, mode]) => !selected.includes(mode))
-                  .map(([name, mode]) => (
+                  .filter(([, { mode }]) => !selected.includes(mode))
+                  .map(([name, { mode, permission }]) => (
                     <li key={name}>
-                      <bdi>{name}</bdi> · {labels[mode]}
+                      <bdi>{name}</bdi> · {labels[mode]}结构 · {tablePermissions[permission]}
                     </li>
                   ))}
               </ul>
@@ -271,7 +310,7 @@ export function RecordPolicyPanel({ admin }: { admin: boolean }) {
         if (e.currentTarget.open && !policy && !busy) void reload();
       }}
     >
-      <summary>数据表结构</summary>
+      <summary>数据表结构与权限</summary>
       <div className="stack" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
         <div className="row">
           <Button disabled={busy} onClick={reload}>

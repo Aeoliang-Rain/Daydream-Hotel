@@ -1,102 +1,111 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import init, { DeviceVault } from "./dist/device/device.js";
+import init, { DeviceVault, openSyncCachePacket } from "./dist/device/device.js";
 
 await init({
   module_or_path: await readFile(new URL("./dist/device/device_bg.wasm", import.meta.url)),
 });
-const one = new DeviceVault("hotel", "alice", "a");
-const two = new DeviceVault("hotel", "bob", "b");
-const a = one.publicIdentity();
-const b = two.publicIdentity();
-const ctx = JSON.stringify({ app: "dream", session: "s", epoch: "one", roster: "v1" });
-const time = 10000n;
-const grant = one.grant(ctx, b, two.issue(time), time);
-assert.throws(() => two.accept(ctx.replace("dream", "other"), a, grant), /UNTRUSTED_DEVICE/);
-two.accept(ctx, a, grant);
-assert.throws(() => two.accept(ctx, a, grant), /REPLAY/);
-const first = one.send(ctx, "1", "第一封");
-const next = one.send(ctx, "2", "第二封");
-assert(!first.includes("第一封"));
-const changed = JSON.parse(first);
-changed.chainStep++;
-assert.throws(() => two.receive(ctx, a, JSON.stringify(changed)), /INTEGRITY/);
-assert.equal(two.receive(ctx, a, next), "第二封");
-const key = crypto.getRandomValues(new Uint8Array(32));
-const saved = two.protect(key);
-two.free();
-assert.throws(() => DeviceVault.resume(a, key, saved), /INTEGRITY/);
-assert.throws(() => DeviceVault.resume(b, new Uint8Array(32), saved), /INTEGRITY/);
-assert.throws(() => DeviceVault.resume(b, key, saved.slice(1)), /INTEGRITY/);
-const restored = DeviceVault.resume(b, key, saved);
-key.fill(0);
-assert.throws(() => restored.receive(ctx, a, next), /REPLAY/);
-assert.equal(restored.receive(ctx, a, first), "第一封");
-one.accept(ctx, b, restored.grant(ctx, a, one.issue(time), time));
-assert.equal(one.receive(ctx, b, restored.send(ctx, "3", "收到")), "收到");
-one.retire(ctx, b);
-assert.throws(() => one.send(ctx, "4", "不可发送"), /MISSING_KEY/);
-restored.free();
-one.free();
-console.log("Device WASM exchange, grant scope, tamper, protected resume and revocation OK");
-
 {
-  const first = new DeviceVault("hotel", "new", "aa");
-  const second = new DeviceVault("hotel", "new", "bb");
-  const context = JSON.stringify({ app: "sample", session: "room", epoch: "1", roster: "devices" });
-  const from = first.publicIdentity();
-  const to = second.publicIdentity();
+  // A managed room uses the standard MLS library and keeps only the exact
+  // unacknowledged ciphertext in its device outbox.
+  const id = () => crypto.randomUUID();
+  const bytes = (s) => new TextEncoder().encode(s);
+  const dream = id();
+  const room = id();
+  const gid = Buffer.from(room.replaceAll("-", ""), "hex").toString("base64");
+  const alice = new DeviceVault("hotel", "alice", "a");
+  const bob = new DeviceVault("hotel", "bob", "b");
+  const from = alice.publicIdentity();
+  const to = bob.publicIdentity();
+  const initial = JSON.parse(alice.mlsCreateRoom(gid, dream));
+  const add = JSON.parse(alice.mlsPrepareAddMember(gid, JSON.parse(bob.mlsGenerateKeyPackage()).packageB64));
   const wrap = crypto.getRandomValues(new Uint8Array(32));
-  const targets = JSON.stringify([{ device: JSON.parse(to), key: JSON.parse(second.issue(time)) }]);
-  const body = "保留历史和未确认的消息";
-  const sent = first.prepare(context, targets, "unique", body, time);
-  const saved = first.protect(wrap);
-  first.free();
-  assert.ok(!sent.includes(body));
-  assert.ok(!Buffer.from(saved).includes(Buffer.from(body)));
-  const again = DeviceVault.resume(from, wrap, saved);
-  assert.equal(again.delivery(context, "unique", false), sent);
-  assert.throws(() => again.delivery(ctx, "unique", true), /UNTRUSTED/);
-  const { packet, grants } = JSON.parse(sent);
-  const item = JSON.stringify(packet);
-  assert.equal(again.reopen(context, from, "null", item), body);
-  again.delivery(context, "unique", true);
-  assert.throws(() => again.delivery(context, "unique", false), /MISSING_KEY/);
-  const envelope = JSON.stringify(grants[0]);
-  assert.equal(second.reopen(context, from, envelope, item), body);
-  const cache = second.protect(wrap);
-  second.free();
-  const loaded = DeviceVault.resume(to, wrap, cache);
-  assert.equal(loaded.reopen(context, from, envelope, item), body);
-  assert.throws(() => loaded.reopen(ctx, from, envelope, item), /UNTRUSTED/);
-  const mediaId = crypto.randomUUID();
+  const restart = DeviceVault.resume(from, wrap, alice.protect(wrap));
+  alice.free();
+  const waiting = JSON.parse(restart.mlsPendingMembership(gid, 0n, initial.treeHashHex));
+  assert.deepEqual(waiting.bundle, add);
+  assert.deepEqual(waiting.addedDevices, [{ travelerId: "bob", deviceId: "b", historyMode: "after_join" }]);
+  assert.throws(() => restart.mlsPendingMembership(gid, 1n, initial.treeHashHex));
+  assert.throws(() => restart.mlsProcessCommit(gid, add.commitB64, initial.treeHashHex));
+  restart.mlsProcessCommit(gid, add.commitB64, add.nextTreeHashHex);
+  assert.equal(restart.mlsPendingMembership(gid, 1n, add.nextTreeHashHex), "null");
+  assert.throws(() => bob.mlsJoinRoom(add.welcomeB64, gid, 2n, dream));
+  bob.mlsJoinRoom(add.welcomeB64, gid, 1n, dream);
+  assert.throws(() => bob.mlsJoinRoom(add.welcomeB64, gid, 1n, dream));
+  assert.throws(() => bob.mlsRequireMode(gid, false));
+  assert.throws(() => restart.mlsRequireDream(gid, id()));
+  const message = id();
+  const file = id();
+  const text = "第一封";
   const metadata = "protected-file-descriptor";
-  const file = JSON.parse(again.prepare(context, "[]", "file", metadata, time, mediaId)).packet;
-  assert.equal(file.envelopeKind, "media");
-  assert.deepEqual(file.mediaIds, [mediaId]);
-  assert.ok(!JSON.stringify(file).includes(metadata));
-  assert.throws(() =>
-    loaded.reopen(
-      context,
-      from,
-      envelope,
-      JSON.stringify({ ...file, mediaIds: [crypto.randomUUID()] }),
-    ),
-  );
-  assert.throws(() =>
-    loaded.reopen(
-      context,
-      from,
-      envelope,
-      JSON.stringify({ ...file, envelopeKind: "text", mediaIds: [] }),
-    ),
-  );
-  assert.equal(loaded.reopen(context, from, envelope, JSON.stringify(file)), metadata);
-  console.log("Encrypted media descriptor binding and substitution rejection OK");
+  const coordinates = (key, attachment) =>
+    bytes(JSON.stringify(["daydream.delivery/1", room, "room", key, null, null, ...(attachment ? [attachment] : [])]));
+  const aad = coordinates(message);
+  const packet = JSON.parse(restart.mlsQueueDelivery(gid, message, bytes(text), aad));
+  const fileMsg = id();
+  const attachmentAad = coordinates(fileMsg, file);
+  assert.throws(() => restart.mlsQueueDelivery(gid, fileMsg, bytes(metadata), attachmentAad, id()));
+  assert.throws(() => restart.mlsQueueDelivery(gid, fileMsg, bytes(metadata), attachmentAad));
+  const attachment = JSON.parse(restart.mlsQueueDelivery(gid, fileMsg, bytes(metadata), attachmentAad, file));
+  assert.equal(attachment.fileId, file);
+  assert.ok(!JSON.stringify(attachment).includes(metadata));
+  assert.throws(() => restart.mlsQueueDelivery(gid, message, bytes("again"), aad), /REPLAY/);
+  const saved = restart.protect(wrap);
+  restart.free();
+  assert.ok(!Buffer.from(saved).includes(bytes(metadata)));
+  assert.throws(() => DeviceVault.resume(to, wrap, saved), /INTEGRITY/);
+  assert.throws(() => DeviceVault.resume(from, new Uint8Array(32), saved), /INTEGRITY/);
+  assert.throws(() => DeviceVault.resume(from, wrap, saved.slice(1)), /INTEGRITY/);
+  const restored = DeviceVault.resume(from, wrap, saved);
+  restored.mlsRequireDream(gid, dream);
+  restored.mlsRequireMode(gid, true);
+  assert.deepEqual(JSON.parse(restored.mlsPendingDelivery(gid, message)), packet);
+  assert.deepEqual(JSON.parse(restored.mlsPendingDelivery(gid, fileMsg)), attachment);
+  const list = (v) => JSON.parse(v.mlsListPendingDeliveries(gid));
+  assert.deepEqual(list(restored), [
+    { id: message, attachment: false }, { id: fileMsg, attachment: true },
+  ].sort((a, b) => (a.id < b.id ? -1 : 1)));
+  assert.deepEqual(list(bob), []);
+  assert.throws(() => restored.mlsDiscardDelivery(gid, message, attachment.ciphertextB64), /INTEGRITY/);
+  assert.throws(() => restored.mlsDiscardDelivery(gid, id(), packet.ciphertextB64), /MISSING_KEY/);
+  assert.throws(() => restored.mlsSettleDelivery(gid, message, attachment.ciphertextB64), /INTEGRITY/);
+  assert.deepEqual(JSON.parse(restored.mlsPendingDelivery(gid, message)), packet);
+  const read = (device, delivery, expected, data) => {
+    const value = JSON.parse(device.mlsOpenDelivery(gid, delivery.ciphertextB64));
+    assert.equal(value.plaintextB64, Buffer.from(expected).toString("base64"));
+    assert.equal(value.aadB64, Buffer.from(data).toString("base64"));
+    assert.equal(value.sender.deviceId, "a");
+    assert.equal(value.epoch, 1);
+  };
+  read(restored, packet, text, aad);
+  read(restored, attachment, metadata, attachmentAad);
+  assert.throws(() => bob.mlsOpenDelivery(gid, packet.ciphertextB64.slice(1)));
+  read(bob, attachment, metadata, attachmentAad);
+  const loaded = DeviceVault.resume(to, wrap, bob.protect(wrap));
+  bob.free();
+  read(loaded, attachment, metadata, attachmentAad);
+  assert.throws(() => loaded.mlsDecryptApplication(gid, attachment.ciphertextB64));
+  read(loaded, packet, text, aad);
+  assert.equal(restored.mlsSettleDelivery(gid, message, packet.ciphertextB64), true);
+  assert.equal(restored.mlsPendingDelivery(gid, message), "null");
+  assert.deepEqual(list(restored), [{ id: fileMsg, attachment: true }]);
+  assert.throws(() => restored.mlsSettleDelivery(gid, message, packet.ciphertextB64), /MISSING_KEY/);
+  const removed = JSON.parse(restored.mlsPrepareRemoveMember(gid, JSON.stringify({
+    instanceId: "hotel", userId: "bob", deviceId: "b",
+  })));
+  const withdrawing = JSON.parse(restored.mlsPendingMembership(gid, 1n, add.nextTreeHashHex));
+  assert.deepEqual(withdrawing.removedDevices, ["b"]);
+  restored.mlsConfirmPendingCommit(gid, removed.commitB64, 2n, removed.nextTreeHashHex);
+  assert.equal(loaded.mlsProcessCommit(gid, removed.commitB64, removed.nextTreeHashHex), "null");
+  assert.throws(() => loaded.mlsOpenDelivery(gid, packet.ciphertextB64));
+  restored.mlsLeaveLocal(gid);
+  restored.mlsCreateRoom(gid, dream);
+  assert.equal(restored.mlsPendingDelivery(gid, fileMsg), "null");
+  assert.throws(() => restored.mlsOpenDelivery(gid, attachment.ciphertextB64));
   loaded.free();
-  again.free();
+  restored.free();
   wrap.fill(0);
-  console.log("Restart and verify cached messages, resend exact delivery, wipe receipt OK");
+  console.log("MLS room consent scope, dropped receipt, exact retry, attachment and removal OK");
 }
 
 {
@@ -105,32 +114,19 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   // exportSecret agreement & divergence, and passwordWrapKey/passwordUnwrapKey checks.
   const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
   const gid = b64("mls-room-check-1");
-  const legacy = new DeviceVault("hotel", "alice", "pc");
+  const alice = new DeviceVault("hotel", "alice", "pc");
   const bob = new DeviceVault("hotel", "bob", "phone");
   const carol = new DeviceVault("hotel", "carol", "tablet");
   const bobId = JSON.parse(bob.publicIdentity());
   const carolId = JSON.parse(carol.publicIdentity());
-  const aliceId = JSON.parse(legacy.publicIdentity());
-
-  // Reopen a historical group with no recorded dream. Reading never assigns
-  // ownership. Only a matching, freshly retrieved record restores its scope.
-  const g0 = JSON.parse(legacy.mlsCreateGroup(gid));
-  const legacyKey = crypto.getRandomValues(new Uint8Array(32));
-  const savedLegacy = legacy.protect(legacyKey);
-  legacy.free();
-  const alice = DeviceVault.resume(JSON.stringify(aliceId), legacyKey, savedLegacy);
-  legacyKey.fill(0);
-  assert.equal(g0.epoch, 0);
+  const aliceId = JSON.parse(alice.publicIdentity());
   const scopeA = "11111111-1111-4111-8111-111111111111";
   const scopeB = "22222222-2222-4222-8222-222222222222";
-  assert.throws(() => alice.mlsRequireDream(gid, scopeA));
-  assert.throws(() => alice.mlsRequireDream(gid, scopeB));
-  assert.throws(() => alice.mlsRecoverScope(gid, scopeA, 1n, g0.treeHashHex));
-  assert.throws(() => alice.mlsRecoverScope(gid, scopeA, 0n, "00".repeat(32)));
-  assert.throws(() => alice.mlsRequireDream(gid, scopeA));
-  alice.mlsRecoverScope(gid, scopeA, 0n, g0.treeHashHex);
+  const g0 = JSON.parse(alice.mlsCreateScoped(gid, scopeA));
+  assert.equal(g0.epoch, 0);
   alice.mlsRequireDream(gid, scopeA);
-  assert.throws(() => alice.mlsRecoverScope(gid, scopeB, 0n, g0.treeHashHex));
+  alice.mlsRequireMode(gid, false);
+  assert.throws(() => alice.mlsRequireMode(gid, true));
   assert.throws(() => alice.mlsRequireDream(gid, scopeB));
   const otherGroup = b64("mls-room-check-2");
   alice.mlsCreateScoped(otherGroup, scopeB);
@@ -161,6 +157,25 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   assert.equal(bobJoined.treeHashHex, g1.treeHashHex);
   // Forward secrecy: newly joined Bob cannot decrypt epoch 0 ciphertext
   assert.throws(() => bob.mlsDecryptApplication(gid, ct0));
+  // Delivery persists an authenticated local copy without weakening ordinary MLS replay checks.
+  const deliveryAad = new TextEncoder().encode("mailbox");
+  const sealed = JSON.parse(alice.mlsPrepareDelivery(
+    gid, new TextEncoder().encode("authenticated-delivery"), deliveryAad,
+  ));
+  assert.equal(sealed.epoch, 1);
+  assert(!JSON.stringify(sealed).includes("authenticated-delivery"));
+  const readDelivery = (vault) => {
+    const message = JSON.parse(vault.mlsOpenDelivery(gid, sealed.ciphertextB64));
+    assert.equal(message.epoch, 1);
+    assert.equal(message.sender.deviceId, aliceId.deviceId);
+    assert.equal(message.aadB64, b64("mailbox"));
+    assert.equal(message.plaintextB64, b64("authenticated-delivery"));
+  };
+  readDelivery(alice);
+  readDelivery(bob);
+  readDelivery(bob);
+  assert.throws(() => bob.mlsDecryptApplication(gid, sealed.ciphertextB64));
+  assert.throws(() => alice.mlsOpenDelivery(otherGroup, sealed.ciphertextB64));
   // Exported secret matches across active members at epoch 1 and diverges from epoch 0
   const sa1 = alice.mlsExportSecret(gid, new TextEncoder().encode("sync"), new Uint8Array(), 32);
   const sb1 = bob.mlsExportSecret(gid, new TextEncoder().encode("sync"), new Uint8Array(), 32);
@@ -173,6 +188,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   alice.free();
   const alice2 = DeviceVault.resume(JSON.stringify(aliceId), kAlice, savedAlice);
   kAlice.fill(0);
+  readDelivery(alice2);
   alice2.mlsRequireDream(gid, scopeA);
   alice2.mlsRequireDream(otherGroup, scopeB);
   assert.throws(() => alice2.mlsRequireDream(gid, scopeB));
@@ -293,6 +309,12 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     new TextEncoder().encode("private-sync-payload"),
   );
   assert(!syncPacketA1.includes("private-sync-payload"));
+  assert.equal(
+    new TextDecoder().decode(openSyncCachePacket("hotel", "alice", syncKeyA1, syncPacketA1, scopeA1)),
+    "private-sync-payload",
+  );
+  assert.throws(() => openSyncCachePacket("hotel", "bob", syncKeyA1, syncPacketA1, scopeA1));
+  assert.throws(() => openSyncCachePacket("other", "alice", syncKeyA1, syncPacketA1, scopeA1));
   assert.equal(
     new TextDecoder().decode(alice2.syncOpenItem(syncKeyA1, syncPacketA1, scopeA1)),
     "private-sync-payload",
@@ -426,7 +448,30 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     },
   };
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => {
+  let allowProof = true;
+  let proofContext = "room-login";
+  let proofBody;
+  globalThis.fetch = async (url, req) => {
+    if (url === "../client/rpc") {
+      assert.equal(req.headers["X-Daydream-Context"], proofContext);
+      const { command, data } = JSON.parse(req.body);
+      assert.equal(command, "roomDevice");
+      proofBody = req.body;
+      if (req.headers["X-Daydream-Worker"]) {
+        assert.match(data.requestDigest, /^[a-f0-9]{64}$/);
+        if (Object.hasOwn(data, "ref")) assert.equal(data.ref, true);
+        assert.equal(data.dreamCall, undefined);
+        assert.equal(data.ticket, undefined);
+        assert.deepEqual(Object.keys(data.args), ["groupIdB64"]);
+      } else {
+        assert.ok(data.dreamCall && data.device);
+      }
+      assert.ok(!("plaintext" in data.args) && !("plaintextB64" in data.args));
+      return Response.json({
+        approved: true, nonce: allowProof ? data.nonce : "stale",
+        op: data.op, device: data.device, groupIdB64: data.args.groupIdB64,
+      });
+    }
     const u = String(url);
     if (u.endsWith("device_bg.wasm")) {
       const bytes = await readFile(new URL("./dist/device/device_bg.wasm", import.meta.url));
@@ -457,13 +502,21 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     new Promise((resolve) => {
       const id = nextId++;
       replies.set(id, resolve);
-      globalThis.self.onmessage({ data: { id, ...payload } });
+      globalThis.self.onmessage({ data: { id, temporary: false, ...payload } });
     });
 
   const created = await callWorker({ instance: "inst-w", user: "alice-w", op: "create" });
   assert.equal(created.ok, true);
   const { generation, device } = created.value;
   const base = { instance: "inst-w", user: "alice-w", generation };
+  const dreamOne = "11111111-1111-4111-8111-111111111111";
+  const browserTicket = (dream, identity = device) => ({
+    context: "room-login",
+    business: {
+      dreamCall: crypto.randomUUID(), dream, device: identity.deviceId,
+      source: "local", digest: "d".repeat(64), epoch: 1,
+    },
+  });
 
   // Missing deviceId rejected with DEVICE_CHANGED
   const noDev = await callWorker({ ...base, op: "mlsGenerateKeyPackages", args: { count: 4 } });
@@ -473,8 +526,9 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   const commitsBeforeBatch = idbWriteCommits;
   const batchRes = await callWorker({
     ...base,
+    ...browserTicket(dreamOne),
     op: "mlsGenerateKeyPackages",
-    args: { deviceId: device.deviceId, count: 4 },
+    args: { deviceId: device.deviceId, dream: dreamOne, count: 4 },
   });
   assert.equal(batchRes.ok, true);
   assert.equal(batchRes.value.packages.length, 4);
@@ -503,6 +557,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     );
     const joined = await callWorker({
       ...base,
+      ...browserTicket(room.dream),
       op: "mlsJoinFromWelcome",
       args: {
         ...room,
@@ -515,38 +570,38 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     assert.equal(joined.value.treeHashHex, confirmed.treeHashHex);
     memberships.push(confirmed);
   }
+  const incoming = inviter.mlsEncryptApplication(
+    rooms[0].groupIdB64, new TextEncoder().encode("synthetic incoming"), new Uint8Array(),
+  );
   inviter.free();
   const otherAccount = await callWorker({ instance: base.instance, user: "other-w", op: "create" });
   assert.equal(otherAccount.ok, true);
   const beforeReopen = idbWriteCommits;
   for (const [index, room] of rooms.entries()) {
     const args = { ...room, deviceId: device.deviceId };
-    const summary = await callWorker({ ...base, op: "mlsGroupSummary", args });
+    const summary = await callWorker({ ...base, ...browserTicket(room.dream), op: "mlsGroupSummary", args });
     assert.equal(summary.ok, true);
     assert.equal(summary.value.treeHashHex, memberships[index].treeHashHex);
     assert.equal(summary.value.epoch, memberships[index].epoch);
     const differentDream = { ...args, dream: rooms[1 - index].dream };
-    const outside = await callWorker({ ...base, op: "mlsGroupSummary", args: differentDream });
+    const outside = await callWorker({
+      ...base, ...browserTicket(differentDream.dream), op: "mlsGroupSummary", args: differentDream,
+    });
     assert.equal(outside.ok, false);
     assert.equal(outside.value, undefined);
-    const restore = await callWorker({
-      ...base,
-      op: "mlsRecoverScope",
-      args: { ...differentDream, epoch: summary.value.epoch, treeHash: summary.value.treeHashHex },
-    });
-    assert.equal(restore.ok, false);
-    assert.equal(restore.value, undefined);
     assert.equal(idbWriteCommits, beforeReopen);
-    const reopened = await callWorker({ ...base, op: "mlsGroupSummary", args });
+    const reopened = await callWorker({ ...base, ...browserTicket(room.dream), op: "mlsGroupSummary", args });
     assert.equal(reopened.ok, true);
     assert.deepEqual(reopened.value, summary.value);
   }
   console.log("Two Worker dream memberships joined, persisted, reopened and read only in scope OK");
 
   // Create group, read-only summary skips commit, encrypt wipes Uint8Array
-  const gid = Buffer.from("worker-mls-room").toString("base64");
+  const explicitGroup = crypto.randomUUID();
+  const gid = Buffer.from(explicitGroup.replaceAll("-", ""), "hex").toString("base64");
   const grp = await callWorker({
     ...base,
+    ...browserTicket(rooms[0].dream),
     op: "mlsCreateGroup",
     args: {
       deviceId: device.deviceId,
@@ -559,6 +614,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   for (const dream of [undefined, "22222222-2222-4222-8222-222222222222"]) {
     const denied = await callWorker({
       ...base,
+      ...browserTicket(dream),
       op: "mlsGroupSummary",
       args: { deviceId: device.deviceId, groupIdB64: gid, dream },
     });
@@ -566,6 +622,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   }
   const sum = await callWorker({
     ...base,
+    ...browserTicket(dreamOne),
     op: "mlsGroupSummary",
     args: {
       deviceId: device.deviceId,
@@ -580,6 +637,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
   const aad = new TextEncoder().encode("worker-aad");
   const enc = await callWorker({
     ...base,
+    ...browserTicket(dreamOne),
     op: "mlsEncryptApplication",
     args: {
       deviceId: device.deviceId,
@@ -598,6 +656,158 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     aad.every((b) => b === 0),
     "worker must wipe aad Uint8Array",
   );
+
+  // Existing creator-managed groups require a fresh business proof too.
+  {
+    const hash = async (text) => Buffer.from(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+    ).toString("hex");
+    const checkedArgs = () => JSON.parse(proofBody).data.args;
+    assert.deepEqual(checkedArgs(), {
+      groupIdB64: gid,
+      plaintextHash: await hash("worker-secret-msg"),
+      aadHash: await hash("worker-aad"),
+    });
+    const common = { dream: dreamOne, deviceId: device.deviceId, groupIdB64: gid };
+    const act = (op, args = {}, ticket = browserTicket(dreamOne)) =>
+      callWorker({ ...base, ...ticket, op, args: { ...common, ...args } });
+    const before = idbWriteCommits;
+    for (const op of [
+      "mlsGenerateKeyPackages", "mlsGroupSummary", "mlsEncryptApplication",
+      "mlsDecryptApplication", "mlsExportSecret", "mlsLeaveLocal",
+      "mlsPrepareDelivery", "mlsOpenDelivery", "mlsPrepareSelfUpdate",
+      "mlsPrepareAddMember", "mlsPrepareRemoveMember", "mlsConfirmPendingCommit",
+      "mlsDiscardPendingCommit", "mlsProcessCommit",
+    ]) {
+      const denied = await act(op, {}, {});
+      assert.equal(denied.code, "ROOM_ACCESS_DENIED", op);
+      assert.equal(denied.value, undefined);
+    }
+
+    const malformed = browserTicket(dreamOne);
+    malformed.business.unrelated = "extra";
+    const oldProof = proofBody;
+    assert.equal((await act("mlsGroupSummary", {}, malformed)).ok, false);
+    assert.equal(proofBody, oldProof);
+    const incomingArgs = { groupIdB64: rooms[0].groupIdB64, ciphertextB64: incoming };
+    const snapshot = () => ({
+      label: new TextEncoder().encode("ddh-snapshot"), context: new Uint8Array(8), len: 32,
+    });
+    allowProof = false;
+    for (const [op, input] of [
+      ["mlsGroupSummary", {}], ["mlsDecryptApplication", incomingArgs],
+      ["mlsPrepareSelfUpdate", {}],
+    ]) {
+      const denied = await act(op, input);
+      assert.equal(denied.ok, false);
+      assert.equal(denied.value, undefined);
+      assert.equal(JSON.parse(proofBody).data.op, op);
+      assert.equal(idbWriteCommits, before);
+    }
+    allowProof = true;
+    // Even if the remote site would approve, the worker keeps the key local.
+    const priorProof = proofBody;
+    const refusedKey = await act("mlsExportSecret", snapshot());
+    assert.equal(refusedKey.code, "ROOM_ACCESS_DENIED");
+    assert.equal(refusedKey.value, undefined);
+    assert.equal(proofBody, priorProof);
+    assert.equal(idbWriteCommits, before);
+    const opened = await act("mlsDecryptApplication", incomingArgs);
+    assert.equal(opened.value?.plaintextB64, btoa("synthetic incoming"));
+    assert.deepEqual(checkedArgs(), {
+      groupIdB64: incomingArgs.groupIdB64, ciphertextHash: await hash(incoming),
+    });
+
+    const update = await act("mlsPrepareSelfUpdate");
+    assert.equal(update.ok, true);
+    const { commitB64, nextTreeHashHex, expectedEpoch } = update.value;
+    assert.deepEqual(checkedArgs().bundle, { commitB64, nextTreeHashHex, expectedEpoch });
+    assert.equal((await act("mlsDiscardPendingCommit", { commitB64 })).ok, true);
+
+    // A history grant binds this source, the message body and this dispatch.
+    // Neither a fetch nor a history transfer sends a source digest upstream.
+    const text = "synthetic history";
+    const id = crypto.randomUUID();
+    const target = crypto.randomUUID();
+    const pair = Buffer.from(crypto.randomUUID().replaceAll("-", ""), "hex").toString("base64");
+    const bytes = (s) => new TextEncoder().encode(s);
+    const delivery = (message, sourceId = null) => ({
+      groupIdB64: sourceId ? pair : gid,
+      plaintext: bytes(message),
+      aad: bytes(JSON.stringify([
+        "daydream.delivery/1", explicitGroup, "mail", sourceId ? crypto.randomUUID() : id,
+        sourceId, sourceId ? target : null,
+      ])),
+    });
+    const first = await act("mlsPrepareDelivery", delivery(text));
+    assert.equal(first.ok, true);
+    assert.deepEqual(checkedArgs().delivery, first.value);
+    assert.equal(checkedArgs().plaintextHash, await hash(text));
+    const original = { ciphertextB64: first.value.ciphertextB64 };
+    assert.equal((await act("mlsOpenDelivery", original)).ok, true);
+    assert.deepEqual(checkedArgs(), { groupIdB64: gid, ...original });
+    const openForHistory = async (ticket) => {
+      const input = { ...original, historySource: true };
+      assert.equal((await act("mlsOpenDelivery", input, ticket)).ok, true);
+      assert.deepEqual(checkedArgs(), { groupIdB64: gid, ...input });
+    };
+    const history = browserTicket(dreamOne);
+    await openForHistory(history);
+    assert.equal((await act("mlsCreateGroup", { groupIdB64: pair }, history)).ok, true);
+    const recipient = new DeviceVault(base.instance, "recipient", target);
+    const pkg = JSON.parse(recipient.mlsGenerateKeyPackages(1)).packages[0];
+    const add = await act("mlsPrepareAddMember", {
+      groupIdB64: pair, packageB64: pkg.packageB64,
+    }, history);
+    assert.equal(add.ok, true);
+    assert.deepEqual(checkedArgs().bundle, {
+      commitB64: add.value.commitB64, expectedEpoch: 0, welcomeB64: add.value.welcomeB64,
+      nextTreeHashHex: add.value.nextTreeHashHex,
+    });
+    const added = await act("mlsConfirmPendingCommit", {
+      groupIdB64: pair, epoch: 1, commitB64: add.value.commitB64,
+      treeHash: add.value.nextTreeHashHex,
+    }, history);
+    assert.equal(added.value?.members.length, 2);
+    recipient.mlsJoinScoped(add.value.welcomeB64, pair, 1n, dreamOne);
+    const forwarded = await act("mlsPrepareDelivery", delivery(text, id), history);
+    assert.equal(forwarded.ok, true);
+    assert.equal(checkedArgs().historySource, true);
+    assert.deepEqual(checkedArgs().delivery, forwarded.value);
+    assert.ok(!proofBody.includes(text) && !proofBody.includes(btoa(text)));
+    assert.ok(!proofBody.includes(await hash(text)) && !("plaintextHash" in checkedArgs()));
+    const received = JSON.parse(recipient.mlsOpenDelivery(pair, forwarded.value.ciphertextB64));
+    assert.equal(received.plaintextB64, btoa(text));
+    recipient.free();
+    assert.equal((await act("mlsPrepareDelivery", delivery(text, id), history)).ok, false);
+
+    for (const difference of ["body", "source", "dispatch"]) {
+      const t = browserTicket(dreamOne);
+      await openForHistory(t);
+      const beforeMismatch = idbWriteCommits;
+      const changed = delivery(difference === "body" ? "different" : text,
+        difference === "source" ? crypto.randomUUID() : id);
+      const denied = await act("mlsPrepareDelivery", changed,
+        difference === "dispatch" ? browserTicket(dreamOne) : t);
+      assert.equal(denied.ok, false);
+      assert.equal(denied.value, undefined);
+      assert.equal(idbWriteCommits, beforeMismatch);
+      assert.equal(JSON.parse(proofBody).data.op, "mlsOpenDelivery");
+      assert.ok(changed.plaintext.every((b) => b === 0));
+    }
+    const remove = await act("mlsPrepareRemoveMember", {
+      groupIdB64: pair, target: added.value.members.find((m) => m.deviceId === target),
+    });
+    assert.equal(remove.ok, true);
+    assert.deepEqual(checkedArgs().bundle, {
+      commitB64: remove.value.commitB64, expectedEpoch: 1,
+      nextTreeHashHex: remove.value.nextTreeHashHex,
+    });
+    assert.equal((await act("mlsDiscardPendingCommit", {
+      groupIdB64: pair, commitB64: remove.value.commitB64,
+    })).ok, true);
+    console.log("Worker creator-routed MLS proofs, rejected state rollback and scoped history OK");
+  }
 
   // SEC-07 & SEC-22: passwordSealPayload (0 IDB commits!) + 3 wrong passwordOpenPayload -> 4th PASSWORD_LOCKED
   const pwScope = {
@@ -741,8 +951,9 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     // Batch 64 KeyPackages in worker executes in a single IDB commit using cached hot vault.
     const batch64 = await callWorker({
       ...base,
+      ...browserTicket(dreamOne),
       op: "mlsGenerateKeyPackages",
-      args: { deviceId: device.deviceId, count: 64 },
+      args: { deviceId: device.deviceId, dream: dreamOne, count: 64 },
     });
     assert.equal(batch64.ok, true);
     assert.equal(batch64.value.packages.length, 64);
@@ -755,6 +966,7 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     storeData.set(scopeKey, { ...record, revision: (record.revision ?? 0) + 1 });
     const afterExternalUpdate = await callWorker({
       ...base,
+      ...browserTicket(dreamOne),
       op: "mlsGroupSummary",
       args: {
         deviceId: device.deviceId,
@@ -768,7 +980,241 @@ console.log("Device WASM exchange, grant scope, tamper, protected resume and rev
     DeviceVault.resume = origResume;
   }
 
+  // The simulated backend returns a nonce-bound authorization. A valid
+  // queue is durable. Failed or stale replies leave the prior vault intact.
+  {
+    const dream = rooms[0].dream;
+    const id = crypto.randomUUID();
+    const session = crypto.randomUUID();
+    const groupIdB64 = Buffer.from(session.replaceAll("-", ""), "hex").toString("base64");
+    const fileId = crypto.randomUUID();
+    const ticket = browserTicket(dream);
+    const managed = {
+      ...base, ...ticket,
+      business: { ...ticket.business, session, ref: crypto.randomUUID(), ticket: crypto.randomUUID(), permission: "e2eeSend" },
+    };
+    const common = { deviceId: device.deviceId, dream, groupIdB64 };
+    const roomOp = (op, args = {}) => callWorker({ ...managed, op, args: { ...common, ...args } });
+    const before = idbWriteCommits;
+    const unbound = await callWorker({ ...base, op: "mlsCreateGroup", args: common });
+    assert.equal(unbound.ok, false);
+    const badPort = new MessageChannel();
+    badPort.port1.onmessage = () => {
+      badPort.port1.postMessage({ approved: true });
+      badPort.port1.close();
+    };
+    assert.equal((await callWorker({
+      ...managed, op: "mlsCreateGroup", args: common, authorization: badPort.port2,
+    })).ok, false);
+    assert.equal(idbWriteCommits, before);
+    const createRoom = await roomOp("mlsCreateGroup");
+    assert.equal(createRoom.ok, true);
+    assert.equal(idbWriteCommits, before + 1);
+    const withBrowser = (changed, identity = managed, args = common, op = "mlsGroupSummary") => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = async ({ data }) => {
+        const input = changed ? { ...data, ticket: crypto.randomUUID() } : data;
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(input)));
+        const body = JSON.stringify({ command: "roomDevice", data: {
+          op: data.op, nonce: data.nonce, device: data.device,
+          args: { groupIdB64: data.args.groupIdB64 },
+          ...(data.ref === undefined ? {} : { ref: true }),
+          requestDigest: Buffer.from(digest).toString("hex"),
+        } });
+        channel.port1.postMessage({ body, headers: {
+          "X-Daydream-Context": managed.context, "X-Daydream-Worker": "test-session",
+        } });
+        channel.port1.close();
+      };
+      return callWorker({
+        ...identity, op, args, authorization: channel.port2,
+      });
+    };
+    assert.equal((await withBrowser(true)).ok, false);
+    assert.equal((await withBrowser(false)).ok, true);
+    assert.ok(!proofBody.includes(managed.business.dreamCall));
+    assert.ok(!proofBody.includes(managed.business.ticket));
+    const explicit = { ...base, ...browserTicket(dream) };
+    const explicitArgs = { ...common, groupIdB64: gid };
+    assert.equal((await withBrowser(true, explicit, explicitArgs)).ok, false);
+    assert.equal((await withBrowser(false, explicit, explicitArgs)).ok, true);
+    assert.equal(JSON.parse(proofBody).data.ref, undefined);
+    assert.ok(!proofBody.includes(explicit.business.dreamCall));
+    const snapshot = (len = 32) => ({
+      ...explicitArgs, label: new TextEncoder().encode("ddh-snapshot"), context: new Uint8Array(8), len,
+    });
+    const exportKey = (changed = false, len = 32) =>
+      withBrowser(changed, explicit, snapshot(len), "mlsExportSecret");
+    assert.equal((await exportKey(true)).ok, false);
+    assert.equal((await exportKey(false, 16)).ok, false);
+    allowProof = false;
+    assert.equal((await exportKey()).ok, false);
+    allowProof = true;
+    const key = await exportKey();
+    assert.equal(key.value?.length, 32);
+    key.value.fill(0);
+    assert.deepEqual(JSON.parse(proofBody).data.args, { groupIdB64: gid });
+    assert.equal(idbWriteCommits, before + 1);
+    const privateText = "device-only-file-description";
+    const coordinates = JSON.stringify(["daydream.delivery/1", session, "room", id, null, null, fileId]);
+    const prepare = () => ({
+      id, fileId, plaintext: new TextEncoder().encode(privateText),
+      aad: new TextEncoder().encode(coordinates),
+    });
+    const refused = prepare();
+    allowProof = false;
+    assert.equal((await roomOp("mlsQueueDelivery", refused)).ok, false);
+    assert.ok(refused.plaintext.every((b) => b === 0));
+    assert.equal(idbWriteCommits, before + 1);
+    allowProof = true;
+    const absent = await roomOp("mlsPendingDelivery", { id });
+    assert.equal(absent.ok, true);
+    assert.equal(absent.value, null);
+    const sample = prepare();
+    const queued = await roomOp("mlsQueueDelivery", sample);
+    assert.equal(queued.ok, true);
+    assert.equal(queued.value.fileId, fileId);
+    assert.ok(sample.plaintext.every((b) => b === 0) && sample.aad.every((b) => b === 0));
+    assert.equal(idbWriteCommits, before + 2);
+    assert.ok(!proofBody.includes(privateText));
+    assert.ok(!proofBody.includes(Buffer.from(privateText).toString("base64")));
+    const request = JSON.parse(proofBody).data;
+    assert.deepEqual(request.args.delivery, queued.value);
+    assert.equal(request.args.aadB64, Buffer.from(coordinates).toString("base64"));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(privateText));
+    assert.equal(request.args.plaintextHash, Buffer.from(digest).toString("hex"));
+    assert.equal((await roomOp("mlsQueueDelivery", prepare())).ok, false);
+    assert.deepEqual((await roomOp("mlsPendingDelivery", { id })).value, queued.value);
+    const ciphertextB64 = queued.value.ciphertextB64;
+    // Reopen the protected state as after a different tab or a worker restart.
+    const scope = JSON.stringify([base.instance, base.user]);
+    const refreshState = () => {
+      const stored = storeData.get(scope);
+      storeData.set(scope, { ...stored, revision: stored.revision + 1 });
+    };
+    refreshState();
+    const expected = [{ id, attachment: true }];
+    const listPending = () => roomOp("mlsListPendingDeliveries");
+    assert.deepEqual((await listPending()).value, expected);
+    assert.deepEqual(JSON.parse(proofBody).data.args, { groupIdB64 });
+    assert.ok(!proofBody.includes(id) && !proofBody.includes(fileId));
+    const browserList = await withBrowser(false, managed, common, "mlsListPendingDeliveries");
+    assert.deepEqual(browserList.value, expected);
+    assert.deepEqual(JSON.parse(proofBody).data.args, { groupIdB64 });
+    assert.equal(idbWriteCommits, before + 2);
+    for (const op of ["mlsListPendingDeliveries", "mlsDiscardDelivery"]) {
+      const refused = await callWorker({ ...explicit, op, args: { ...common, id, ciphertextB64 } });
+      assert.equal(refused.ok, false);
+      assert.equal(refused.value, undefined);
+    }
+    for (const op of ["mlsOpenDelivery", "mlsDecryptApplication", "mlsGroupSummary", "mlsLeaveLocal"]) {
+      const cross = await callWorker({ ...base, op, args: { ...common, ciphertextB64 } });
+      assert.equal(cross.ok, false);
+      assert.equal(cross.value, undefined);
+    }
+    assert.equal((await roomOp("mlsSettleDelivery", { id, ciphertextB64: "wrong" })).ok, false);
+    allowProof = false;
+    assert.equal((await roomOp("mlsSettleDelivery", { id, ciphertextB64 })).ok, false);
+    assert.equal((await roomOp("mlsDiscardDelivery", { id, ciphertextB64 })).ok, false);
+    assert.equal((await listPending()).ok, false);
+    assert.equal((await roomOp("mlsOpenDelivery", { ciphertextB64 })).ok, false);
+    allowProof = true;
+    assert.equal(idbWriteCommits, before + 2);
+    const retry = await roomOp("mlsPendingDelivery", { id });
+    assert.deepEqual(retry.value, queued.value);
+    const reopened = await roomOp("mlsOpenDelivery", { ciphertextB64 });
+    assert.equal(reopened.ok, true);
+    assert.equal(reopened.value.plaintextB64, Buffer.from(privateText).toString("base64"));
+    const settled = await roomOp("mlsSettleDelivery", { id, ciphertextB64 });
+    assert.equal(settled.value, true);
+    assert.equal((await roomOp("mlsPendingDelivery", { id })).value, null);
+    assert.deepEqual((await listPending()).value, []);
+
+    // A lost receipt and an explicit user discard are separate paths. Never
+    // remove a later packet just because it reused an earlier business ID.
+    const next = await roomOp("mlsQueueDelivery", prepare());
+    assert.equal(next.ok, true);
+    const commitCount = idbWriteCommits;
+    const discard = (token) => roomOp("mlsDiscardDelivery", token);
+    assert.equal((await discard({ id, ciphertextB64 })).ok, false);
+    const active = { id, ciphertextB64: next.value.ciphertextB64 };
+    assert.equal((await discard({ ...active, id: crypto.randomUUID() })).ok, false);
+    refreshState();
+    assert.deepEqual((await listPending()).value, expected);
+    assert.deepEqual((await roomOp("mlsPendingDelivery", { id })).value, next.value);
+    assert.equal(idbWriteCommits, commitCount);
+    const cancelled = await discard(active);
+    assert.equal(cancelled.value, true);
+    const proof = JSON.parse(proofBody).data;
+    assert.equal(proof.op, "mlsDiscardDelivery");
+    assert.deepEqual(proof.args, { groupIdB64, ...active });
+    assert.equal(idbWriteCommits, commitCount + 1);
+    refreshState();
+    assert.deepEqual((await listPending()).value, []);
+    assert.equal((await roomOp("mlsPendingDelivery", { id })).value, null);
+    assert.equal((await roomOp("mlsSettleDelivery", active)).ok, false);
+    assert.equal((await discard(active)).ok, false);
+    assert.equal(idbWriteCommits, commitCount + 1);
+    console.log("Worker room scope, durable outbox, separate discard and receipt OK");
+  }
+
+  // A business UI has no grant to remove a persistent device. A failed
+  // response, mismatched challenge or stale session must leave it intact.
+  const persisted = JSON.stringify([base.instance, base.user]);
+  const previous = storeData.get(persisted);
+  const context = "session-a";
+  const proofService = globalThis.fetch;
+  const denyDeletion = async () => {
+    const denial = await callWorker({ ...base, context, op: "clear" });
+    assert.equal(denial.code, "DEVICE_CHANGED");
+    assert.equal(storeData.get(persisted), previous);
+  };
+  globalThis.fetch = async (url, opts) => {
+    assert.equal(url, "../client/rpc");
+    assert.equal(opts.headers["X-Daydream-Context"], context);
+    return new Response("", { status: 403 });
+  };
+  await denyDeletion();
+  globalThis.fetch = async () => Response.json({ nonce: "old", cleared: device.deviceId });
+  await denyDeletion();
+
+  proofContext = context;
+  globalThis.fetch = proofService;
+  // Separate worker instances model a logout and a new incognito login.
+  // The same account has a real existing identity which must not be reused,
+  // replaced, or even opened by either temporary worker.
+  const commitsBeforeTemporary = idbWriteCommits;
+  const incognito = { instance: base.instance, user: base.user, temporary: true, context };
+  await import("./dist/device/worker.js?isolated=first");
+  const first = await callWorker({ ...incognito, op: "create" });
+  assert.equal(first.ok, true);
+  assert.notEqual(first.value.device.deviceId, device.deviceId);
+  const ephemeral = { ...incognito, generation: first.value.generation };
+  const temporaryPackage = await callWorker({
+    ...browserTicket(dreamOne, first.value.device), ...ephemeral, op: "mlsGenerateKeyPackages",
+    args: { deviceId: first.value.device.deviceId, dream: dreamOne, count: 1 },
+  });
+  assert.equal(temporaryPackage.ok, true);
+  assert(temporaryPackage.value.packages[0].packageB64);
+  assert.deepEqual((await callWorker({ ...incognito, op: "create" })).value, first.value);
+  assert.equal((await callWorker({ ...ephemeral, op: "attest" })).code, "UNTRUSTED_DEVICE");
+  assert.equal((await callWorker({ ...ephemeral, op: "clear" })).code, "UNTRUSTED_DEVICE");
+  for (const changed of [{ temporary: false }, { user: "bob" }, { context: "next" }]) {
+    const refused = await callWorker({ ...incognito, ...changed, op: "status" });
+    assert.equal(refused.code, "DEVICE_CHANGED");
+  }
+  await import("./dist/device/worker.js?isolated=second");
+  const next = { ...incognito, context: "session-b" };
+  assert.equal((await callWorker({ ...next, op: "status" })).value, null);
+  const second = await callWorker({ ...next, op: "create" });
+  assert.equal(second.ok, true);
+  assert.notEqual(second.value.device.deviceId, first.value.device.deviceId);
+  assert.equal(idbOpens, 1);
+  assert.equal(idbWriteCommits, commitsBeforeTemporary);
+  assert.equal(storeData.get(persisted), previous);
+
   globalThis.fetch = origFetch;
+  console.log("Temporary login uses a separate memory-only worker and preserves the saved identity");
   console.log(
     "Worker.js IDB handle reuse, hot vault cache, read-only zero-commit, buffer wipe & sealed UnlockGuard lockout OK",
   );

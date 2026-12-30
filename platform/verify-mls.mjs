@@ -1,3 +1,4 @@
+import { personalSession } from "./checks/personal-confirmation.mjs";
 // End-to-end integration test for RFC 9420 MLS /v2 control plane,
 // HTTP 409 MLS_EPOCH_CONFLICT arbitration, KeyPackage exhaustion,
 // role="local" enforcement, S1.9 historyMode separation, sync-key rotation,
@@ -17,8 +18,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import pg from "pg";
 import { testPort } from "./transfer/test-port.mjs";
+import { mailboxChecks } from "./checks/verify-mls-mailbox.mjs";
+import { pullCompleteEncryptedSync } from "./sdk/dist/privacy.js";
 import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
 
@@ -161,10 +164,10 @@ try {
   );
   await readyAccounts(db, true);
   const pkg = JSON.parse(
-    readFileSync(new URL("./examples/courier/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/courier/dream.json", import.meta.url), "utf8"),
   );
   const { packageManifestDigest: digest } = JSON.parse(
-    readFileSync(new URL("./examples/courier/dream.lock.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/courier/dream.lock.json", import.meta.url), "utf8"),
   );
   const sourceURL = fixtureSource(db, "courier");
   const { id: dream } = await rpc(
@@ -204,49 +207,36 @@ try {
   };
 
   async function enroll(subject, approver = undefined) {
-    const { id: user } = await rpc("me", {}, "traveler", 200, subject);
+    const login = await personalSession({
+      hotel, instance, visitKey: visitKeyRaw,
+      rpc: (name, data, product, status, who, _key, _push, interactive, _sequence, extra) =>
+        rpc(name, data, product, status, who, { ...extra, interactive }),
+    }, subject);
+    const { id: user } = login.me;
     await rpc("allowProgram", { dream, digest, allow: ["localCompute"] }, "traveler", 200, subject);
     const { epoch } = await rpc("open", { ...baseCtx, source: "main" }, "traveler", 200, subject);
     const device = uuid();
     const vault = new DeviceVault(instance, user, device);
     const identity = JSON.parse(vault.publicIdentity());
-    const proof = await rpc(
-      "beginDevice",
-      { action: "enroll", signer: device, target: identity },
-      "traveler",
-      200,
-      subject,
-    );
+    const proof = await login.call("beginDevice", { action: "enroll", signer: device, target: identity });
+    await login.device(proof.nonce);
     const signature = vault.attest(pack(proof), "enroll", pack(identity), nowSec());
-    const confirmed = await rpc(
-      "confirmDevice",
-      { nonce: proof.nonce, signature },
-      "traveler",
-      200,
-      subject,
-    );
+    const confirmed = await login.call("confirmDevice", { nonce: proof.nonce, signature });
     if (approver) {
       assert.equal(confirmed.state, "pending");
-      const approveProof = await rpc(
-        "beginDevice",
-        { action: "approve", signer: approver.device, target: identity },
-        "traveler",
-        200,
-        subject,
-      );
+      const approveProof = await login.call("beginDevice", {
+        action: "approve", signer: approver.device, target: identity,
+      });
+      await login.device(approveProof.nonce);
       const approveSig = approver.vault.attest(
         pack(approveProof),
         "approve",
         pack(identity),
         nowSec(),
       );
-      const approved = await rpc(
-        "confirmDevice",
-        { nonce: approveProof.nonce, signature: approveSig },
-        "traveler",
-        200,
-        subject,
-      );
+      const approved = await login.call("confirmDevice", {
+        nonce: approveProof.nonce, signature: approveSig,
+      });
       assert.equal(approved.state, "trusted");
     } else {
       assert.equal(confirmed.state, "trusted");
@@ -336,6 +326,8 @@ try {
   const created = (await mlsCall("mlsCreateGroup", alice, { groupId, treeHash: g0.treeHashHex }))
     .result;
   assert.equal(created.epoch, 0);
+  const mailbox = mailboxChecks({ mlsCall, alice, bob, bob2, groupId, gidB64, db });
+  await mailbox.beforeBob();
 
   // Add Bob -> epoch 1 (historyMode: "after_join")
   const addBob = JSON.parse(alice.vault.mlsPrepareAddMember(gidB64, claimed.packageB64));
@@ -367,6 +359,12 @@ try {
     200,
     "alice",
   );
+  const unapproved = await mlsCall("mlsFetchMessages", bob, { groupId, route: "mail" }, 403);
+  assert.equal(unapproved.error, "READER_NOT_APPROVED");
+  await rpc("trustReader", {
+    revision: (await rpc("sdkPolicy", {}, "admin", 200, "alice")).revision,
+    target: dream, digest, trusted: true, cap: "e2eeRead",
+  }, "admin", 200, "alice");
   const welcomes = (await mlsCall("mlsFetchWelcomes", bob)).result.welcomes;
   assert.equal(welcomes.length, 1);
   const bobG1 = JSON.parse(bob.vault.mlsJoinFromWelcome(welcomes[0].welcomeB64, gidB64, 1n));
@@ -374,6 +372,8 @@ try {
   assert.throws(() => bob.vault.mlsDecryptApplication(gidB64, ct0));
   await mlsCall("mlsAckWelcome", bob, { welcomeId: welcomes[0].id });
   assert.equal((await mlsCall("mlsFetchWelcomes", bob)).result.welcomes.length, 0);
+
+  await mailbox.joinedBob();
 
   // 5. Concurrent commit conflict -> HTTP 409 MLS_EPOCH_CONFLICT with missingCommits
   const bobLoser = JSON.parse(bob.vault.mlsPrepareSelfUpdate(gidB64));
@@ -426,6 +426,8 @@ try {
   );
   assert.equal(bobG2.treeHashHex, g2.treeHashHex);
 
+  await mailbox.joinedDevice();
+
   // Verify S1.9 history_mode rows & zero plaintext in DB
   const modes = (
     await db.query(
@@ -464,12 +466,45 @@ try {
   );
   assert.throws(() => bob.vault.mlsDecryptApplication(gidB64, ct3));
   await mlsCall("mlsFetchCommits", bob, { groupId, afterEpoch: 0 }, 403);
+  await mailbox.removed();
   const commitDump = (
     await db.query("SELECT encode(commit_bytes, 'hex') AS h FROM mls_commit_log")
   ).rows
     .map((r) => r.h)
     .join("");
   assert(!commitDump.includes(Buffer.from("post-removal-secret").toString("hex")));
+
+  // A hold prevents republication. It must not deny the installed group
+  // access before a shortened deadline. The ordinary check and the actual
+  // group operation use the same edition admission conditions.
+  {
+    const { stageProgram } = await import("./checks/program-fixture.mjs");
+    const revised = structuredClone(pkg);
+    revised.layers.main.label = "信使新版";
+    const next = await stageProgram(
+      { rpc, db, builder, instance },
+      { dream, source: sourceURL, revision: hash("courier-release").slice(0, 40), pkg: revised },
+    );
+    await prepareEditionTerms(db);
+    await rpc("publish", { dream, digest: next.digest, base: digest, policy: "compatible" }, "studio");
+    const until = Number(nowSec()) + 5;
+    const restriction = { dream, digest, base: next.digest, policy: "deadline", until };
+    await rpc("restrictEdition", restriction, "admin");
+    const groupCheck = (status = 200) =>
+      mlsCall("mlsFetchCommits", alice, { groupId, afterEpoch: 2 }, status);
+    const [normal, group] = await Promise.all([rpc("check", ctx), groupCheck()]);
+    for (const reply of [normal, group]) {
+      assert.equal(reply.state, "UPDATE_AVAILABLE");
+      assert.equal(reply.target, next.digest);
+      assert.equal(reply.deadline, until);
+    }
+    await new Promise((done) => setTimeout(done, Math.max(0, until * 1000 - Date.now() + 250)));
+    assert.equal((await rpc("check", ctx, "traveler", 409)).error, "UPDATE_REQUIRED");
+    assert.equal((await groupCheck(409)).error, "UPDATE_REQUIRED");
+    await rpc("restrictEdition", { ...restriction, policy: "revoke" }, "admin");
+    assert.equal((await rpc("check", ctx, "traveler", 410)).error, "VERSION_REVOKED");
+    assert.equal((await groupCheck(410)).error, "VERSION_REVOKED");
+  }
 
   // 7. Async verifyPoint enqueue + concurrent dedup + status + cancel smoke test
   await rpc("checkpoint", {}, "admin", 200, "alice");
@@ -549,8 +584,15 @@ try {
         access: "owner",
         encrypted: false,
         classification: "private",
-        privacy: { purpose: "本人记录每日旅途见闻", contents: ["日记正文"], revision: 1 },
-        schema: { version: 1, kv: true },
+        privacy: { purpose: "记录每日旅途见闻和同伴分享的游记", contents: ["日记正文", "游记标题"], revision: 1 },
+        schema: {
+          version: 1,
+          kv: true,
+          tables: {
+            shared: { mode: "free", permission: "members" },
+            notes: { columns: { title: { type: "text", required: true } } },
+          },
+        },
       },
       {
         id: "health",
@@ -562,6 +604,20 @@ try {
         classification: "private",
         privacy: { purpose: "本人记录每日睡眠时长", contents: ["睡眠时长"], revision: 1 },
         schema: { version: 1, kv: true },
+      },
+      {
+        id: "reviews",
+        kind: "database",
+        location: "cloud",
+        label: "审核记录",
+        access: "owner",
+        encrypted: false,
+        classification: "private",
+        privacy: { purpose: "保存管理端的审核结果", contents: ["审核备注"], revision: 1 },
+        schema: {
+          version: 1,
+          tables: { decisions: { permission: "admin", columns: { title: { type: "text" } } } },
+        },
       },
       {
         id: "pwvault",
@@ -627,7 +683,7 @@ try {
     "update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3",
     [syncDigest, syncDream, syncRev],
   );
-  await prepareEditionTerms(db, rpc, syncDream, syncDigest, "alice", "alice");
+  await prepareEditionTerms(db);
   await rpc(
     "publish",
     { dream: syncDream, digest: syncDigest, policy: "compatible" },
@@ -662,7 +718,7 @@ try {
     accepted: readyInfo.legal.agreementDigest,
     informed: readyInfo.legal.privacyDigest,
   };
-  const syncLogin = async () => {
+  const syncLogin = async (subject = "alice") => {
     const visitOp = randomBytes(32).toString("hex");
     const issuedSec = Math.floor(Date.now() / 1000);
     const issuedMs = Date.now();
@@ -697,12 +753,13 @@ try {
     };
     const visitExtra = {
       interactive: true,
+      confirmedLogin: true,
       visit: visitOp,
       visitReceipt,
       visitExpires,
       privacySession,
     };
-    const meWithV2 = await rpc("me", { legal }, "traveler", 200, "alice", visitExtra);
+    const meWithV2 = await rpc("me", { legal }, "traveler", 200, subject, visitExtra);
     assert.equal(meWithV2.loginChoices.preset, "custom");
     assert.equal(meWithV2.loginChoices.cloudPrivacy, true);
     assert.deepEqual(meWithV2.loginChoices.cloudAllowed, ["cloudPrivacyRead"]);
@@ -962,6 +1019,7 @@ try {
     userId: alice.user,
     dreamId: syncDream,
     resourceId: "pwvault",
+    location: "cloud",
     keyVersion: 1,
   });
   const pwSealed = alice.vault.passwordSealPayload(
@@ -1091,6 +1149,145 @@ try {
   assert.equal(freshRead.value.value, openedDiaryV2.value);
   assert.equal(freshRead.syncKey.objectId, resumed.objects[0].objectId);
   assert.equal(freshRead.syncKey.version, resumed.objects[0].keyVersion);
+
+  // Two real pages and one explicit authorization cover one whole object.
+  for (let i = 0; i < 127; i += 16) {
+    const actions = Array.from({ length: Math.min(16, 127 - i) }, (_, j) => ({
+      kind: "kvSet", key: "day" + (i + j + 3), value: "diary-" + (i + j + 3),
+    }));
+    await rpc("privacyRead", {
+      ...syncRequest, run: freshRun.run, request: uuid(),
+      operation: { kind: "commit", request: uuid(), actions },
+    }, "traveler", 200, "alice", syncAuth);
+  }
+  const sizes = [];
+  const complete = await pullCompleteEncryptedSync(async (command, data) => {
+    const page = await rpc(command, data, "traveler", 200, "alice", syncAuth);
+    assert(!JSON.stringify(page).includes("sunny-diary-secret"));
+    sizes.push(page.objects[0].items.length);
+    return page;
+  }, syncCtx, "diary");
+  assert.deepEqual(sizes, [128, 1]);
+  const authorization = await rpc("privacyRead", {
+    ...syncRequest, run: freshRun.run, request: uuid(), operation: {kind:"authorizeCacheRead"},
+  }, "traveler", 200, "alice", syncAuth);
+  assert.deepEqual(authorization.value, { authorized: true });
+  const key = new Uint8Array(Buffer.from(authorization.syncKey.keyB64, "base64"));
+  const rows = new Set();
+  for (const packet of complete.objects[0].items) {
+    const raw = alice.vault.syncOpenItem(key, pack(packet), pack(packet.scope));
+    const row = JSON.parse(new TextDecoder().decode(raw));
+    rows.add(packet.scope.itemId);
+    if (packet.scope.itemId === "day129") assert.equal(row.value, "diary-129");
+  }
+  key.fill(0);
+  assert.equal(rows.size, 129);
+  assert(rows.has("day1") && rows.has("day129"));
+
+  // A private database uses one object key for KV, strict and free tables.
+  // Recheck it on every page and key release, including a live running grant.
+  {
+    const read = (operation, status = 200, resource = "diary") =>
+      rpc("privacyRead", {
+        ...syncCtx, resource, run: freshRun.run, request: uuid(), operation,
+      }, "traveler", status, "alice", syncAuth);
+    const page = (args, status = 200) =>
+      rpc("syncPull", args, "traveler", status, "alice", syncAuth);
+    const pull = (resource) => pullCompleteEncryptedSync(
+      (_, data) => page(data), syncCtx, resource,
+    );
+    const create = (table, title) => ({ kind: "create", table, values: { title } });
+    const batch = (...actions) => ({ kind: "commit", request: uuid(), actions });
+    const list = (table) => ({ kind: "list", selection: { table } });
+    const getKey = { kind: "authorizeCacheRead" };
+    const refused = (reply, code) => {
+      assert.equal(reply.error, code);
+      assert(!("value" in reply || "objects" in reply || "syncKey" in reply));
+    };
+    const mine = await read(batch(create("shared", "alice"), create("notes", "local title")));
+    await rpc("allowProgram", {
+      dream: syncDream, digest: syncDigest, allow: ["localCompute", "read", "write"],
+    }, "traveler", 200, "bob");
+    await rpc("open", syncCtx, "traveler", 200, "bob");
+    const partner = await syncLogin("bob");
+    const bobRun = await rpc("startPrivacyRun", syncCtx, "traveler", 200, "bob", partner);
+    const theirs = await rpc("privacyRead", {
+      ...syncRequest, run: bobRun.run, request: uuid(), operation: batch(create("shared", "bob")),
+    }, "traveler", 200, "bob", partner);
+    const both = await read(list("shared"));
+    assert.deepEqual(both.value.rows.map((row) => row.values.title).sort(), ["alice", "bob"]);
+    const saved = await pull("diary");
+    const items = saved.objects[0].items.map(({ scope }) => scope.itemId);
+    assert.equal(items.length, 131);
+    assert(items.includes("shared/" + mine.value.changes[0].id));
+    assert(items.includes("notes/" + mine.value.changes[1].id));
+    assert(!items.includes("shared/" + theirs.value.changes[0].id));
+    const issued = await read(getKey);
+    assert.equal(issued.syncKey.version, saved.objects[0].keyVersion);
+    refused(await read(getKey, 403, "reviews"), "RECORD_DENIED");
+    refused(await page({ ...syncCtx, resource: "reviews" }, 403), "RECORD_DENIED");
+
+    const first = await page(syncRequest);
+    const allFirst = await page(syncCtx);
+    assert(first.nextCursor && allFirst.nextCursor);
+    const continuation = { ...syncRequest, cursor: first.nextCursor };
+    const prior = await rpc("recordPolicy", {}, "admin");
+    const modes = ["strict"];
+    const preview = await rpc("recordPolicy", { modes }, "admin");
+    assert(preview.databases.some((d) => d.dream === syncDream && d.resource === "diary"));
+    const restricted = await rpc("setRecordPolicy", {
+      ...prior, modes, confirmAffected: preview.affected,
+    }, "admin");
+    refused(await read(list("shared"), 403), "TABLE_MODE_DISABLED");
+    refused(await page(syncRequest, 403), "TABLE_MODE_DISABLED");
+    refused(await page(continuation, 403), "TABLE_MODE_DISABLED");
+    refused(await page({ ...syncCtx, cursor: allFirst.nextCursor }, 409), "PRIVACY_CONTEXT_CHANGED");
+    refused(await read(getKey, 403), "TABLE_MODE_DISABLED");
+
+    const strict = await read(list("notes"));
+    const kv = await read({ kind: "kvGet", key: "day1" });
+    assert.equal(strict.value.rows[0].values.title, "local title");
+    assert.equal(kv.value.value, "sunny-diary-secret");
+    for (const allowed of [strict, kv]) {
+      assert(!("syncKey" in allowed));
+      assert.equal(allowed.discardSyncKey, true);
+      assert.equal(allowed.objectId, diaryObjId);
+      assert.equal(allowed.syncPaused, "TABLE_MODE_DISABLED");
+    }
+    const remaining = await pull();
+    assert.deepEqual(remaining.objects.map((o) => o.resource), ["health"]);
+    assert.deepEqual(remaining.paused.map((o) => [o.resource, o.error]), [
+      ["diary", "TABLE_MODE_DISABLED"], ["reviews", "RECORD_DENIED"],
+    ]);
+    assert.equal((await read(getKey, 200, "health")).syncKey.version, remaining.objects[0].keyVersion);
+    const activeKeys = async () => (await db.query(
+      "SELECT 1 FROM sync_object_key WHERE object_id=$1 AND revoked_at IS NULL",
+      [diaryObjId],
+    )).rowCount;
+    assert.equal(await activeKeys(), 0);
+
+    const limited = await rpc("setRecordPolicy", {
+      ...prior, revision: restricted.revision, perMinute: 0,
+    }, "admin");
+    refused(await read(list("shared"), 429), "RECORD_RATE_LIMIT");
+    refused(await page(syncRequest, 429), "RECORD_RATE_LIMIT");
+    refused(await page(continuation, 429), "RECORD_RATE_LIMIT");
+    refused(await read(getKey, 429), "RECORD_RATE_LIMIT");
+    assert(!("syncKey" in await read({ kind: "limits" })));
+    assert.equal(await activeKeys(), 0);
+
+    await rpc("setRecordPolicy", { ...prior, revision: limited.revision }, "admin");
+    const refreshed = await pull("diary");
+    const current = await read(getKey);
+    assert.equal(current.syncKey.version, refreshed.objects[0].keyVersion);
+    assert(current.syncKey.version > issued.syncKey.version);
+    assert.notEqual(current.syncKey.keyB64, issued.syncKey.keyB64);
+    const packet = saved.objects[0].items[0];
+    const newKey = new Uint8Array(Buffer.from(current.syncKey.keyB64, "base64"));
+    assert.throws(() => alice.vault.syncOpenItem(newKey, pack(packet), pack(packet.scope)));
+    newKey.fill(0);
+    console.log("PASS private sync owner scope, policy pause, continuation, retired keys and quotas");
+  }
 
   // Per-capability v2 revocation
   await rpc("closeLoginChoice", { scope: "cloudPrivacyRead" }, "traveler", 200, "alice", {

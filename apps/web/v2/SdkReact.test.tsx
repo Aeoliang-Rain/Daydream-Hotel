@@ -28,7 +28,7 @@ it("caches cloned snapshots, keeps simulation separate, and releases each listen
     throw Error("unexpected request");
   });
   const host = bindHost(
-    { dream: "book", digest: "pack", version: "1", sdk: 4 },
+    { dream: "journey", digest: "pack", version: "1.0.0", sdk: 5 },
     initial,
     request,
     request,

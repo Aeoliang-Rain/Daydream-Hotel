@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-import { createHash, randomBytes, sign } from "node:crypto";
+import { createHash, randomBytes, randomUUID, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { net, networkSettings, networkStatus } from "./sdk/dist/network.js";
 import { verifyProgram } from "./sdk/dist/program.js";
@@ -27,9 +27,23 @@ export async function verifyNetwork(args) {
   ];
   const [developer, instance, traveler, loopback] = endpoints;
   const actor = users[0];
-  const caller = (product, user) => async (cmd, data) => {
-    const v = await rpc(cmd, data, product, [200, 400, 403, 404, 409, 429], user);
+  const logins = new Map(users.map((user) => [user, randomUUID()]));
+  const runs = new Map();
+  const requests = new Map();
+  const caller = (product, user, login = logins.get(user)) => async (cmd, data) => {
+    if (cmd === "network") {
+      const id = [user, data.dream].join("/");
+      if (!runs.has(id)) runs.set(id, { networkRun: randomUUID() });
+      data = { ...runs.get(id), ...data };
+      if (data.op === "acquire") data.requestTag ??= randomUUID();
+      if (["claim", "deliver"].includes(data.op)) data.requestTag ??= requests.get(data.lease);
+    }
+    const v = await rpc(
+      cmd, data, product, [200, 400, 403, 404, 409, 429], user, undefined,
+      ["network", "releaseNetwork"].includes(cmd) ? login : undefined,
+    );
     if (v.error) throw Error(v.error);
+    if (cmd === "network" && data.op === "acquire") requests.set(v.lease, data.requestTag);
     return v;
   };
   const call = caller("traveler", actor);
@@ -110,6 +124,86 @@ export async function verifyNetwork(args) {
     flow("status", { provider: "traveler" }, users[1]),
     /NETWORK_ADDRESS_REQUIRED/,
   );
+  // Two unrelated users in two different signed dreams compete for the
+  // same slot, then share its traffic allowance. No transport is contacted.
+  const hotelBudget = async (runtime) => {
+    const updated = await rpc("setQuota", { revision, scope: "instance", target: null, runtime }, "admin");
+    revision = updated.revision;
+    return updated.stopped;
+  };
+  await hotelBudget({ connections: 1, streams: 1, traffic: 1024 });
+  try {
+    const projects = [ctx, second];
+    const pair = users.map((user, i) => {
+      const app = projects[i];
+      const data = scope("developer", "forecast", app);
+      const run = (op, more) => flow(op, { ...data, ...more }, user);
+      const send = caller("traveler", user);
+      return {
+        run,
+        data,
+        request: async () => run("acquire", { approval: (await run("status")).approval }),
+        release: (lease) => send("releaseNetwork", { lease }),
+        limits: async () => (await send("check", { ...app, limits: true })).result,
+      };
+    });
+    const result = await Promise.allSettled(pair.map((p) => p.request()));
+    const i = result.findIndex((x) => x.status === "fulfilled");
+    assert.notEqual(i, -1);
+    assert.equal(result[1 - i].reason.message, "NETWORK_CONNECTION_LIMIT");
+    const { lease, channel } = result[i].value;
+    const p = pair[i];
+    const q = pair[1 - i];
+    assert.equal((await q.limits()).remainingConnections, 0);
+    assert.notEqual(channel, lease);
+    for (const key of ["requestTag", "networkRun"]) {
+      await assert.rejects(
+        p.run("claim", { lease, [key]: randomUUID() }),
+        /NETWORK_LEASE_EXPIRED/,
+      );
+    }
+    await p.run("claim", { lease });
+    // A granted device route does not enable any server connector.
+    assert.equal((await rpc("functionPolicy", {}, "admin")).network, "off");
+    assert.equal((await p.limits()).remainingConnectorCalls, 0);
+    await assert.rejects(
+      caller("traveler", users[i], randomUUID())("network", { ...p.data, op: "pulse", lease }),
+      /NETWORK_LEASE_EXPIRED/,
+    );
+    await assert.rejects(
+      p.run("deliver", { lease, channel: randomUUID(), bytes: 1 }),
+      /NETWORK_LEASE_EXPIRED/,
+    );
+    await assert.rejects(
+      p.run("deliver", { lease, channel, requestTag: randomUUID(), bytes: 1 }),
+      /NETWORK_LEASE_EXPIRED/,
+    );
+    const offset = Date.now() % 60000;
+    if (offset >= 54000) await delay(60100 - offset);
+    const sent = await p.run("deliver", { lease, channel, bytes: 512 });
+    assert.equal(sent.remaining, 512);
+    assert.equal((await q.limits()).remainingTraffic, 512);
+    await p.release(lease);
+    const next = await q.request();
+    await q.run("claim", { lease: next.lease });
+    await assert.rejects(
+      q.run("deliver", { lease: next.lease, channel: next.channel, bytes: 513 }),
+      /NETWORK_TRAFFIC_LIMIT/,
+    );
+    await q.release(next.lease);
+    assert.equal((await p.limits()).remainingConnections, 1);
+    assert.equal((await p.limits()).remainingTraffic, 512);
+    await hotelBudget({ connections: 2 });
+    const live = await p.request();
+    await p.run("claim", { lease: live.lease });
+    const pending = await p.request();
+    assert.equal((await hotelBudget({ connections: 1 })).closedConnections, 1);
+    await assert.rejects(p.run("claim", { lease: pending.lease }), /NETWORK_LEASE_EXPIRED/);
+    await p.run("pulse", { lease: live.lease });
+    await p.release(live.lease);
+  } finally {
+    await hotelBudget(null);
+  }
   await verifyNewDestination(args, second, flow);
   await settings("traveler", [forgedEndpoint]);
   await assert.rejects(status("traveler"), /NETWORK_DENIED/);
@@ -244,7 +338,7 @@ async function verifySettingsConcurrency({ rpc, db, ctx, caller, actor, develope
 // A compatible release adds an endpoint without replacing the running
 // release's granted connection. Its lease cannot be moved to the new scope.
 async function verifyNewDestination({ rpc, db, builder, instance }, app, flow) {
-  const pkg = JSON.parse(readFileSync(new URL("./examples/weather/dream.json", import.meta.url)));
+  const pkg = JSON.parse(readFileSync(new URL("./fixtures/programs/weather/dream.json", import.meta.url)));
   const added = {
     ...pkg.connections.find((x) => x.id === "forecast"),
     id: "observatory",

@@ -1,6 +1,7 @@
 // Node-only adapter. The user chooses the native port in the trusted settings UI.
 // Never accept an arbitrary URL, environment proxy, redirect or caller-supplied auth.
 import { request } from "node:http";
+import type { StudioReview, StudioToolCapabilities } from "./developer.js";
 import type { Fields } from "./program.js";
 
 export type ViewOperation = "requestMicrophone" | "open" | "read" | "control" | "visual" | "point";
@@ -106,6 +107,7 @@ function adapter(port: number, caller: string, studio: boolean) {
                 );
                 return;
               }
+              if (studio && credential && JSON.stringify(obj).includes(credential)) throw Error();
               resolve(obj);
             } catch {
               reject(failure("INVALID_AGENT_REPLY", status));
@@ -118,7 +120,13 @@ function adapter(port: number, caller: string, studio: boolean) {
           reject(failure("RESULT_UNKNOWN"));
           req.destroy();
         },
-        studio ? 75000 : payload.op === "invoke" && payload.kind === "object" ? 125000 : 35000,
+        studio
+          ? payload.op === "publish"
+            ? 150000
+            : 75000
+          : payload.op === "invoke" && payload.kind === "object"
+            ? 125000
+            : 35000,
       );
       req.once("close", () => clearTimeout(timer));
       req.once("error", (error: NodeJS.ErrnoException) =>
@@ -166,6 +174,22 @@ function adapter(port: number, caller: string, studio: boolean) {
         pairing = undefined;
       }
     },
+    capabilities: (dream: string, digest: string) =>
+      send<StudioToolCapabilities>({ op: "capabilities", dream, digest }),
+    async publish(dream: string, digest: string, base: string | null) {
+      try {
+        return await send<StudioReview>({
+          op: "publish",
+          dream,
+          digest,
+          base,
+          policy: "compatible",
+        });
+      } finally {
+        credential = undefined;
+        pairing = undefined;
+      }
+    },
     discover: () => send<GrantedCatalog>({ op: "discover" }),
     invoke: ({ request, dream, kind, input, ...a }: Invoke) =>
       send<{ value: unknown }>({
@@ -191,8 +215,8 @@ export function localAgent(port: number, caller: string) {
   const { pair, discover, invoke, status, cancel, revoke } = adapter(port, caller, false);
   return { pair, discover, invoke, status, cancel, revoke };
 }
-/** Windows Studio only. Each explicit approval is bound to one exact source file. */
+/** Windows Studio only. Pair for one source or one candidate under the active login. */
 export function studioAgent(port: number, caller: string) {
-  const { pair, compile, revoke } = adapter(port, caller, true);
-  return { pair, compile, revoke };
+  const { pair, compile, capabilities, publish, revoke } = adapter(port, caller, true);
+  return { pair, compile, capabilities, publish, revoke };
 }

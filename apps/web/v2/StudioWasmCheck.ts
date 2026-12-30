@@ -1,3 +1,5 @@
+import type { BodyTrace } from "./browser/meter";
+
 // Validate WebAssembly binary structure for Studio sandboxing and narrow
 // linear memory / table limits before WebAssembly.compile. Rejects imports,
 // start functions, exception tags, WasmGC types/opcodes, reference types,
@@ -7,7 +9,11 @@ const ALLOWED_SECTIONS = new Set([0, 1, 3, 4, 5, 6, 7, 9, 10, 11, 12]);
 const isNumericValType = (b: number | undefined) =>
   b === 0x7f || b === 0x7e || b === 0x7d || b === 0x7c;
 
-export function boundWasm(wasm: Uint8Array<ArrayBuffer>, pages: number): Uint8Array<ArrayBuffer> {
+export function boundWasm(
+  wasm: Uint8Array<ArrayBuffer>,
+  pages: number,
+  trace?: BodyTrace[],
+): Uint8Array<ArrayBuffer> {
   const bad = (): never => {
     throw Error("INVALID_WASM");
   };
@@ -88,10 +94,17 @@ export function boundWasm(wasm: Uint8Array<ArrayBuffer>, pages: number): Uint8Ar
     }
     bad();
   };
-  const walkCode = (limit: number) => {
+  const walkCode = (limit: number, start: number) => {
+    const body: BodyTrace = { start, end: limit, blocks: [] };
+    let split = true;
     let depth = 1;
     while (i < limit) {
       const op = byte(limit);
+      if (trace) {
+        if (split) body.blocks.push({ offset: i - 1, cost: 0 });
+        body.blocks[body.blocks.length - 1]!.cost++;
+        split = op <= 0x0f;
+      }
       if (op === 0x00 || op === 0x01 || op === 0x0f || op === 0x1a || op === 0x1b) {
         continue;
       }
@@ -191,6 +204,7 @@ export function boundWasm(wasm: Uint8Array<ArrayBuffer>, pages: number): Uint8Ar
       bad();
     }
     if (depth !== 0 || i !== limit) bad();
+    trace?.push(body);
   };
 
   const leb = (v: number) => (v < 128 ? [v] : [(v & 127) | 128, v >>> 7]);
@@ -263,12 +277,13 @@ export function boundWasm(wasm: Uint8Array<ArrayBuffer>, pages: number): Uint8Ar
         const bodySize = readU32(end);
         const bodyEnd = i + bodySize;
         if (bodyEnd > end) bad();
+        const bodyStart = i;
         const localGroups = readU32(bodyEnd);
         for (let g = 0; g < localGroups; g++) {
           readU32(bodyEnd);
           if (!isNumericValType(byte(bodyEnd))) bad();
         }
-        walkCode(bodyEnd);
+        walkCode(bodyEnd, bodyStart);
       }
       if (i !== end) bad();
       parts.push(wasm.subarray(start, end));

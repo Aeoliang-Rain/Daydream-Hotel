@@ -25,6 +25,8 @@ struct Service {
     max_cost: i64,
     #[serde(default)]
     whitelist: bool,
+    #[serde(default)]
+    outbound_send: bool,
 }
 pub(super) struct Route {
     client: Client,
@@ -226,14 +228,28 @@ fn public(ip: Ipv4Addr) -> bool {
         )
 }
 
-pub(super) fn route(spec: &Spec) -> Res<Route> {
-    let services = services()?;
+fn service_for<'a>(spec: &Spec, services: &'a [Service]) -> Res<&'a Service> {
     let mut found = services.iter().filter(|s| s.id == spec.service);
     let service = found.next().ok_or(DENIED)?;
-    if found.next().is_some() || service.endpoint != spec.target || spec.ceiling > service.max_cost
+    // The operator must explicitly opt in a zero-cost, fixed endpoint.
+    // A dream cannot reclassify an existing paid service by declaring zero.
+    if found.next().is_some()
+        || service.endpoint != spec.target
+        || spec.ceiling > service.max_cost
+        || service.outbound_send != spec.outbound()
+        || (service.outbound_send && (!service.whitelist || service.max_cost != 0))
+        || services.iter().any(|s| {
+            s.endpoint == service.endpoint && s.outbound_send != service.outbound_send
+        })
     {
         return Err(DENIED);
     }
+    Ok(service)
+}
+
+pub(super) fn route(spec: &Spec) -> Res<Route> {
+    let services = services()?;
+    let service = service_for(spec, &services)?;
     let url = endpoint(&service.endpoint)?;
     let host = url.domain().ok_or(DENIED)?;
     let port = url.port_or_known_default().ok_or(DENIED)?;
@@ -263,14 +279,14 @@ struct Receipt {
     cost: i64,
 }
 impl Route {
-    pub(super) async fn send(
+    pub(super) fn prepare(
         &self,
         id: Uuid,
         ceiling: i64,
         secret: Vec<u8>,
         context: &str,
         input: Option<&Value>,
-    ) -> Res<(String, i64)> {
+    ) -> Res<reqwest::Request> {
         let header = bearer(secret, context)?;
         let call = if let Some(data) = input {
             self.client
@@ -281,12 +297,39 @@ impl Route {
             // A missing or ambiguous result is never a reason to repeat POST.
             self.client.get(&self.endpoint)
         };
-        let mut response = call
-            .header(header::AUTHORIZATION, header)
+        call.header(header::AUTHORIZATION, header)
             .header("Idempotency-Key", id.to_string())
-            .send()
-            .await
-            .map_err(|_| PENDING)?;
+            .build()
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub(super) fn prepare_outbound(&self, id: Uuid, input: &Value) -> Res<reqwest::Request> {
+        self.client
+            .post(&self.endpoint)
+            .header("Idempotency-Key", id.to_string())
+            .json(&json!({"id":id,"input":input}))
+            .build()
+            .map_err(|_| UNAVAILABLE)
+    }
+
+    pub(super) async fn send_outbound(&self, id: Uuid, request: reqwest::Request) -> Res<bool> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OutboundReceipt {
+            id: Uuid,
+            accepted: bool,
+        }
+        const UNKNOWN: Fault = Fault(503, "OUTBOUND_RESULT_UNKNOWN");
+        let bytes = self.response(request).await.map_err(|_| UNKNOWN)?;
+        let r: OutboundReceipt = serde_json::from_slice(&bytes).map_err(|_| UNKNOWN)?;
+        if r.id != id {
+            return Err(UNKNOWN);
+        }
+        Ok(r.accepted)
+    }
+
+    async fn response(&self, request: reqwest::Request) -> Res<Vec<u8>> {
+        let mut response = self.client.execute(request).await.map_err(|_| PENDING)?;
         if !response.status().is_success() || response.content_length().is_some_and(|n| n > 1024) {
             return Err(PENDING);
         }
@@ -297,6 +340,16 @@ impl Route {
             }
             out.extend_from_slice(&chunk);
         }
+        Ok(out)
+    }
+
+    pub(super) async fn send(
+        &self,
+        id: Uuid,
+        ceiling: i64,
+        request: reqwest::Request,
+    ) -> Res<(String, i64)> {
+        let out = self.response(request).await?;
         let r: Receipt = serde_json::from_slice(&out).map_err(|_| PENDING)?;
         if r.id != id
             || !matches!(r.state.as_str(), "charged" | "declined")
@@ -312,6 +365,42 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_dispatch_needs_a_separate_explicit_operator_route() {
+        let mut spec = Spec {
+            service: "send".into(),
+            target: "https://send.example.test/messages".into(),
+            method: "POST".into(),
+            purpose: "Deliver a message".into(),
+            categories: vec!["message".into()],
+            payers: vec![],
+            estimated: 10,
+            ceiling: 0,
+        };
+        let mut service: Service = serde_json::from_value(json!({
+            "id":"send", "endpoint":spec.target, "address":"1.1.1.1",
+            "maxCost":0, "whitelist":true
+        })).unwrap();
+        assert!(service_for(&spec, std::slice::from_ref(&service)).is_err());
+        service.outbound_send = true;
+        assert!(service_for(&spec, std::slice::from_ref(&service)).is_ok());
+        assert!(service_for(&spec, &[service.clone(), service.clone()]).is_err());
+        let mut other = service.clone();
+        other.id = "paid".into();
+        other.outbound_send = false;
+        assert!(service_for(&spec, &[service.clone(), other]).is_err());
+        service.whitelist = false;
+        assert!(service_for(&spec, std::slice::from_ref(&service)).is_err());
+        service.whitelist = true;
+        service.max_cost = 5;
+        assert!(service_for(&spec, std::slice::from_ref(&service)).is_err());
+        spec.payers.push("creator".into());
+        spec.ceiling = 5;
+        assert!(service_for(&spec, std::slice::from_ref(&service)).is_err());
+        service.outbound_send = false;
+        assert!(service_for(&spec, &[service]).is_ok());
+    }
 
     #[test]
     fn shared_client_reuses_entries_and_blocks_private_addresses() {

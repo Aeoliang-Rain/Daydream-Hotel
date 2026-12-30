@@ -117,7 +117,7 @@ export async function verifyDerived({
   assert.equal(warmed.kind, "image/jpeg");
   assert.equal((await poll(preview("preview"))).value.sha256, warmed.sha256);
   const photosId = (await prefs.list()).find((p) => p.resource === "photos").object;
-  await prefs.forget(photosId);
+  await external.send("forgetPrivacy", { object: photosId });
   assert.equal((await exists(next.cursor)).length, 1);
   const cached = preview("preview");
   const gate = await pending(cached);
@@ -128,7 +128,7 @@ export async function verifyDerived({
   await pending(photo({ command: "fileList" }));
   assert.equal((await approve(preview("preview"))).sha256, warmed.sha256);
   assert.equal((await poll(journal({ kind: "count", selection }))).value.count, 2);
-  await prefs.forget(journalId);
+  await external.send("forgetPrivacy", { object: journalId });
   assert.equal((await exists(next.cursor)).length, 0);
   const stale = journal({ kind: "poll", selection, cursor: next.cursor });
   const retry = await pending(stale);

@@ -17,8 +17,7 @@ struct Seal {
     captured: String,
     locked: bool,
     root: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    profiles: Option<ProfileSeal>,
+    profiles: ProfileSeal,
 }
 async fn heal<'a>(
     t: &Transaction<'_>,
@@ -91,7 +90,12 @@ fn hash(info: &Seal) -> String {
 fn parse(row: Option<(Value, String)>, point: Uuid) -> Option<Seal> {
     let (d, h) = row?;
     let info: Seal = serde_json::from_value(d).ok()?;
-    (info.id == point && info.boundary >= 0 && info.root.len() == 64 && hash(&info) == h)
+    (info.id == point
+        && info.boundary >= 0
+        && info.profiles.through >= 0
+        && info.root.len() == 64
+        && info.profiles.root.len() == 64
+        && hash(&info) == h)
         .then_some(info)
 }
 async fn root(t: &Transaction<'_>, boundary: i64) -> Res<String> {
@@ -153,7 +157,7 @@ pub async fn create(t: &Transaction<'_>, id: Uuid) -> Res<()> {
             captured: r.get(2),
             locked: r.get(3),
             root: root(t, boundary).await?,
-            profiles: Some(p),
+            profiles: p,
         },
     )
     .await
@@ -169,6 +173,20 @@ fn matches(r: &tokio_postgres::Row, info: &Seal) -> bool {
         && Some(info.captured.as_str()) == r.get(2)
         && Some(info.locked) == r.get(3)
 }
+// Listing must not infer a usable empty state from missing boundaries.
+// Payload and root verification still run before preview and again on restore.
+pub(super) async fn directory_valid(t: &Transaction<'_>, point: Uuid) -> Res<bool> {
+    let Some(row) = t.query_opt(&format!("{DIRECTORY} WHERE p.id=$1"), &[&point]).await? else {
+        return Ok(false);
+    };
+    let (a, b) = copies(&row);
+    Ok(match (a, b) {
+        (Some(a), Some(b)) => a == b && matches(&row, &a),
+        (Some(seal), None) | (None, Some(seal)) => matches(&row, &seal),
+        (None, None) => false,
+    })
+}
+
 pub async fn healthy(t: &Transaction<'_>) -> Res<bool> {
     if t.query_opt(
         "SELECT 1 FROM checkpoint_health WHERE problem IS NOT NULL LIMIT 1",
@@ -200,13 +218,9 @@ pub async fn validate(t: &Transaction<'_>, id: Uuid) -> Res<(i64, u64)> {
     if root(t, info.boundary).await? != info.root {
         return Err(CORRUPT);
     }
-    let mut repairs = 0;
-    if let Some(p) = &info.profiles {
-        let (actual, fixed) = profiles(t, p.through, true).await?;
-        if p != &actual {
-            return Err(CORRUPT);
-        }
-        repairs += fixed;
+    let (actual, mut repairs) = profiles(t, info.profiles.through, true).await?;
+    if info.profiles != actual {
+        return Err(CORRUPT);
     }
     if a != b {
         let d = if a.is_none() { 4 } else { 6 };
@@ -755,7 +769,7 @@ async fn finish_job(
     Ok(())
 }
 
-/// Compatibility callers may receive a small checkpoint's final result. Give
+/// Return the final result of short jobs in the first response. Give
 /// slow jobs a head start, but reserve ample time inside the 12 s response
 /// target for admission, transport and scheduling. Only the read may time out,
 /// never an in-progress repair. An unfinished response retains the job ID.
@@ -826,8 +840,33 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn seals_require_both_version_boundaries() {
+        let point = Uuid::new_v4();
+        let mut seal = Seal {
+            id: point,
+            boundary: 0,
+            slot: Some(1),
+            captured: "2000-01-01 00:00:00.000000".into(),
+            locked: false,
+            root: "0".repeat(64),
+            profiles: ProfileSeal { through: 0, root: "1".repeat(64) },
+        };
+        let doc = serde_json::to_value(&seal).unwrap();
+        assert!(parse(Some((doc.clone(), hash(&seal))), point).is_some());
+        for key in ["profiles", "root", "boundary"] {
+            let mut partial = doc.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            let sum = digest(&serde_json::to_vec(&partial).unwrap());
+            assert!(parse(Some((partial, sum)), point).is_none());
+        }
+        seal.profiles.through = -1;
+        let doc = serde_json::to_value(&seal).unwrap();
+        assert!(parse(Some((doc, hash(&seal))), point).is_none());
+    }
+
     #[tokio::test]
-    async fn compatibility_returns_committed_progress_or_the_actual_terminal_state() {
+    async fn verification_returns_committed_progress_or_the_actual_terminal_state() {
         use std::time::Duration;
         use tokio::time::Instant;
         let queued = json!({"jobId": "a", "pending": true, "checked": 0, "valid": false});
@@ -871,7 +910,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compatibility_hints_only_for_new_pending_progress_on_the_same_job() {
+    async fn verification_hints_only_for_new_pending_progress_on_the_same_job() {
         let state = |job, n, pending| json!({"jobId": job, "checked": n, "pending": pending});
         let initial = state("a", 64, true);
         let done = state("a", 256, false);

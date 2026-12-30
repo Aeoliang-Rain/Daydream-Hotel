@@ -408,20 +408,18 @@ pub(crate) fn login(url: &str, callback: u16, tunnel: bool, attempt: u64) -> Res
     }
     result.unwrap_or(false).then_some(()).ok_or(())
 }
-pub(crate) fn privacy(url: &str, activation: &str, tunnel: u16) -> Result<(), ()> {
+pub(crate) fn privacy(url: &str, tunnel: u16) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
     let result: jni::errors::Result<bool> = env.with_local_frame(6, |env| {
         let address = env.new_string(url)?;
-        let proof = env.new_string(activation)?;
         env.call_static_method(
             class,
             "openApproval",
-            "(Ljava/lang/String;Ljava/lang/String;I)Z",
+            "(Ljava/lang/String;I)Z",
             &[
                 JValue::Object(&address),
-                JValue::Object(&proof),
                 JValue::Int(tunnel.into()),
             ],
         )?
@@ -481,6 +479,16 @@ pub(crate) fn manage_local(request_json: &str) -> Result<Option<String>, ()> {
         let _ = env.exception_clear();
     }
     result.map_err(|_| ())
+}
+pub(crate) fn review_connection(message: &str) -> bool {
+    let json = serde_json::json!({"summary":message}).to_string();
+    dialog(&json, "reviewConnection") == Ok(1)
+}
+pub(crate) fn confirm_action(summary: &str) -> Result<bool, ()> {
+    Ok(dialog(summary, "confirmAction")? == 1)
+}
+pub(crate) fn network_notice(message: &str) -> bool {
+    matches!(dialog(message, "chooseForNetwork"), Ok(1))
 }
 pub(crate) fn private(message: &str) -> Result<i32, ()> {
     match dialog(message, "chooseForRead")? {
@@ -581,7 +589,7 @@ fn operate(label: &str, action: i32, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
 
 #[cfg(target_os = "android")]
 pub(super) use jni_bridge::{
-    choose_login, crypt, erase, init, login, manage_local, pending, pin, privacy, private,
+    choose_login, confirm_action, crypt, erase, init, login, manage_local, network_notice, pending, pin, privacy, private, review_connection,
     prompt_password, reminder, storage_root,
 };
 

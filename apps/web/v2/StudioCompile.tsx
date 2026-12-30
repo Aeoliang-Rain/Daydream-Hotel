@@ -19,7 +19,9 @@ function reason(e: unknown) {
   if (e instanceof Error) return errors[e.message] ?? buildIssue(e.message) ?? explain(e);
   return "未能完成操作。";
 }
-export function StudioCompile({ onBuilt }: { onBuilt: (value: Local) => void }) {
+export function StudioCompile({
+  onBuilt,
+}: { onBuilt: (value: Local, inputSha256: string) => void }) {
   const [input, set] = useState<{ source: string; name: string; digest: string }>();
   const [out, save] = useState("");
   const [busy, wait] = useState(false);
@@ -59,7 +61,7 @@ export function StudioCompile({ onBuilt }: { onBuilt: (value: Local) => void }) 
       const local = await validateSource(result.package);
       if (c.signal.aborted) return;
       save(result.package);
-      onBuilt(local);
+      onBuilt(local, input.digest);
       tell("编译通过，已在本地调试会话中加载。");
     } catch (e) {
       tell(c.signal.aborted ? "已停止编译。" : reason(e));

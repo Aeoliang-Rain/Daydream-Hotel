@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative } from "node:path";
+import { readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
@@ -39,6 +39,9 @@ function devOptions() {
       "Cache-Control": "no-store",
     },
     proxy: {
+      "/index.html-runtime/": {
+        target: `http://127.0.0.1:${port("DDH_CLIENT_PORT", { traveler: 4931, studio: 4932, admin: 4933 }[product])}`,
+      },
       "/client": {
         ws: true,
         target: `http://127.0.0.1:${port("DDH_CLIENT_PORT", { traveler: 4931, studio: 4932, admin: 4933 }[product])}`,
@@ -52,6 +55,48 @@ export default defineConfig(({ command }) => ({
   publicDir: fileURLToPath(new URL("../../../platform/device/dist", import.meta.url)),
   plugins: [
     react(),
+    {
+      name: "browser-backend-dev",
+      apply: "serve",
+      configureServer(server) {
+        server.middlewares.use((req, _res, next) => {
+          if (req.url === "/device/browser.worker.js")
+            req.url = "/browser/browser.worker.ts?worker_file&type=module";
+          next();
+        });
+      },
+    },
+    {
+      name: "browser-offline-shell",
+      apply: "build",
+      writeBundle({ dir }) {
+        // Inventory only immutable build outputs. Never cache a hotel response,
+        // a login page, an opaque route or a private bootstrap challenge.
+        const root = resolve(dir);
+        const names = readdirSync(root, { recursive: true, withFileTypes: true })
+          .filter((f) => f.isFile())
+          .map((f) => relative(root, resolve(f.parentPath, f.name)).replaceAll("\\", "/"))
+          .filter(
+            (f) =>
+              f === "index.html" ||
+              f === "notice.json" ||
+              f.startsWith("assets/") ||
+              f.startsWith("device/"),
+          )
+          .sort();
+        if (!names.includes("device/browser.worker.js")) throw Error("Browser worker missing");
+        const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+        const files = Object.fromEntries(
+          names.map((n) => [n, sha(readFileSync(resolve(root, n)))]),
+        );
+        const revision = sha(JSON.stringify(files));
+        const script = readFileSync(new URL("./browser/shell.js", import.meta.url), "utf8");
+        writeFileSync(
+          resolve(root, "browser-shell.js"),
+          `globalThis.ddhShell=${JSON.stringify({ files, revision })};\n${script}`,
+        );
+      },
+    },
     {
       name: "product-tree-shake",
       enforce: "pre",
@@ -83,6 +128,39 @@ export default defineConfig(({ command }) => ({
       name: "bundled-entry-notice",
       apply: "build",
       generateBundle(_options, bundle) {
+        // A standalone Web build must carry the same licensed faces as the installers.
+        const fonts = JSON.parse(
+          readFileSync(new URL("./art/fonts/sources.json", import.meta.url), "utf8"),
+        );
+        for (const file of [
+          "NotoSansSC-VF.ttf",
+          "NotoSerifSC-subset.woff2",
+          "JetBrainsMono-VF.woff2",
+          "NotoSansSC-OFL.txt",
+          "NotoSerifSC-OFL.txt",
+          "JetBrainsMono-OFL.txt",
+          "NOTICE.txt",
+        ]) {
+          const source = readFileSync(new URL(`./art/fonts/${file}`, import.meta.url));
+          const locked = fonts.find((entry) => entry.file === file);
+          if (
+            file !== "NOTICE.txt" &&
+            locked?.sha256 !== createHash("sha256").update(source).digest("hex")
+          )
+            throw Error(`Font or license has changed: ${file}`);
+          if (file.endsWith(".txt")) {
+            this.emitFile({ type: "asset", fileName: file, source });
+          } else if (
+            !Object.values(bundle).some(
+              (asset) =>
+                asset.type === "asset" &&
+                asset.fileName.startsWith(`assets/${file.split(".")[0]}-`) &&
+                createHash("sha256").update(asset.source).digest("hex") === locked.sha256,
+            )
+          ) {
+            throw Error(`Bundled font missing or changed: ${file}`);
+          }
+        }
         const version =
           process.env.VITE_BUILD_VERSION === "0.3.1-preview" ? "0.3.1-preview" : "0.3.1";
         const template = readFileSync(new URL("./legal/notice.md", import.meta.url), "utf8");
@@ -154,6 +232,9 @@ export default defineConfig(({ command }) => ({
       ? { watch: { awaitWriteFinish: { stabilityThreshold: 50, pollInterval: 10 } } }
       : {}),
     proxy: {
+      "/index.html-runtime/": {
+        target: `http://127.0.0.1:${{ traveler: 4931, studio: 4932, admin: 4933 }[product]}`,
+      },
       "/client": {
         ws: true,
         target: `http://127.0.0.1:${{ traveler: 4931, studio: 4932, admin: 4933 }[product]}`,

@@ -1,3 +1,4 @@
+import { visitReceipt } from "./checks/personal-confirmation.mjs";
 //! Ephemeral identity signer, real Rust identity renderer, hotel, private volume and PostgreSQL.
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn } from "node:child_process";
@@ -290,6 +291,7 @@ export async function verifyPrivacy({
         IDENTITY_ORIGIN: origin,
         PRIVACY_HOTEL_ENTRY: hotel,
         HOTEL_VISIT_KEY: visitKey.toString("base64url"),
+        HOTEL_SYNC_KEY: randomBytes(32).toString("base64url"),
       },
     },
   );
@@ -346,10 +348,10 @@ export async function verifyPrivacy({
       "studio",
     );
     const pkg = JSON.parse(
-      readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
+      readFileSync(new URL("./fixtures/programs/manual/dream.json", import.meta.url), "utf8"),
     );
     const bridge = JSON.parse(
-      readFileSync(new URL("./examples/reminder/dream.json", import.meta.url), "utf8"),
+      readFileSync(new URL("./fixtures/programs/reminder/dream.json", import.meta.url), "utf8"),
     ).layers.bridge;
     pkg.layers.bridge = bridge;
     pkg.layers.main.requires = { bridge: 1 };
@@ -391,7 +393,7 @@ export async function verifyPrivacy({
       schema: {
         version: 1,
         tables: {
-          moments: { share: "read", columns: { title: { type: "text", required: true } } },
+          moments: { permission: "members", columns: { title: { type: "text", required: true } } },
         },
       },
     });
@@ -523,6 +525,7 @@ export async function verifyPrivacy({
             authenticated: issued,
             data: command === "me" && extras.interactive ? { ...data, legal } : data,
             privacySession: auth,
+            confirmedLogin: command === "me" && extras.interactive === true,
             ...extras,
           }),
         });
@@ -683,7 +686,7 @@ export async function verifyPrivacy({
     const changed = read(large);
     // R11 binds permanent consent to dream package & local backend digest, not frontend variant.
     assert.equal((await poll(changed)).value.value, "sample-secret");
-    await prefs.forget((await prefs.list())[0].object);
+    await external.send("forgetPrivacy", { object: (await prefs.list())[0].object });
     assert.equal((await prefs.list()).length, 0);
     assert.equal((await poll(read(large))).state, "pending");
 
@@ -724,11 +727,9 @@ export async function verifyPrivacy({
     assert.equal((await poll(read(large, "ids", { command: "fileList" }))).state, "pending");
     // Login-only preauthorization belongs to the verified visit and creates no preference.
     const claim = external.auth.operation;
-    const issued = Date.now();
-    const mac = createHmac("sha256", visitKey).update(`${issued}.${claim}`).digest("base64url");
     const login = {
       visit: claim,
-      visitReceipt: `${issued}.${mac}`,
+      visitReceipt: visitReceipt(visitKey, claim),
       visitExpires: external.auth.expires,
     };
     await external.send("me", {}, 200, "alice", login);
@@ -739,32 +740,63 @@ export async function verifyPrivacy({
     });
     assert.equal((await poll(read(large), 200, external, { visit: claim })).state, "pending");
 
+    // A native internal login may only open a prompt on its bound TLS channel.
+    const directInternal = session("internal", false);
+    await directInternal.send("me", {}, 403, "alice", { interactive: true });
     const internal = session("internal", false);
+    internal.auth.transport = "tunnel";
     await establish(internal);
     const { run: local } = await open(internal);
     const attempt = read(local);
     const prompt = await poll(attempt, 200, internal);
     assert.equal(prompt.mode, "internal");
     assert.equal((await page(path(prompt), { Cookie: external.cookie })).status, 403);
-    const activation = await page(
-      "/private/privacy-activate",
-      {
-        "x-identity-key": privateKey,
-        "x-hotel-operation": internal.auth.operation,
-        "x-hotel-prompt": prompt.id,
-      },
-      "",
-    );
-    assert.equal(activation.status, 204);
-    const token = activation.headers["x-hotel-approval"];
-    const result = await page(path(prompt), { "x-hotel-approval": token });
-    assert.equal(result.status, 200);
-    assert.equal((await page(path(prompt), { "x-hotel-approval": token })).status, 403);
-    await decide(prompt, "once", result.headers["set-cookie"][0].split(";")[0]);
+    const promptPage = (operation, form) =>
+      tunnelPage(port, prompt, operation, privateKey, readFileSync(tls.chain), form);
+    await assert.rejects(promptPage(external.auth.operation), /Upgrade status 403/);
+    const document = await promptPage(internal.auth.operation);
+    const proof = document.match(/name="csrf" value="([^"]+)"/)[1];
+    const internalForm = new URLSearchParams({ choice: "once", csrf: proof }).toString();
+    assert((await promptPage(internal.auth.operation, internalForm)).includes("已确认本次读取"));
+    await assert.rejects(promptPage(internal.auth.operation, internalForm), /Upgrade status (403|404|409|410)/);
     assert.equal((await poll(attempt, 200, internal)).value.value, "sample-secret");
     const nativeTool = session("external", false);
     await establish(nativeTool);
     const ordinaryRun = await open(nativeTool);
+    // A compatibility browser and a self-asserted marker never receive a local cache key.
+    const cacheRead = { kind: "authorizeCacheRead" };
+    const deniedCache = await poll({ ...read(large, "journal", cacheRead), browserBackend: true }, 403);
+    assert(!Object.hasOwn(deniedCache, "syncKey"));
+    const nativeAuth = { visit: nativeTool.auth.operation };
+    const silent = await nativeTool.send("syncPull", {
+      ...ctx, resource: "journal", pullId: uuid(),
+    }, 200, "alice", nativeAuth);
+    assert.equal(silent.digest, ctx.digest);
+    assert.equal(silent.objects.length, 1);
+    assert(!JSON.stringify(silent).includes("sample-secret"));
+    assert(!Object.hasOwn(silent, "syncKey"));
+    // A file above the per-item bound makes the whole pull fail explicitly.
+    const largeFile = await nativeTool.send("syncPull", {
+      ...ctx, resource: "photos", pullId: uuid(),
+    }, 413, "alice", nativeAuth);
+    assert.equal(largeFile.error, "SYNC_ITEM_LIMIT");
+    for (const resource of ["journal", "photos"]) {
+      const operation = read(ordinaryRun.run, resource, cacheRead);
+      const ask = await poll(operation, 200, nativeTool);
+      assert.equal(ask.state, "pending");
+      const shown = await decide(ask, "once", nativeTool.cookie);
+      assert(shown.includes("仅同步密文不会取得读取权限"));
+      const selected = { ...operation, prompt: ask.id };
+      const answer = await poll(selected, 200, nativeTool);
+      assert.deepEqual(answer.value, { authorized: true });
+      assert.equal(answer.syncKey.mode, "once");
+      assert.equal(answer.syncKey.digest, ctx.digest);
+      assert.equal(answer.syncKey.epoch, ctx.epoch);
+      assert.equal((await poll(selected, 410, nativeTool)).error, "PRIVACY_EXPIRED");
+      const next = await poll(read(ordinaryRun.run, resource, cacheRead), 200, nativeTool);
+      assert.equal(next.state, "pending");
+      await decide(next, "cancel", nativeTool.cookie);
+    }
     const pairedReader = {
       pair: uuid(),
       nonce: uuid(),
@@ -788,14 +820,10 @@ export async function verifyPrivacy({
       const binding = createHash("sha256")
         .update(JSON.stringify(["ddh-login-tool/1", reader.pair, reader.name, proof]))
         .digest("base64url");
-      const stamp = Date.now();
       const visit = bob.auth.operation;
-      const mac = createHmac("sha256", visitKey)
-        .update(`ddh.login-tool/1.${stamp}.${visit}.${binding}`)
-        .digest("base64url");
       const state = await bob.send("me", {}, 200, "bob", {
         visit,
-        visitReceipt: `${stamp}.${binding}.${mac}`,
+        visitReceipt: visitReceipt(visitKey, visit, binding),
         visitExpires: bob.auth.expires,
       });
       assert.equal(state.loginChoices.cloudPrivacy, true);
@@ -1098,7 +1126,7 @@ export async function verifyPrivacy({
       "Privacy corrections: exact signed package pair, explicit local and cloud reviews, issuer, downgrade and re-add denial OK",
     );
     const { verifyStorage } = await import("./verify-storage.mjs");
-    await verifyStorage({ rpc, db, builder, instance, session, decide });
+    await verifyStorage({ rpc, db, builder, instance, hotel, visitKey, session, decide });
     // R11 V46: Ordinary client proxy direct closeLoginChoice/forgetPrivacy must return 403 HIGHER_PRIVILEGE_REQUIRED,
     // while higher-privilege separate-origin /_ddh/manage/{id} revokes login permissions & clears permanent privacy.
     {

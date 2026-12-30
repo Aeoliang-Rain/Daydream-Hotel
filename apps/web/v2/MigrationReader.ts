@@ -169,6 +169,7 @@ export async function readPublished(
     digest,
     epoch,
     hostSdkVersion,
+    ...(context.dreamCall ? { dreamCall: context.dreamCall } : {}),
     sdk: 5,
     protocolVersion: 5,
     manifestVersion: 1,

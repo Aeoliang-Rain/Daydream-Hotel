@@ -1,7 +1,15 @@
+import { outboxFields as fields, roomId, validOutboxInput } from "./local-business.js";
+import { createMlsDelivery } from "./mls-delivery.js";
 /** The host keeps the application identity, transport, keys and device directory.
  * All handles are scoped to this launch. Metadata events never contain plaintext. */
-export type Access = "view" | "read" | "send";
-export type Session = { ref: string; expires: number; access: Access };
+export type Access = "read" | "send";
+export type Session = {
+  ref: string;
+  expires: number;
+  access: Access;
+  /** Delivery hint at open time. Never grants permission to manage or send. */
+  managerAvailable?: boolean;
+};
 export type DeviceState = "unregistered" | "pending" | "trusted" | "revoked";
 export type Summary = {
   id: string;
@@ -22,12 +30,12 @@ export type SealedCommand =
   | "messages.send"
   | "messages.list"
   | "messages.read"
+  | "messages.pending"
   | "messages.retry"
+  | "messages.discard"
   | "messages.retract"
   | "attachments.prepare"
   | "attachments.open"
-  | "view.mount"
-  | "view.compose"
   | "history.status"
   | "history.requestRecovery"
   | "mlsPublishKeyPackages"
@@ -37,7 +45,10 @@ export type SealedCommand =
   | "mlsFetchCommits"
   | "mlsGroupStatus"
   | "mlsFetchWelcomes"
-  | "mlsAckWelcome";
+  | "mlsAckWelcome"
+  | "mlsPostMessage"
+  | "mlsPrepareHistory"
+  | "mlsFetchMessages";
 export type Completion = { completed: boolean };
 export type Change = { active: boolean; changed: boolean };
 export type SecureRequest = <T>(command: SealedCommand, data: unknown) => Promise<T>;
@@ -59,8 +70,10 @@ export function encryption(bridge: { secure?: SecureRequest }) {
       remove: (ref: string, member: string) => call<Completion>("members.remove", { ref, member }),
     },
     sessions: {
-      open: (purpose: string, access: Access = "view") =>
-        call<Session>("sessions.open", { purpose, access }),
+      open: async (purpose: string, access: Access) => {
+        if (access !== "read" && access !== "send") throw Error("INVALID_SECURE_ACCESS");
+        return call<Session>("sessions.open", { purpose, access });
+      },
       close: (ref: string) => call<void>("sessions.close", { ref }),
       watch(ref: string, listener: (change: Change) => void) {
         let done = false;
@@ -85,8 +98,37 @@ export function encryption(bridge: { secure?: SecureRequest }) {
       list: (ref: string, after = "0") => call<Summary[]>("messages.list", { ref, after }),
       send: (ref: string, text: string, id: string = crypto.randomUUID()) =>
         call<{ id: string; sequence: string }>("messages.send", { ref, text, id }),
+      /** Only retry identifiers and attachment flags for this device and send session. */
+      async pending(ref: string) {
+        if (!validOutboxInput("messages.pending", { ref })) throw Error("OPERATION_DENIED");
+        const value = await call<unknown>("messages.pending", { ref });
+        if (!fields(value, "pending") || !Array.isArray(value.pending) || value.pending.length > 32)
+          throw Error("INVALID_OUTPUT");
+        const pending: { id: string; attachment: boolean }[] = [];
+        const seen = new Set<string>();
+        for (const row of value.pending) {
+          if (
+            !fields(row, "id", "attachment") ||
+            !roomId(row.id) ||
+            seen.has(row.id) ||
+            typeof row.attachment !== "boolean"
+          )
+            throw Error("INVALID_OUTPUT");
+          seen.add(row.id);
+          pending.push({ id: row.id, attachment: row.attachment });
+        }
+        return { pending };
+      },
       retry: (ref: string, id: string) =>
         call<{ id: string; sequence: string }>("messages.retry", { ref, id }),
+      /** Stops local retries only. This neither acknowledges delivery nor retracts a message. */
+      async discard(ref: string, id: string): Promise<Completion> {
+        if (!validOutboxInput("messages.discard", { ref, id })) throw Error("OPERATION_DENIED");
+        const value = await call<unknown>("messages.discard", { ref, id });
+        if (!fields(value, "completed") || typeof value.completed !== "boolean")
+          throw Error("INVALID_OUTPUT");
+        return { completed: value.completed };
+      },
       read: (ref: string, id: string) => call<{ text: string }>("messages.read", { ref, id }),
       retract: (ref: string, id: string) => call<Completion>("messages.retract", { ref, id }),
     },
@@ -97,17 +139,17 @@ export function encryption(bridge: { secure?: SecureRequest }) {
       open: (ref: string, id: string, action: "preview" | "export" = "preview") =>
         call<Completion>("attachments.open", { ref, id, action }),
     },
-    view: {
-      mount: (ref: string, after = "0") => call<Completion>("view.mount", { ref, after }),
-      compose: (ref: string) => call<Completion>("view.compose", { ref }),
-    },
     history: {
       status: (ref: string, after = "0") =>
         call<{ accessible: number; unavailable: number; next: string | null }>("history.status", {
           ref,
           after,
         }),
-      requestRecovery: () => call<Completion>("history.requestRecovery", {}),
+      /** Shows recovery prerequisites. This prompt cannot recover keys or history. */
+      async requestRecovery(): Promise<{ completed: false }> {
+        await call<unknown>("history.requestRecovery", {});
+        return { completed: false };
+      },
     },
   });
 }
@@ -510,6 +552,7 @@ export function createMlsClient(call: SecureRequest) {
   }
 
   return Object.freeze({
+    ...createMlsDelivery(call),
     publishKeyPackages,
     claimKeyPackage,
     createGroup,

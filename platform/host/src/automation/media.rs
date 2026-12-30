@@ -24,6 +24,16 @@ impl Deck {
     pub(crate) fn hide(&mut self) {
         self.pending.clear();
     }
+    fn current_handoff(&self, app: &str, grant: &str) -> bool {
+        self.pending.get(app).is_some_and(|(at,key,_)|
+            at.elapsed()<TTL && bool::from(key.as_bytes().ct_eq(grant.as_bytes())))
+    }
+    fn claim(&mut self,app:&str,grant:&str)->Outcome<String>{
+        if !self.current_handoff(app,grant) {return Err(stale())}
+        let id=id();
+        self.pending.get_mut(app).ok_or_else(stale)?.1=id.clone();
+        Ok(id)
+    }
     pub(crate) fn contains(&self, app: &str) -> bool {
         self.active.get(app).is_some_and(|t| t.output.active())
     }
@@ -59,6 +69,11 @@ fn current(c: &Connection, app: &str, session: &Value) -> Outcome<Value> {
     }
     Ok(row)
 }
+fn same_approval(binding:&Value,decision:&Value)->bool{
+    binding["epoch"]==decision["epoch"]
+        && binding["mediaRevision"].as_str().is_some_and(|v|v.parse::<u64>().is_ok())
+        && binding["mediaRevision"]==decision["result"]["revision"]
+}
 pub(crate) async fn effect(
     s: &Shared,
     session_gen: u64,
@@ -66,6 +81,7 @@ pub(crate) async fn effect(
     result: &mut Value,
 ) -> Outcome<()> {
     let app = text(d, "dream")?.to_owned();
+    let grant=id();
     let probe_plan = {
         let mut lock = s.connection.lock().await;
         let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) else {
@@ -84,6 +100,10 @@ pub(crate) async fn effect(
             }
             let row = current(c, &app, &d["session"])?;
             let probe = probe(c, &canonical(&row)?, CAP, None)?;
+            // Reserve before the network check so a concurrent pause, hide
+            // or second play can invalidate this exact handoff.
+            c.automation.deck.pending.retain(|_,(t,_,_)|t.elapsed()<TTL);
+            c.automation.deck.pending.insert(app.clone(),(Instant::now(),grant.clone(),row.clone()));
             Some((probe, row))
         } else {
             None
@@ -92,10 +112,10 @@ pub(crate) async fn effect(
     let Some((probe, row)) = probe_plan else {
         return Ok(());
     };
-    if verify_at_hotel(probe, CAP).await?["epoch"] != row["epoch"] {
-        return Err(stale());
-    }
-    let grant = id();
+    let approval=verify_at_hotel(probe,CAP).await?;
+    let mut row=row;
+    row["mediaRevision"]=approval["result"]["revision"].clone();
+    if !same_approval(&row,&approval) { return Err(stale()); }
     {
         let mut lock = s.connection.lock().await;
         let Some(c) = lock.as_mut().filter(|c| c.session_gen == session_gen) else {
@@ -108,14 +128,9 @@ pub(crate) async fn effect(
         if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
             return Err(stale());
         }
-        c.automation
-            .deck
-            .pending
-            .retain(|_, (t, _, _)| t.elapsed() < TTL);
-        c.automation
-            .deck
-            .pending
-            .insert(app, (Instant::now(), grant.clone(), row));
+        let deck=&mut c.automation.deck;
+        if !deck.current_handoff(&app,&grant) { return Err(stale()); }
+        deck.pending.get_mut(&app).ok_or_else(stale)?.2=row;
     }
     result["outputGrant"] = json!(grant);
     Ok(())
@@ -169,31 +184,22 @@ pub(crate) async fn play(
     if bytes.len() != n {
         return Err(bad());
     }
-    let check = {
+    let (check,handoff) = {
         let mut guard = s.connection.lock().await;
         let c = controls(&s, &h, &mut guard)?;
         if c.binding.generation != generation || c.automation.detached {
             return Err(stale());
         }
-        let (_, issued, _) = c.automation.deck.pending.get(&app).ok_or_else(stale)?;
-        if !bool::from(issued.as_bytes().ct_eq(grant.as_bytes())) {
-            return Err(stale());
-        }
-        c.automation.deck.pending.remove(&app);
+        let handoff=c.automation.deck.claim(&app,grant)?;
         let live = current(c, &app, &row["session"])?;
         if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
             return Err(stale());
         }
-        probe(c, &canonical(&row)?, CAP, None)?
+        (probe(c, &canonical(&row)?, CAP, None)?,handoff)
     };
-    if verify_at_hotel(check, CAP).await?["epoch"] != row["epoch"] {
+    if !same_approval(&row,&verify_at_hotel(check,CAP).await?) {
         return Err(stale());
     }
-    let output = tokio::task::spawn_blocking(move || wave::Output::play(bytes.to_vec(), cap))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(media_error)?;
     let id = id();
     {
         let mut guard = s.connection.lock().await;
@@ -205,6 +211,12 @@ pub(crate) async fn play(
         if live["epoch"] != row["epoch"] || live["digest"] != row["digest"] {
             return Err(stale());
         }
+        if !c.automation.deck.current_handoff(&app,&handoff) {return Err(stale())}
+        c.automation.deck.pending.remove(&app);
+        // Stop/pause cannot return in between the final check and the
+        // actual handoff of this one bounded, non-looping buffer.
+        let output=tokio::task::spawn_blocking(move||wave::Output::play(bytes.to_vec(),cap))
+            .await.ok().flatten().ok_or_else(media_error)?;
         c.automation.deck.active.insert(
             app.clone(),
             Track {
@@ -234,13 +246,14 @@ async fn monitor(local: Weak<Local>, app: String, id: String) {
                 }
                 let row = current(c, &app, &binding["session"]).ok()?;
                 let check = probe(c, &canonical(&row).ok()?, CAP, None).ok()?;
-                Some((check, row["epoch"].clone()))
+                if row["digest"]!=binding["digest"] || row["epoch"]!=binding["epoch"] { return None; }
+                Some((check, json!({"epoch":row["epoch"],"mediaRevision":binding["mediaRevision"]})))
             })()
         };
-        if let Some((check, epoch)) = request
+        if let Some((check, binding)) = request
             && verify_at_hotel(check, CAP)
                 .await
-                .is_ok_and(|v| v["epoch"] == epoch)
+                .is_ok_and(|v| same_approval(&binding,&v))
         {
             continue;
         }
@@ -273,4 +286,44 @@ pub(crate) async fn manage(
     Ok(Json(
         json!({"playing":c.automation.deck.contains(&app),"available":!c.disconnected&&c.binding.policy.background,"seconds":300}),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_grant_is_single_use_and_stop_cancels_pending_handoff() {
+        let mut deck=Deck::default();
+        let app="one";
+        let other="two";
+        let started=Instant::now();
+        for name in [app,other] {
+            deck.pending.insert(name.into(),(started,"initial".into(),json!({"session":"active"})));
+        }
+        let handoff=deck.claim(app,"initial").unwrap();
+        assert!(deck.claim(app,"initial").is_err());
+        assert!(deck.current_handoff(app,&handoff));
+        deck.stop(app);
+        assert!(!deck.current_handoff(app,&handoff));
+        assert!(deck.current_handoff(other,"initial"));
+        deck.invalidate(other,&json!("another"));
+        assert!(deck.current_handoff(other,"initial"));
+        deck.invalidate(other,&json!("active"));
+        assert!(!deck.current_handoff(other,"initial"));
+        deck.pending.insert(app.into(),(started-TTL,"expired".into(),Value::Null));
+        assert!(deck.claim(app,"expired").is_err());
+    }
+    #[test]
+    fn playback_monitor_requires_the_original_approval_after_policy_changes() {
+        let row=json!({"epoch":1,"mediaRevision":"130"});
+        let mut check=json!({"epoch":1,"result":{"revision":"130"}});
+        assert!(same_approval(&row,&check));
+        check["result"]["revision"]=json!("131");
+        assert!(!same_approval(&row,&check));
+        check["result"]["revision"]=json!("130");
+        check["epoch"]=json!(2);
+        assert!(!same_approval(&row,&check));
+        assert!(!same_approval(&Value::Null,&Value::Null));
+    }
 }

@@ -24,6 +24,24 @@ vi.mock("./hotelStartup", () => ({
 }));
 
 vi.mock("./connection", () => ({
+  browserBackend: () => false,
+  webInfo: async () => {
+    const reply = await fetch("./client/info", {
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+    });
+    if (!reply.ok) throw Error("OFFLINE");
+    return {
+      instance: "test-hotel",
+      architecture: "compatibility",
+      site: "hotel",
+      webIsolation: "separate-origin",
+      approvalOrigin: "https://auth.example.test",
+      connection: { entry: "https://hotel.example.test", proxies: [], headers: [], cookies: [] },
+      ...(await reply.json()),
+    };
+  },
   get native() {
     return nativeFlag.value;
   },
@@ -56,6 +74,7 @@ vi.mock("./device-host", () => ({
 }));
 
 import { DeviceRecovery, Devices } from "./Devices";
+import * as browserConnection from "./browser/connection";
 import { Hotel, errorMessage, syncThemeColor } from "./main";
 import { NativeEntry } from "./native";
 
@@ -77,6 +96,26 @@ const sampleAccount: Account = {
   version: "0.3.1",
   channel: "preview",
 };
+
+function deviceAccount(retainDeviceKeys: boolean): Account {
+  return {
+    ...sampleAccount,
+    loginChoices: {
+      preset: "custom",
+      cloudPrivacy: false,
+      localPrivacy: false,
+      device: false,
+      retention: {
+        rememberAccount: true,
+        retainLocalData: true,
+        keepLoggedIn: false,
+        autoLogin: false,
+        backgroundOnline: false,
+        retainDeviceKeys,
+      },
+    },
+  };
+}
 
 function sampleHotelPolicy() {
   return {
@@ -174,30 +213,164 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     expect(screen.getByText("Preview")).toBeTruthy();
   });
 
-  it("switches to data-layout=phone when viewport width <= 640px (C4)", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue({
+  it("expires an unused Web probe without starting a default login", async () => {
+    const info = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        product: "traveler",
+        authenticated: false,
+        hasAccounts: false,
+        modes: ["external"],
+      }),
+    });
+    vi.stubGlobal("fetch", info);
+    render(<Hotel prepared={preparedNotice} />);
+    fireEvent.click(await screen.findByRole("button", { name: /连接.*邀请/ }));
+    vi.useFakeTimers();
+    try {
+      postMock.mockResolvedValueOnce({
+        instance: "test-hotel",
+        product: "traveler",
+        modes: ["internal"],
+        legal: sampleHotelPolicy(),
+        route: "r".repeat(43),
+        expires: Math.floor(Date.now() / 1000) + 5,
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "连接酒店" }));
+      });
+      expect(screen.getByText(/已核对本次连接/)).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(screen.getByText(/本次连接已过期。请重新填写连接参数或粘贴邀请/)).toBeTruthy();
+      expect(screen.queryByText(/已核对本次连接/)).toBeNull();
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(postMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["browser", "compatibility"])(
+    "%s requires a new probe in the same tab after cancelling a custom login",
+    async (architecture) => {
+      const setRoute = vi.spyOn(browserConnection, "setBrowserRoute");
+      vi.spyOn(window, "open").mockReturnValue(null);
+      const info = vi.fn().mockResolvedValue({
         ok: true,
         json: async () => ({
           product: "traveler",
-          modes: ["external"],
-          legal: null,
+          architecture,
           authenticated: false,
           hasAccounts: false,
+          modes: ["external"],
+          connection: {
+            entry: "https://hotel.example.test",
+            proxies: [],
+            headers: ["X-Route-Group"],
+            cookies: [],
+          },
         }),
-      }),
-    );
-    const prevWidth = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
-    try {
-      const { container } = render(<Hotel prepared={preparedNotice} />);
-      const root = container.querySelector("[data-ddh]") as HTMLElement;
-      expect(root.getAttribute("data-layout")).toBe("phone");
-    } finally {
-      Object.defineProperty(window, "innerWidth", { configurable: true, value: prevWidth });
-    }
-  });
+      });
+      vi.stubGlobal("fetch", info);
+      const first = "a".repeat(43);
+      const next = "b".repeat(43);
+      const loginAttempt = "a".repeat(64);
+      const candidate = (route: string) => ({
+        instance: "test-hotel",
+        product: "traveler",
+        modes: ["internal"],
+        legal: sampleHotelPolicy(),
+        expires: Math.floor(Date.now() / 1000) + 600,
+        route,
+      });
+      const login = {
+        mode: "internal",
+        loginAttempt,
+        webIsolation: "separate-origin",
+        authorize: `https://auth.example.test/_ddh/start/${"t".repeat(43)}`,
+      };
+      postMock
+        .mockResolvedValueOnce(candidate(first))
+        .mockResolvedValueOnce(login)
+        .mockResolvedValueOnce({ cancelled: true })
+        .mockResolvedValueOnce(candidate(next))
+        .mockResolvedValueOnce({ ...login, loginAttempt: "b".repeat(64) });
+      rpcMock.mockRejectedValue(Error("SIGNED_OUT"));
+      render(<Hotel prepared={preparedNotice} />);
+      fireEvent.click(await screen.findByRole("button", { name: /连接.*邀请/ }));
+      const header = "自定义请求头与 Cookie（JSON）";
+      async function connect() {
+        fireEvent.click(screen.getByText("高级连接设置"));
+        fireEvent.change(screen.getByLabelText(header), {
+          target: { value: JSON.stringify({ "X-Route-Group": "green" }) },
+        });
+        fireEvent.click(screen.getByRole("button", { name: "连接酒店" }));
+        await screen.findByText(/已核对本次连接/);
+        const privacy = screen.getByText("阅读隐私规则").closest("details") as HTMLDetailsElement;
+        privacy.open = true;
+        fireEvent(privacy, new Event("toggle"));
+        fireEvent.click(screen.getByRole("button", { name: "我同意酒店用户协议" }));
+        fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
+        return screen.findByRole("button", { name: "取消登录" });
+      }
+      fireEvent.click(await connect());
+      await screen.findByText(/已取消本次登录。请重新填写连接参数或粘贴邀请/);
+      expect(screen.queryByText(/已核对本次连接/)).toBeNull();
+      expect(screen.queryByRole("button", { name: /认证|重新发起登录/ })).toBeNull();
+      expect((screen.getByLabelText(header) as HTMLTextAreaElement).value).toBe("");
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(postMock).toHaveBeenLastCalledWith("cancel", { loginAttempt });
+      await connect();
+      expect(postMock.mock.calls.map(([path, body]) => [path, body.route])).toEqual([
+        ["connection", undefined],
+        ["login?mode=internal", first],
+        ["cancel", undefined],
+        ["connection", undefined],
+        ["login?mode=internal", next],
+      ]);
+      expect(setRoute.mock.calls).toEqual(
+        architecture === "browser" ? [[first], [undefined], [next]] : [],
+      );
+    },
+  );
+
+  it.each([
+    ["Windows NT", 640, 1440, "desktop"],
+    ["Windows NT", 390, 1440, "desktop"],
+    ["Android", 600, 600, "tablet"],
+    ["Android Mobile", 390, 390, "phone"],
+  ] as const)(
+    "keeps the device form for %s at %ipx",
+    async (userAgent, width, screenWidth, shape) => {
+      vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue(userAgent);
+      vi.spyOn(window.screen, "width", "get").mockReturnValue(screenWidth);
+      vi.spyOn(window.screen, "height", "get").mockReturnValue(1000);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: true,
+          json: async () => ({
+            product: "traveler",
+            modes: ["external"],
+            legal: null,
+            authenticated: false,
+            hasAccounts: false,
+          }),
+        }),
+      );
+      const prevWidth = window.innerWidth;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+      try {
+        const { container } = render(<Hotel prepared={preparedNotice} />);
+        const root = container.querySelector("[data-ddh]") as HTMLElement;
+        expect(root.getAttribute("data-layout")).toBe(shape);
+      } finally {
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: prevWidth });
+      }
+    },
+  );
 
   it("pins an expired automatic restore to the selected profile even if the default changes", async () => {
     nativeFlag.value = true;
@@ -278,6 +451,20 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     expect(screen.queryByLabelText("在这台设备上")).toBeNull();
   });
 
+  it("keeps temporary device keys out of long-term trust management", async () => {
+    rpcMock.mockResolvedValue({ devices: [] });
+    const account = deviceAccount(false);
+    const { container } = render(<Devices account={account} />);
+    await waitFor(() => {
+      expect(deviceStatusMock).toHaveBeenCalledWith(account);
+      expect(container.querySelector(".devicePanel")?.getAttribute("aria-busy")).toBe("false");
+    });
+    expect(screen.getByText(/本次登录使用临时设备身份和密钥/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "登记本机" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清除本机密钥" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "复制指纹" })).toBeNull();
+  });
+
   it("Devices renders monospace fingerprint pill with one-click copy feedback (C5.5) and 24h zh-CN dates (C4)", async () => {
     const fp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     rpcMock.mockImplementation(async (cmd: string) => {
@@ -311,8 +498,9 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
       value: { writeText },
     });
 
-    const { container } = render(<Devices account={sampleAccount} />);
+    const { container } = render(<Devices account={deviceAccount(true)} />);
     const copyBtn = await screen.findByRole("button", { name: "复制指纹" });
+    expect(screen.getByText("本机已受信任")).toBeTruthy();
     expect(copyBtn.className).toContain("fingerprintCopyBtn");
     expect(copyBtn.className).not.toContain("fui-Button--small");
     expect(container.querySelector(".fingerprintPill")).toBeTruthy();
@@ -333,7 +521,7 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     });
   });
 
-  it("fluent-v9.json provides complete dark/light disabled and hover tokens and system UI font stack (A4, C3)", () => {
+  it("fluent-v9.json provides complete dark/light disabled and hover tokens and offline typefaces with system fallbacks (A4, C3)", () => {
     expect(fluentTokens.night.colorNeutralBackgroundDisabled).toBeTruthy();
     expect(fluentTokens.night.colorNeutralBackgroundDisabled).not.toBe(
       webDarkTheme.colorNeutralBackgroundDisabled,
@@ -352,7 +540,10 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
     expect(fluentTokens.day.colorNeutralForegroundDisabled).toBeTruthy();
     expect(fluentTokens.day.fontFamilyBase).toContain("Segoe UI Variable");
     expect(fluentTokens.day.fontFamilyBase).toContain("Microsoft YaHei UI");
-    expect(fluentTokens.day.fontFamilyBase).not.toContain("DDH Sans");
+    for (const tokens of [fluentTokens.day, fluentTokens.night]) {
+      expect(tokens.fontFamilyBase.startsWith('"DDH Sans",')).toBe(true);
+      expect(tokens.fontFamilyMonospace.startsWith('"DDH Mono",')).toBe(true);
+    }
     expect(fluentTokens.night.fontFamilyMonospace).toContain("DDH Mono");
   });
 

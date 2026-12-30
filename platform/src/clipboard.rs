@@ -87,10 +87,6 @@ pub(crate) async fn check(
     };
     control::allowed(t, uid, Some(app), cap).await?;
     control::allowed(t, uid, Some(app), &format!("{cap}{suffix}")).await?;
-    let revision: i64 = t
-        .query_one("SELECT policy_revision FROM hotel_instance", &[])
-        .await?
-        .get(0);
     let bytes = control::runtime(t, uid, app)
         .await?
         .clipboard_bytes
@@ -98,5 +94,6 @@ pub(crate) async fn check(
     if req.bytes > bytes as u64 {
         return Err(Fault(413, "CLIPBOARD_LIMIT"));
     }
-    Ok(json!({"allowed":true,"clipboardBytes":bytes,"revision":revision.to_string()}))
+    let revision = control::device_revision(t, uid, app, &[cap, &format!("{cap}{suffix}")], bytes).await?;
+    Ok(json!({"allowed":true,"clipboardBytes":bytes,"revision":revision}))
 }

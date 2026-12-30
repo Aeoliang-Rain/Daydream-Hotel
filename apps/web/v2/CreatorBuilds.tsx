@@ -5,7 +5,7 @@ import {
   ClockRegular,
   WarningRegular,
 } from "@fluentui/react-icons";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { developer } from "../../../platform/sdk/src/developer";
 import { BuilderHint, Recipe, buildIssue } from "./BuildPolicy";
 import { CreatorIdentity } from "./CreatorIdentity";
@@ -33,8 +33,10 @@ export function CreatorBuilds({
   run,
   refresh,
   debug,
+  preview,
   onQueued,
 }: {
+  preview?: (candidate?: Job) => ReactNode;
   onQueued?: () => void;
   project: Current;
   run: Run;
@@ -175,6 +177,7 @@ export function CreatorBuilds({
   return (
     <div className="stack">
       {dialog}
+      {debug && preview?.(failed ? undefined : selectedJob)}
       {base && !debug && (
         <section className="creatorNow">
           <div>
@@ -332,6 +335,9 @@ export function CreatorBuilds({
                             ? "构建已完成。请核对签名、条款和发布状态。"
                             : "请刷新记录，核对该任务的最新状态。")}
                       </p>
+                      {debug && preview && done && !failed && (
+                        <small>可在上方本地调试区查看这个构建与当前预览的对照。</small>
+                      )}
                       <Recipe job={j} />
                       {!!j.attempt && (
                         <p>

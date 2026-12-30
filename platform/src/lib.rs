@@ -21,6 +21,7 @@ mod protection;
 mod reclamation;
 mod recovery;
 mod records;
+pub mod schema;
 pub mod seals;
 pub mod mls;
 mod secure;
@@ -49,13 +50,11 @@ pub mod client;
 mod control;
 pub mod history;
 pub mod hotel;
-mod legacy;
 pub mod identity;
 pub mod policy;
 // Never infer wire compatibility from the software version or the SDK package.
 pub const PROTOCOL: i32 = 5;
-pub const LIBRARY_PROTOCOLS: &[i32] = &[4, 3, 2, 1];
-pub const LIBRARY_MANIFEST: i32 = 1;
+pub const PROGRAM_MANIFEST: i32 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const BUILD: &str = match option_env!("HOTEL_REVISION") {
     Some(v) => v,

@@ -96,7 +96,7 @@ export class References {
     clearTimeout(this.held.get(handle)?.timer);
     this.held.delete(handle);
   }
-  clear() {
-    for (const id of this.held.keys()) this.release(id);
+  clear(format?: Format) {
+    for (const [id, value] of this.held) if (!format || value.format === format) this.release(id);
   }
 }

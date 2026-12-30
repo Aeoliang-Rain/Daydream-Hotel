@@ -1,4 +1,4 @@
-//! Device-only implementation of the published Daydream v1 envelope and message wire format.
+//! Device identity, scoped MLS messaging, file storage and consent operations.
 //! No guest imports and no arbitrary signing or standalone key export operations.
 #![forbid(unsafe_code)]
 
@@ -14,13 +14,7 @@ pub use consent::Consent;
 mod vault;
 mod storage;
 pub use storage::{StorageBody, StorageGrant, StoragePacket, StorageScope};
-pub use vault::DeviceVault;
-pub use vault::channel_identifier;
-mod envelope;
-mod message;
-
-pub use envelope::{Envelope, OneTimeKeys, PreKey};
-pub use message::{Chain, Message};
+pub use vault::{DeviceVault, open_sync_cache_packet};
 pub mod mls;
 pub mod password_wrap;
 pub mod sync_cipher;
@@ -34,11 +28,11 @@ type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     Invalid,
     ResourceLimit,
+    OutboxFull,
     Random,
     Untrusted,
     Expired,
     MissingKey,
-    Gap,
     Replay,
     Integrity,
 }

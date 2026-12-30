@@ -19,6 +19,7 @@ fn request(c: &Connection) -> Outcome<reqwest::RequestBuilder> {
     {
         return Err(blocked());
     }
+    c.binding.services.require(crate::Service::Repository)?;
     let cookie = c.session.as_deref().ok_or_else(signed_out)?;
     Ok(c.http
         .get(format!("{}/client/forge-ui", c.entry))

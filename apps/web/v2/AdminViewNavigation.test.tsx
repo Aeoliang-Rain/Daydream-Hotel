@@ -80,6 +80,34 @@ it("keeps taps outside the admin switch from becoming recommendation writes", as
   }
 });
 
+it("keeps navigation and retry available after a malformed checkpoint status", async () => {
+  let invalid = true;
+  rpc.mockImplementation(async (cmd) =>
+    cmd !== "checkpointStatus" || invalid
+      ? []
+      : {
+          directoryHealthy: true,
+          gaps: [],
+          latest: null,
+          locked: 0,
+          pending: 0,
+          failed: 0,
+          versionBytes: 0,
+          replicaBytes: 0,
+          metaBytes: 0,
+        },
+  );
+  render(<AdminView run={run} account={account} />);
+  fireEvent.click(screen.getByRole("tab", { name: "备份与迁移" }));
+  await screen.findByText(/无法读取恢复点/);
+  invalid = false;
+  fireEvent.click(screen.getByRole("button", { name: "刷新恢复点" }));
+  await screen.findByText(/当前范围没有符合条件的恢复点/);
+  expect(screen.queryByText(/无法读取恢复点/)).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "梦境与版本" }));
+  await screen.findByText(/首个梦境/);
+});
+
 it("keeps the recovery selection visible when the tablist narrows without changing panels", async () => {
   rpc.mockImplementation(async (cmd) => (cmd === "checkpointStatus" ? undefined : []));
   render(<AdminView run={run} account={account} />);
@@ -151,4 +179,40 @@ it("separates origin, tier, guard and lock for same-hour records after refresh a
       true,
     ),
   );
+});
+
+it("finds older entries and refreshes only the selected catalog page after a recommendation", async () => {
+  let recommended = false;
+  const first = Array.from({ length: 24 }, (_, i) => ({
+    id: String(i),
+    title: String(i),
+    recommended: false,
+  }));
+  rpc.mockImplementation(async (cmd, data) => {
+    if (cmd === "recommend") {
+      recommended = data.enabled;
+      return {};
+    }
+    if (cmd === "catalog") {
+      const rows = [...first, { id: "oldest", title: "老项目", recommended }];
+      return rows
+        .filter((row) => row.title.includes(data.q))
+        .slice(data.offset, data.offset + data.limit);
+    }
+  });
+  render(<AdminView run={run} account={account} />);
+  fireEvent.click(await screen.findByRole("button", { name: "下一页" }));
+  const target = await screen.findByRole("switch", { name: "老项目" });
+  fireEvent.click(target, { detail: 0 });
+  await waitFor(() => expect((target as HTMLInputElement).checked).toBe(true));
+  expect(rpc).toHaveBeenCalledWith("recommend", { dream: "oldest", enabled: true });
+  expect(rpc).toHaveBeenLastCalledWith("catalog", { q: "", offset: 24, limit: 25 });
+  fireEvent.change(screen.getByLabelText("搜索已上架梦境"), { target: { value: "老项目" } });
+  fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+  await screen.findByRole("button", { name: "显示全部" });
+  expect(rpc).toHaveBeenLastCalledWith("catalog", { q: "老项目", offset: 0, limit: 25 });
+  expect(screen.getByRole("switch", { name: "老项目" })).toBe(target);
+  fireEvent.click(screen.getByRole("button", { name: "显示全部" }));
+  await screen.findByRole("button", { name: "下一页" });
+  expect(rpc).toHaveBeenLastCalledWith("catalog", { q: "", offset: 0, limit: 25 });
 });

@@ -15,7 +15,7 @@ HEAD, REPO = "a" * 64, "example/local-fixture"
 
 # Files emitted by ci.sh and guest-kit.py, independent of the auditor's allowlist.
 CANDIDATE_FILES = {
-    "daydream-guest-0.5.1.zip", "daydream-guest-0.5.1.json", "daydream-sdk-0.5.1.tgz",
+    "daydream-guest-0.5.1.zip", "daydream-guest-0.5.1.json", "daydream-sdk-0.5.1.tgz", "daydream-templates-0.1.0.zip",
     "daydream-deploy-linux-0.3.1-candidate.tar.gz", "runtime-dependencies.txt",
     "daydream-linux-x64-development-0.3.1-candidate.tar.gz",
     "daydream-linux-x64-stable-0.3.1-candidate.tar.gz",
@@ -144,16 +144,16 @@ class Checks(unittest.TestCase):
                 page = {kind: rows, "total_count": len(rows)}
                 (folder / (kind + ".json")).write_text(json.dumps(page), "utf8")
 
-    def test_optional_legacy_entries_are_metadata_only(self):
+    def test_unexpected_artifacts_stop_acceptance(self):
         self.fixtures()
         path = self.root / "desktop-ci" / "artifacts.json"
         data = ci.read_json(path)
-        data["artifacts"].append(dict(data["artifacts"][0], name="windows-preview-1", id=99))
+        data["artifacts"].append(dict(data["artifacts"][0], name="unreviewed-package-1", id=99))
         data["total_count"] += 1
         path.write_text(json.dumps(data), "utf8")
         result = ci.audit(self.root, REPO, HEAD)
-        self.assertTrue(result["complete"])
-        self.assertEqual(result["gates"][2]["artifacts"][-1]["scope"], "legacy-metadata-only")
+        self.assertFalse(result["complete"])
+        self.assertIn("Unexpected artifact", str(result["gates"][2]))
 
     def test_raw_archives_and_test_packages_are_separate(self):
         self.fixtures()
@@ -171,11 +171,13 @@ class Checks(unittest.TestCase):
         self.fixtures()
         self.assertTrue(ci.audit(self.root, REPO, HEAD)["complete"])
         self.assertFalse(ci.audit(self.root, REPO, "b" * 64)["complete"])
+        android_count = len(ci.discover(ci.ANDROID))
+        preset_count = len(ci.discover(ci.R1))
         for file, before, after in [
             ("desktop-ci/android.log", '"run_attempt": "1"', '"run_attempt": "2"'),
-            ("desktop-ci/android.log", '"executed": 11', '"executed": 0'),
+            ("desktop-ci/android.log", f'"executed": {android_count}', '"executed": 0'),
             ("desktop-ci/artifacts.json", "platform-emulator-1", "platform-emulator-2"),
-            ("ci/milestone.log", '"passed": 10', '"passed": 9'),
+            ("ci/milestone.log", f'"passed": {preset_count}', f'"passed": {preset_count - 1}'),
             ("ci/milestone.log", 'github-actions', 'local-check'),
             ("ci/run.json", '"completed"', '"in_progress"'),
             ("dev/jobs.json", '"success"', '"skipped"'),

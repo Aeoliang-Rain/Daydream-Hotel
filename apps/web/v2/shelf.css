@@ -874,6 +874,11 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
+  .shelfTop .shelfRefresh {
+    grid-column: 1;
+    grid-row: 1;
+    justify-self: start;
+  }
   .shelfTop .shelfAction {
     grid-column: 1;
     grid-row: 1;

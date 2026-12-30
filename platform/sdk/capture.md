@@ -1,6 +1,8 @@
 # 媒体采集
 
-协议 5 的前端可分别申请麦克风、摄像头和屏幕共享。参考 `platform/examples/capture`。示例只统计片段数量，不保存录音、画面或共享内容。
+下文的 examples/ 路径均以独立示例仓库为根目录。
+
+协议 5 的梦境可分别申请麦克风、摄像头和屏幕共享。参考 `examples/capture`。示例只统计片段数量，不保存录音、画面或共享内容。
 
 ## 声明与授权
 
@@ -19,17 +21,30 @@
 
 ## 发起与停止
 
-在旅者主动点击产生的 `interact` 中返回调用，按次选择是否申请后台延续。开始前会核对已签名的前端、设备、实例与梦境策略、登录状态和数据代次。登录选择设备权限后，普通前台麦克风和摄像头可免除本次应用内询问。后台延续始终单独确认。每次屏幕共享均需重新选择系统共享目标。浏览器或系统拒绝时不会自动重试。
+旅者在前台点击后，梦境前端只提交此次操作的意图。梦境本地后端决定实际设备和展示字段。酒店本地后端依据已加载模块、页面、输入与当前会话核验，酒店云后端复核声明、实例和梦境规则、运行包与数据代次。宿主不能用页面名代替这次调用的身份凭据。
+
+未预选时允许按需申请。预允许普通前台麦克风或摄像头，可免去对应的应用内询问。后台延续须在前台单独确认。屏幕共享每次重新选择系统共享目标。后台音乐只覆盖播放会话，不能授权采集。浏览器或系统拒绝时不会自动重试。
+
+下面是 `examples/capture` 的前端交互和配套本地后端路由片段。
 
 ```ts
-import { capture } from "@daydream/sdk";
-
-export function interact(id: string, state: { session?: string }) {
-  if (id === "start") return { call: capture.start("microphone", true) };
-  if (id === "stop" && state.session) return { call: capture.stop(state.session) };
-  return { call: capture.status("microphone", true) };
+export function interact() {
+  return { call: { name: "share.microphone", version: 1, input: { background: true } } };
 }
 ```
+
+```json
+{
+  "routes": [{
+    "intent": "share.microphone",
+    "operation": "capture.start",
+    "input": { "device": "microphone", "background": { "$": "background" } },
+    "display": ["device", "session"]
+  }]
+}
+```
+
+每次开始只批准一段连续采集。切换前后台和持续采集期间重新核对同一范围。撤销后立即恢复策略也会使旧会话失效。只修改摄像头权限不会停止仍获准的麦克风。申请时未使用登录预允许的独立会话，撤回预允许后仍依自己的授权运行。
 
 `status` 仅检查当前宿主接口、清单和服务端策略，不能保证系统最终授权。Android 客户端通过系统运行时权限检查麦克风和摄像头。屏幕共享需要宿主支持 `getDisplayMedia`。不支持的设备返回 `DEVICE_UNAVAILABLE`。
 
@@ -44,7 +59,7 @@ export function interact(id: string, state: { session?: string }) {
 
 ## 将采集交给本机模块
 
-`platform/examples/pulse` 演示有序音频处理。示例模块检查序号、累计编码字节数，不做语音识别。仅在支持相应采集接口的已安装客户端上使用。独立 Web 服务无法代替旅者的设备接收原始媒体。
+`examples/pulse` 演示有序音频处理。示例模块检查序号、累计编码字节数，不做语音识别。仅在支持相应采集接口的已安装客户端上使用。独立 Web 服务无法代替旅者的设备接收原始媒体。
 
 ```json
 {
@@ -62,6 +77,6 @@ export function interact(id: string, state: { session?: string }) {
 
 前端在 `requires` 中指定 `meter` 接口版本，在 `allow` 中列出 `meter.packet`。接收方必须是当前包的本地 WASM 层。使用版本 1、`permission: "compute"`、`risk: "low"`、`audience: ["ui"]` 的动作，输入限定为 `{ mime: "string", sequence: "integer", bytesBase64: "string" }`。带本地持久化状态要求的包不能使用此通路。
 
-旅者主动开始时调用 `capture.process("microphone")`。宿主按签名声明选择处理器，不能在调用时更换。每个会话独立占用计算额度，逐段处理。前端收到 `capture.result`，其中 `value` 含 `session`、`device`、`sequence` 和模块声明的输出 `result`。前端不会同时收到 `capture.chunk`。同一声明不能改用 `capture.start` 取得原始媒体。未声明处理器时也不能调用 `capture.process`。
+旅者主动开始后，梦境本地后端请求 `capture.process`。酒店本地后端按签名声明核对处理器，不能在调用时更换。原生和真正 Web 在用户设备上处理。兼容性 Web 禁止发送采集分片到服务器上的处理器。每个会话独立占用计算额度，逐段处理。前端收到 `capture.result`，其中 `value` 含 `session`、`device`、`sequence` 和模块声明的输出 `result`。前端不会同时收到 `capture.chunk`。同一声明不能改用 `capture.start` 取得原始媒体。未声明处理器时也不能调用 `capture.process`。
 
 请将输出限制在任务所需的最小范围。模块生成的文字和其他结果仍可能包含个人信息，须按实际内容与去向披露。重新开始需要新的用户操作。不可在处理失败时自动改用前端接收原始片段。

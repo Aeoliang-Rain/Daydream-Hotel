@@ -2,11 +2,37 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import { TransferPanel } from "./TransferPanel";
 
-const post = vi.hoisted(() => vi.fn());
-vi.mock("./connection", () => ({ windowsClient: true, post }));
+const { post, host } = vi.hoisted(() => ({
+  post: vi.fn(),
+  host: { windows: true },
+}));
+vi.mock("./connection", () => ({
+  get windowsClient() {
+    return host.windows;
+  },
+  post,
+}));
 afterEach(() => {
   cleanup();
   post.mockReset();
+  host.windows = true;
+});
+
+it.each([false, true])("never forwards a transfer outside Windows, offline %s", (offline) => {
+  host.windows = false;
+  render(<TransferPanel offline={offline} />);
+  expect(screen.getByText(/当前平台不支持此功能/)).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("requires a manual action on Windows even after opening the panel", async () => {
+  post.mockResolvedValue({ phase: "idle", busy: false });
+  render(<TransferPanel />);
+  expect(post).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("异机备份与接管"));
+  await waitFor(() => expect(post).toHaveBeenCalledWith("transfer", { action: "status" }));
+  expect(post.mock.calls.map(([, input]) => input.action)).toEqual(["status"]);
 });
 
 it("binds verification to the selected archive, rejecting late results and unrelated history", async () => {

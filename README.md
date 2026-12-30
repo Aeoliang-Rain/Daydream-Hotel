@@ -1,63 +1,68 @@
 # 白日梦酒店 · Daydream Hotel
 
-白日梦酒店是一个可自托管的跨平台小程序平台。这里把小程序称为「梦境」。旅者可以在同一家酒店里读书、写笔记、听音频，造梦者可以开发和发布梦境，管理员负责运营自己的酒店实例。
+白日梦酒店是一个可自托管的跨平台小程序平台。小程序在这里叫「梦境」。同一家酒店里的创作者可以分别发布作品，用旅者端打开彼此的梦境。一个梦境可以单独更新，其他梦境和宿主客户端保持原版本。
 
-[下载 0.3.1-preview](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases/tag/0.3.1-preview) · [开发梦境](platform/sdk/README.md) · [自建酒店](platform/compose/README.md) · [参与贡献](CONTRIBUTING.md) · [文档导航](docs/README.md)
+[连接酒店](#连接酒店) · [开发梦境](#开发梦境) · [自建酒店](#自建测试酒店) · [参与贡献](CONTRIBUTING.md) · [文档导航](docs/README.md)
 
-> 当前公开预览为 **0.3.1-preview**。**0.3.1** 是稳定通道的候选版本。两个通道均供隔离测试，尚未批准用于生产安装。下载前请查看[版本与发布说明](docs/releases.md)。
+| 产品 | 主要用途 | 原生客户端 |
+| --- | --- | --- |
+| 白日梦酒店 · `traveler` | 在「梦境大厅」发现作品、查看权限，在「我的美梦」整理收藏 | Windows、Android |
+| 造梦空间 · `studio` | 调试本地项目、提交构建、管理版本和上架 | Windows |
+| 白日梦酒店后台 · `admin` | 管理成员、审核梦境、配置策略和恢复点 | Windows、Android |
 
-| 产品 | 适合谁 | 可以做什么 | 客户端 |
-| --- | --- | --- | --- |
-| 白日梦酒店 · `traveler` | 旅者 | 在「梦境大厅」发现梦境，查看权限，在「我的美梦」整理收藏 | Web、Windows、Android |
-| 造梦空间 · `studio` | 造梦者 | 调试本地项目、提交构建、管理版本和上架 | Web、Windows |
-| 白日梦酒店后台 · `admin` | 酒店管理员 | 管理成员、审核梦境、配置协议和恢复点 | Web、Windows、Android |
+三款产品均可按需开放 [Web 版](platform/web-container/README.md)。通用部署默认不开网站。梦境可以只支持部分平台，打开前请查看详情中的设备和窗口要求。
 
-## 体验预览版
+本仓库的[构建版本](platform/release.json)为 `0.3.1`、`0.3.1-preview`。候选包仅供隔离测试。实际发布情况见[发布页](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases)。下载前按[发布说明](docs/releases.md)核对产品、通道、签名和文件摘要。
 
-1. 向管理员获取测试酒店地址。浏览器用户直接打开对应的 Web 入口。安装客户端时，请从预览版下载页获取 Windows x64 的 EXE 或 MSI，或 Android ARM64 的 APK，按发布说明核对文件摘要。
-2. 以旅者身份登录，进入「梦境大厅」。如果酒店已上架「旅者手册」，打开详情查看权限，确认后即可阅读。能否离线使用取决于梦境要求和酒店策略。
-3. 升级时保持产品、通道和安装格式一致。从历史编号跨代安装前，请先备份并确认本地数据可恢复，再手动卸载旧版。见[旧编号对照](platform/versions.md#旧编号对照)。
+## 连接酒店
 
-[登录预设](platform/identity.md)把账号保留方式和权限放在一起确认。可选个人、临时、无痕、脚本（含 AI）或自定义，高风险操作和隐私读取默认关闭。
+1. 选择对应产品。Windows x64 安装器有 EXE 和 MSI 两种格式，选一种即可。Android ARM64 使用已签名的 APK。浏览器用户打开运营者提供的产品网站。
+2. 常规部署下填写酒店服务入口 URL。收到 [Base64 邀请](platform/connection-invites.md)时，可在「使用邀请」中粘贴，核对酒店、代理、请求头和路由 Cookie 后再确认连接。邀请只用于预填，内容可以被任何持有人读出。
+3. 按酒店提供的方式登录，核对账号保留方式与本次权限。可选个人、临时、无痕、脚本（含 AI）或自定义。高风险操作和隐私读取默认关闭。未预选的能力仍可在使用时按规则申请。详见[登录与授权](platform/identity.md)。
+4. 在旅者端进入「梦境大厅」，选择一个已上架的梦境。核对条款和权限后打开。离线可用性取决于梦境声明、客户端能力、下载状态及酒店策略。
 
 ## 开发梦境
 
-从[旅者手册](platform/examples/manual)看章节导航，从[随行笔记](platform/examples/notes)看本地状态与记录修订。打开造梦空间的「梦境调试」，选择示例中的 `dream.json` 和 `dream.lock.json`，查看运行结果与调试事件。
+按 [SDK 快速入门](platform/sdk/README.md)创建空项目，或单独下载[基础模板](platform/templates/README.md)。`manual` 演示无需权限的计数器，`notes` 使用本地模块，`points` 通过本地业务规则请求云端签到。构建后，在 Windows 造梦空间的「梦境调试」中选择 `dream.json` 和 `dream.lock.json`。准备发布时，按[构建与签名](platform/builder.md)提交固定的源码修订并单独上架。
 
-- 需要权限的请求由梦境的本地层发起，宿主按实际环境和授权逐次检查。参见[请求路径与权限](platform/acceptance.md)和[云函数示例](platform/functions.md)。
-- [SDK 快速入门](platform/sdk/README.md) · [教学示例](platform/examples/README.md) · [构建与发布](platform/builder.md)
-- 当前 SDK 为 **0.5.1**。默认支持通信协议 **5** 和书库协议 **4**，两种清单的格式版本均为 **1**。软件和 SDK 独立编号，兼容范围见[版本对照](platform/versions.md)。
+梦境前端负责交互和展示。梦境本地后端发起业务请求，决定向前端交付的展示内容。宿主属于酒店前端。酒店本地后端查验实际执行的梦境模块，酒店云后端另行核对云端权限和额度。详见[业务请求与身份核验](platform/sdk/business.md)。
+
+当前 SDK 为 `0.5.1`，基础模板为 `0.1.0`，通信协议为 `5`，清单格式为 `daydream.dream/1`。各自的用途见[版本规则](platform/versions.md)。
 
 ## 自建测试酒店
 
-默认使用 [Docker Compose](platform/compose/README.md) 部署。准备 Python 3.11 以上和支持 Linux 容器的 Docker，在仓库根目录运行以下命令。仅在新建隔离测试酒店时执行第二行初始化。
+默认使用 [Docker Compose](platform/compose/README.md)，也可用 [Linux 原生部署](platform/transfer/deploy/README.md)。两种部署都使用 CI 构建的后端产物。酒店业务服务使用 Rust 和 PostgreSQL，身份服务与可选的 Forgejo 位于私有网络。
+
+准备 Python 3.11 以上、支持 Linux 容器的 Docker Engine 28 以上、BuildKit 和支持 `up --wait` 的 Compose。将同一构建的 Linux x64 后端、按需选取的网站包和原始 `SHA256SUMS` 放入 `incoming`。从独立可信渠道核对清单的 SHA-256，设置 `PIN`，在仓库根目录准备开发通道候选。
 
 ```sh
-python -I -B platform/compose/prepare.py --download-preview --candidate
+python -I -B platform/compose/prepare.py --source ./incoming --pin "$PIN" --channel development --candidate
+```
+
+在项目私有环境文件中设置命令输出的 `DDH_IMAGE`。默认只开放原生客户端和外置登录。如需网站，给准备命令追加对应产品参数，例如 `--web admin`，并在初始化前[选择网站的运行方式和准入范围](platform/compose/README.md#按产品开放-web)。如需单域名分流与内置登录，请先配置[入口和登录](platform/compose/README.md#入口和登录)。
+
+仅在首次创建全新空卷时运行第一行。
+
+```sh
 docker compose run --rm --no-deps init
 docker compose up -d --wait --wait-timeout 180
 python -I -B platform/compose/verify.py
 ```
 
-按[第一次登录](platform/compose/README.md#第一次登录)核对本机证书，开通首名管理员并在 24 小时内保管初始口令。已有实例也可继续使用 [Linux 原生部署与回退](platform/transfer/deploy/README.md)。两条路径的候选包均仅供隔离测试。请核对[身份与登录](platform/identity.md)、[附件存储](platform/storage.md)和[验收范围](platform/acceptance.md)。如需启用云端私有资源自动同步，请查阅身份网关文档中的同步密钥配置。协议 5 的 MLS 会话机制详见[平台说明](platform/README.md#031-标准-mlsrfc-9420控制面)。
+按[第一次登录](platform/compose/README.md#第一次登录)核对证书，在首次启动后 24 小时内领取并妥善保存初始口令。管理员发布酒店条款后，另用测试账号完整验证登录、授权和业务操作。参考[附件存储](platform/storage.md)和[验收指南](platform/acceptance.md)。
 
 ## 修改平台界面
 
-使用 Node.js 24 和 pnpm 12.26.0，在仓库根目录运行以下命令。
+在仓库根目录使用 Node.js 24 和 pnpm 12.26.0。
 
 ```sh
 pnpm install --frozen-lockfile
+pnpm build:sdk
 pnpm dev
 ```
 
-打开终端显示的本地地址。默认界面是旅者，启动前可将环境变量 `VITE_PRODUCT` 设为 `studio` 或 `admin`。该命令仅启动 [Web 界面开发服务](apps/web/v2/vite.config.mjs)。登录和联调还需上面的酒店环境。提交修改前请阅读[贡献与验证指南](CONTRIBUTING.md)。
-
-## 现行工程与旧版兼容
-
-现行实现位于 [platform](platform/README.md) 和 [apps/web/v2](apps/web/v2)。旧版的 [Web 宿主](apps/web/src)、[API](apps/api)、[小程序工具链](docs/03-miniapp-developer-guide.md)与[部署说明](docs/deployment.md)保留用于兼容回归和历史查阅。根目录的 `pnpm build` 走旧版兼容路径，`pnpm build:release` 默认关闭。旧版 `docker-compose.legacy.yml` 和 `docker-compose.dev.yml` 的基础服务使用显式的 `legacy-compatibility` 配置，Forge 组件另有开关。
+打开终端显示的地址。默认产品为旅者，也可在启动前将 `VITE_PRODUCT` 设为 `studio` 或 `admin`。`pnpm dev` 仅启动 [Web 开发服务](apps/web/v2/vite.config.mjs)。登录、设备模块及真实业务联调另按[平台构建指南](platform/README.md#从源码构建)准备。
 
 ## 源码与许可
 
-平台、API 和 Web 按 [AGPL-3.0-only](LICENSE) 分发。现行 [TypeScript SDK](platform/sdk/LICENSE) 与 [Rust SDK](platform/sdk-rust/LICENSE)、旧版 [contracts](packages/contracts/LICENSE)、[SDK](packages/sdk/LICENSE)、[UI](packages/ui/LICENSE) 和[小程序模板](templates/miniapp-starter/LICENSE)各自采用 MIT 许可。第三方组件见[第三方声明](THIRD-PARTY-NOTICES.txt)。
-
-可从[公开仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)浏览源码，或在运行实例的「关于与源码」中获取对应版本的源码归档和摘要。
+平台和 Web 按 [AGPL-3.0-only](LICENSE) 分发。[TypeScript SDK](platform/sdk/LICENSE) 和 [Rust SDK](platform/sdk-rust/LICENSE) 使用 MIT 许可。分发时请保留[第三方声明](THIRD-PARTY-NOTICES.txt)、[字体声明与许可](apps/web/v2/art/fonts/attribution.md)和[身份组件声明](platform/identity/NOTICE.md)。源码见[公开仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)。

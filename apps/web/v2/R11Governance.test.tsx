@@ -7,6 +7,8 @@ import type { Program } from "../../../platform/sdk/src/program";
 const rpcMock = vi.fn();
 const nativeFlag = { value: true };
 
+vi.mock("./browser/connection", () => ({ browserBackend: () => false }));
+
 vi.mock("./connection", () => ({
   get native() {
     return nativeFlag.value;
@@ -49,6 +51,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
 
   it("VisitPanel renders read-only preset, expiry, per-item cloud/local states, and invokes higher-privilege managers without closeLoginChoice", async () => {
     const exp = Math.floor(Date.now() / 1000) + 1800;
+    let clipboardAllowed = true;
     rpcMock.mockImplementation(async (cmd: string) => {
       if (cmd === "me") {
         return {
@@ -65,7 +68,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
               "backgroundRun",
               "foregroundCamera",
               "singleLocation",
-              "clipboardWrite",
+              ...(clipboardAllowed ? ["clipboardWrite"] : []),
             ],
             retention: {
               rememberAccount: true,
@@ -79,6 +82,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
         };
       }
       if (cmd === "manageLocalPermissions") {
+        clipboardAllowed = false;
         return { managed: true, changed: true, revoked: ["clipboardWrite"], clearedLocal: [] };
       }
       throw Error(`unexpected rpc ${cmd}`);
@@ -94,18 +98,59 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
     expect(screen.getByLabelText("付费与扣费（高风险）：已开启")).toBeTruthy();
     expect(screen.getByLabelText("前台麦克风（普通）：已关闭")).toBeTruthy();
     expect(screen.getByLabelText("通知（普通）：已开启")).toBeTruthy();
+    expect(screen.getByLabelText("写入剪贴板（普通）：已开启")).toBeTruthy();
     expect(screen.queryByText("设备权限")).toBeNull();
     // Must NEVER render direct close buttons or call closeLoginChoice.
     expect(screen.queryByText("全部关闭")).toBeNull();
 
     const manageLocalBtn = screen.getByRole("button", { name: "管理本机权限" });
-    await act(async () => {
-      fireEvent.click(manageLocalBtn);
-    });
-    await waitFor(() => {
-      expect(rpcMock).toHaveBeenCalledWith("manageLocalPermissions", {});
-    });
+    const revoked = vi.fn();
+    window.addEventListener("hotel-device-revoked", revoked);
+    try {
+      await act(async () => {
+        fireEvent.click(manageLocalBtn);
+      });
+      expect(revoked).toHaveBeenCalledTimes(1);
+      expect(revoked.mock.calls[0]?.[0].detail).toEqual({ revoked: ["clipboardWrite"] });
+    } finally {
+      window.removeEventListener("hotel-device-revoked", revoked);
+    }
+    expect(rpcMock).toHaveBeenCalledWith("manageLocalPermissions", {}, expect.any(AbortSignal));
+    await screen.findByLabelText("写入剪贴板（普通）：已关闭");
+    expect(screen.getByText("已在独立本机管理弹窗完成撤销。")).toBeTruthy();
+    expect(screen.getByLabelText("通知（普通）：已开启")).toBeTruthy();
     expect(rpcMock.mock.calls.some(([c]) => c === "closeLoginChoice")).toBe(false);
+  });
+
+  it("cancels an outstanding local permissions request when the panel unmounts", async () => {
+    let finish!: () => void;
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "me")
+        return { ...account, loginChoices: { preset: "personal", localAllowed: [] } };
+      if (cmd === "manageLocalPermissions") {
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        return { changed: true, revoked: ["clipboardWrite"] };
+      }
+      throw Error(`unexpected rpc ${cmd}`);
+    });
+    const { unmount } = render(<VisitPanel account={account} />);
+    await screen.findByText("个人");
+    fireEvent.click(screen.getByRole("button", { name: "管理本机权限" }));
+    const signal = rpcMock.mock.calls.find(([cmd]) => cmd === "manageLocalPermissions")?.[2];
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    unmount();
+    expect(signal.aborted).toBe(true);
+    const revoked = vi.fn();
+    window.addEventListener("hotel-device-revoked", revoked);
+    try {
+      await act(async () => finish());
+      expect(revoked).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("hotel-device-revoked", revoked);
+    }
   });
 
   it("VisitPanel displays loading and unverified states without false personal defaults, and PendingManage shows countdown & popup-blocked warning (UI-07)", async () => {
@@ -270,55 +315,77 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
       },
     } as unknown as Program;
 
-    let authorized = false;
+    let grant: Record<string, unknown> | undefined;
     rpcMock.mockImplementation(async (cmd: string, data: Record<string, unknown>) => {
       if (cmd === "syncPull") {
+        const part = (
+          objectId: string,
+          resource: string,
+          kind: string,
+          count: number,
+          first: number,
+        ) => ({
+          objectId,
+          resource,
+          kind,
+          keyVersion: 1,
+          localDigests: ["b".repeat(64)],
+          items: Array.from({ length: count }, (_, i) => ({
+            format: "daydream.autosync/1",
+            scope: {
+              instanceId: account.instance,
+              userId: account.id,
+              dreamId: data.dream,
+              objectId,
+              keyVersion: 1,
+              revision: 1,
+              itemId: String(first + i),
+            },
+            nonceB64: "A".repeat(16),
+            ciphertextB64: "A".repeat(24),
+          })),
+        });
         return {
           epoch: 1,
           dream: data.dream,
-          objects: [
-            {
-              objectId: "obj-db",
-              resource: "privatePlain",
-              kind: "database",
-              keyVersion: 1,
-              localDigest: "b".repeat(64),
-              items: [{ format: "daydream.autosync/1" }],
-            },
-            {
-              objectId: "obj-dir",
-              resource: "privatePlainFolder",
-              kind: "folder",
-              keyVersion: 1,
-              localDigest: "b".repeat(64),
-              items: [{ format: "daydream.autosync/1" }],
-            },
-          ],
+          digest: data.digest,
+          nextCursor: data.cursor ? null : "page-2",
+          objects: data.cursor
+            ? [
+                part("obj-db", "privatePlain", "database", 1, 128),
+                part("obj-dir", "privatePlainFolder", "folder", 1, 0),
+              ]
+            : [part("obj-db", "privatePlain", "database", 128, 0)],
         };
       }
       if (cmd === "startPrivacyRun") return { run: "run-v28" };
       if (cmd === "endPrivacyRun") return { closed: true };
       if (cmd === "privacyRead") {
-        authorized = true;
-        return {
-          state: "approved",
-          value: { items: [] },
-          syncKey: {
-            objectId: data.resource === "privatePlain" ? "obj-db" : "obj-dir",
-            localDigest: "b".repeat(64),
-            mode: "once",
-            version: 1,
-            keyB64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-          },
-        };
+        expect(data.operation).toEqual({ kind: "authorizeCacheRead" });
+        grant = data;
+        return { state: "approved", value: { authorized: true } };
       }
       if (cmd === "syncCachedRead") {
-        if (!authorized && !data.syncKey) throw Error("SYNC_KEY_REQUIRED");
+        expect(data.syncKey).toBeUndefined();
+        if (
+          !grant ||
+          data.run !== grant.run ||
+          grant.request !== data.cacheRequest ||
+          grant.resource !== data.resource ||
+          grant.digest !== data.digest ||
+          grant.epoch !== data.epoch
+        )
+          throw Error("SYNC_KEY_REQUIRED");
+        grant = undefined;
         return {
           objectId: data.resource === "privatePlain" ? "obj-db" : "obj-dir",
           resource: data.resource,
           keyVersion: 1,
-          items: [{ itemId: "item-1", revision: 1, value: { text: "v28-secret" } }],
+          items: Array.from({ length: data.resource === "privatePlain" ? 129 : 1 }, (_, i) => ({
+            itemId: String(i),
+            revision: 1,
+            value: { text: "v28-secret" },
+          })),
         };
       }
       throw Error(`unexpected rpc ${cmd}`);
@@ -326,6 +393,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
 
     const access = resourceAccess(
       {
+        issuingModule: "bridge",
         dream: "44444444-4444-4444-8444-444444444444",
         digest: "a".repeat(64),
         version: "0.1.0",
@@ -342,6 +410,8 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
     // 1. Silent syncPull succeeds with zero privacyRead calls and returns only metadata.
     const pulled = await access.syncPull();
     expect(pulled.objects.map((o) => o.resource)).toEqual(["privatePlain", "privatePlainFolder"]);
+    expect(pulled.objects.map((o) => o.itemCount)).toEqual([129, 1]);
+    expect(rpcMock.mock.calls.filter(([c]) => c === "syncPull")).toHaveLength(2);
     expect(rpcMock.mock.calls.some(([c]) => c === "privacyRead")).toBe(false);
 
     // 2. Cached read without authorization rejects with SYNC_KEY_REQUIRED (zero plaintext).
@@ -359,7 +429,19 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
     })) as { items: { value: { text: string } }[] };
     expect(dbRead.items[0]?.value.text).toBe("v28-secret");
 
-    authorized = false;
+    expect(dbRead.items).toHaveLength(129);
+    expect(rpcMock.mock.calls.filter(([c]) => c === "privacyRead")).toHaveLength(1);
+    await expect(
+      access.read({
+        resource: "privatePlain",
+        operation: {
+          kind: "syncCachedRead",
+          authorize: false,
+        },
+      }),
+    ).rejects.toThrow("SYNC_KEY_REQUIRED");
+    await access.read({ resource: "privatePlain", operation: { kind: "syncCachedRead" } });
+    expect(rpcMock.mock.calls.filter(([c]) => c === "privacyRead")).toHaveLength(2);
     const folderRead = (await access.read({
       resource: "privatePlainFolder",
       operation: { kind: "syncCachedRead" },
@@ -367,7 +449,6 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
     expect(folderRead.items[0]?.value.text).toBe("v28-secret");
 
     // 4. SEC-03: untrusted guest operation.probe (e.g. fileShare) must be ignored in syncCachedRead.
-    authorized = false;
     rpcMock.mockClear();
     await access.read(
       {
@@ -382,7 +463,7 @@ describe("R11 C2/C3/C4 governance, auto-sync cache wiring, and read-only UI", ()
     const privacyCalls = rpcMock.mock.calls.filter(([cmd]) => cmd === "privacyRead");
     expect(privacyCalls.length).toBe(1);
     expect((privacyCalls[0]?.[1] as { operation?: unknown })?.operation).toEqual({
-      command: "fileList",
+      kind: "authorizeCacheRead",
     });
     access.close();
   });

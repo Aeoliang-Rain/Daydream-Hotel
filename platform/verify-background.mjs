@@ -11,7 +11,7 @@ export async function verifyBackground({ db, rpc, builder, instance }) {
     { slug, title: "后台计时簿", summary: "后台授权测试", category: "工作", source },
     "studio",
   );
-  const pkg = JSON.parse(readFileSync(new URL("./examples/notes/dream.json", import.meta.url)));
+  const pkg = JSON.parse(readFileSync(new URL("./fixtures/programs/notes/dream.json", import.meta.url)));
   Reflect.deleteProperty(pkg.requirements, "localState");
   pkg.resources = [];
   const target = {

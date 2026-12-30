@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID as uuid } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { verifyRecoveryPoint } from "../checks/check-files.mjs";
+import { folderSession, verifyRecoveryPoint } from "../checks/check-files.mjs";
 
 const digest = (body) => createHash("sha256").update(body).digest("hex");
 
@@ -20,8 +20,7 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   };
   const { dream } = data;
   const owner = (await rpc("me")).id;
-  const request = async (cmd, params = {}, status = 200) =>
-    (await rpc(cmd, { ...data, ...params }, "traveler", status)).result;
+  let request = folderSession(rpc, data);
   const report = () => admin("fileStorage", { traveler: owner, dream });
   const picture = (await report()).objects.find((x) => x.kind === "image/png");
   const read = (variant) => request("fileRead", { id: picture.id, variant });
@@ -128,19 +127,29 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
     assert.equal(idle[name], baseline[name]);
   assert.equal((await verifyRecoveryPoint(rpc, unmodified)).valid, true);
   console.log("Idle samples", baseline, idle);
-  let revision = 0;
   const keys = ["qa-write-repeat", "qa-untouched"];
-  for (const key of keys) {
-    const saved = await request("write", { key, value: { seq: 0 }, request: uuid(), revision: 0 });
-    if (key === keys[0]) revision = saved.revision;
-  }
+  const save = async (key, seq, revision) => {
+    const operation = {
+      kind: "commit",
+      request: uuid(),
+      actions: [{ kind: "kvSet", key, value: { seq }, revision }],
+    };
+    const result = await rpc("records", { ...data, resource: "notebook", operation });
+    return result.changes[0].revision;
+  };
+  let revision = await save(keys[0], 0);
+  await save(keys[1], 0);
   const unchanged = async () =>
-    one("SELECT count(*) n,max(digest) h FROM journal WHERE k=$1", [keys[1]]);
+    one(
+      "SELECT count(*) n,max(j.digest) h FROM journal j JOIN managed_item m ON m.ledger=j.k " +
+        "WHERE m.alias=$1 AND m.dream=$2 AND m.owner=$3",
+      [keys[1], dream, owner],
+    );
   const guard = await unchanged();
+  assert.equal(guard.n, "1");
   const repeated = await measure();
   for (let seq = 1; seq <= 16; seq++) {
-    revision = (await request("write", { key: keys[0], value: { seq }, request: uuid(), revision }))
-      .revision;
+    revision = await save(keys[0], seq, revision);
   }
   const updated = await measure();
   assert.deepEqual(await unchanged(), guard);
@@ -274,9 +283,9 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   // A SHARE lock lets the read-only upload preflight reserve and write the
   // bytes, but prevents the transaction from publishing a chunk reference.
   const blockedOnParts = (mode) =>
-    until("SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='relation' " +
-      "AND relation='attachment_chunk'::regclass AND NOT granted " +
-      "AND mode='" + mode + "' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) ok");
+    until(`SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='relation'
+      AND relation='attachment_chunk'::regclass AND NOT granted
+      AND mode='${mode}' AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) ok`);
   const beginSingle = async (content, name, kind) => {
     const requestId = uuid();
     const sha256 = digest(content);
@@ -289,14 +298,24 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
     });
     return { id, request: requestId, part: 0, sha256, data: content.toString("base64") };
   };
-  const slots = async () => (await one(
-    "SELECT count(*)::int AS n FROM attachment WHERE traveler_id=$1 AND committed IS NULL " +
-      "AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance)",
-    [owner],
-  )).n;
+  const slots = async () =>
+    (
+      await one(
+        "SELECT count(*)::int AS n FROM attachment WHERE traveler_id=$1 AND committed IS NULL " +
+          "AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance)",
+        [owner],
+      )
+    ).n;
   const slotCount = await slots();
   const reserved = (await report()).reclamation.reserved;
   const payload = randomBytes(16_385);
+  const discarded = await upload([payload]);
+  await remove(discarded);
+  const firstPlan = await admin("reviewCleanup");
+  assert.equal(firstPlan.estimated, payload.length);
+  const item = (plan) =>
+    plan.candidates.find((x) => x.references.some((r) => r.file === discarded));
+  assert.equal(item(firstPlan).estimated, payload.length);
   const partial = await beginSingle(payload, "disconnected.bin", "application/octet-stream");
   assert.equal(await slots(), slotCount + 1);
   assert.equal((await report()).reclamation.reserved, reserved + payload.length);
@@ -322,7 +341,8 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
     await db.query("ROLLBACK");
   }
   const stage = await one(
-    "SELECT object_key,bytes,hash FROM chunk_staging WHERE file_id=$1 AND part=0", [partial.id],
+    "SELECT object_key,bytes,hash FROM chunk_staging WHERE file_id=$1 AND part=0",
+    [partial.id],
   );
   assert.match(stage.object_key, /^[0-9a-f]{64}$/);
   assert.equal(stage.bytes, payload.length);
@@ -330,17 +350,47 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   // Both the local volume and object-fixture keep bytes under the fixture root.
   const path = join(root, stage.object_key.slice(0, 2), stage.object_key);
   assert.deepEqual(readFileSync(path), payload);
-  assert.equal(await one("SELECT 1 FROM attachment_chunk WHERE file_id=$1", [partial.id]), undefined);
+  assert.equal(
+    await one("SELECT 1 FROM attachment_chunk WHERE file_id=$1", [partial.id]),
+    undefined,
+  );
   assert.equal(await one("SELECT 1 FROM visible_attachment WHERE id=$1", [partial.id]), undefined);
+  // The interrupted upload and discarded file reference the same physical
+  // bytes. Their overlap is visible in both views and invalidates the plan.
+  await start();
+  const slice = await admin("fileStorage", { traveler: owner, dream, state: "unreferenced" });
+  assert.equal(slice.stagingOverlap, payload.length);
+  assert.equal(slice.reclaimable, 0);
+  const invalidated = await admin("cleanStorage", { confirm: firstPlan.plan }, 409);
+  assert.equal(invalidated.error, "CLEANUP_REVIEW_REQUIRED");
+  const overlap = await admin("reviewCleanup");
+  assert.equal(item(overlap).id, item(firstPlan).id);
+  assert.equal(item(overlap).staged, 1);
+  assert.equal(item(overlap).estimated, 0);
+  assert.equal(overlap.staged, 1);
+  assert.equal(overlap.estimated, 0);
+  const released = await admin("cleanStorage", { confirm: overlap.plan });
+  assert.equal(released.estimated, 0);
+  assert.equal(released.worker.removedBytes, 0);
+  assert.deepEqual(readFileSync(path), payload);
+  assert.equal(
+    (await one("SELECT count(*) n FROM chunk_staging WHERE file_id=$1", [partial.id])).n,
+    "1",
+  );
+  await checkHidden();
+  await stop();
   // Simulate elapsed retention time only for this uncommitted upload. No
   // production timeout changes or manual removal of the staged object.
   for (const statement of [
     "UPDATE attachment SET expires=now()-interval '1 minute' WHERE id=$1 AND committed IS NULL",
     "UPDATE chunk_staging SET expires=now()-interval '1 minute' WHERE file_id=$1 AND part=0",
-  ]) assert.equal((await db.query(statement, [partial.id])).rowCount, 1);
+  ])
+    assert.equal((await db.query(statement, [partial.id])).rowCount, 1);
   await start();
   await checkHidden();
-  await until("SELECT NOT EXISTS(SELECT FROM chunk_staging) AND NOT EXISTS(SELECT FROM chunk_retirement) ok");
+  await until(
+    "SELECT NOT EXISTS(SELECT FROM chunk_staging) AND NOT EXISTS(SELECT FROM chunk_retirement) ok",
+  );
   assert(!existsSync(path));
   const reclaimed = (await report()).reclamation;
   assert.equal(reclaimed.reserved, reserved);
@@ -349,7 +399,9 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   assert(reclaimed.recent.some((e) => e.action === "removedChunk" && e.bytes === payload.length));
   await checkHidden();
   console.log("PASS unpublished upload disconnected after staging, restart and expiry", {
-    bytesRemoved: payload.length, slotsBeforeAndAfter: slotCount, reservedBeforeAndAfter: reserved,
+    bytesRemoved: payload.length,
+    slotsBeforeAndAfter: slotCount,
+    reservedBeforeAndAfter: reserved,
   });
 
   // A second, white, one-pixel PNG contrasts with the original black fixture.
@@ -384,8 +436,14 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   const cancel = new AbortController();
   try {
     await db.query("LOCK TABLE attachment_chunk IN ACCESS EXCLUSIVE MODE");
-    const stopped = rpc("fileRead", { ...data, id: image.id, variant: "preview" },
-      "traveler", 200, "alice", undefined, undefined, cancel.signal).then(
+    const stopped = request(
+      "fileRead",
+      { id: image.id, variant: "preview" },
+      200,
+      "alice",
+      undefined,
+      cancel.signal,
+    ).then(
       () => "unexpected-success",
       (err) => err.name,
     );
@@ -400,13 +458,18 @@ export async function pressure({ db, rpc, admin, data, start, stop, backend, roo
   assert.deepEqual(await secondPreview(), whiteView);
   const authorized = (await report()).previewCache;
   await rpc("revoke", { dream, cap: "open" });
-  const denied = await rpc("fileRead", { ...data, id: image.id, variant: "preview" }, "traveler", 403);
-  assert.equal(denied.result, undefined);
+  const denied = await request("fileRead", { id: image.id, variant: "preview" }, 403);
+  assert.equal(typeof denied, "string");
   const afterRevocation = (await report()).previewCache;
   assert.equal(afterRevocation.generated, authorized.generated);
   assert.equal(afterRevocation.hits, authorized.hits);
-  await rpc("grant", { dream, cap: "open" });
-  await request("open");
+  await rpc("allowProgram", {
+    dream,
+    digest: data.digest,
+    allow: ["localCompute", "read", "write"],
+  });
+  await rpc("open", data);
+  request = folderSession(rpc, data);
   assert.deepEqual(await secondPreview(), whiteView);
   console.log("PASS two cold images, warm hit, cancelled read, withdrawal and renewed access");
 }

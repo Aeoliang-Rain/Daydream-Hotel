@@ -474,7 +474,25 @@ public final class NativeAppSecurityAndUiTest {
                 "trusted bar displays scheme and host:port only");
     }
 
+    private static void testWindowDirection() {
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                HotelActivity.displayOrientation(390, "shell"), "phone lobby");
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+                HotelActivity.displayOrientation(390, "landscape"), "foreground landscape dream");
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                HotelActivity.displayOrientation(390, "shell"), "exit restores lobby");
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+                HotelActivity.displayOrientation(599, "portrait"), "portrait lock");
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER,
+                HotelActivity.displayOrientation(599, "both"), "unrestricted dream");
+        for (String kind : new String[]{"portrait", "landscape", "both", "shell"}) {
+            assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED,
+                    HotelActivity.displayOrientation(600, kind), "tablet rotates");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        testWindowDirection();
         testApprovalValid();
         testHotelGenerationGuard();
         testCloudPermLabels();

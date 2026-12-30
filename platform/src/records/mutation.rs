@@ -1,5 +1,9 @@
 use super::*;
+mod function;
 mod merge;
+use function::Access;
+pub(super) use function::Elevation;
+pub(crate) use function::{FunctionRecord, check_scope, publish_scopes};
 pub(crate) use merge::{Merge, PreparedMerge};
 
 #[derive(Deserialize)]
@@ -29,13 +33,6 @@ enum Change {
         id: Uuid,
         revision: String,
     },
-    Share {
-        table: String,
-        id: Uuid,
-        revision: String,
-        readers: Vec<Uuid>,
-        writers: Vec<Uuid>,
-    },
     KvSet {
         key: String,
         value: Value,
@@ -52,9 +49,6 @@ struct Item {
     id: Uuid,
     owner: Uuid,
     ledger: String,
-    readers: Vec<Uuid>,
-    writers: Vec<Uuid>,
-    acl: i64,
 }
 impl Item {
     fn fresh(ctx: &Context<'_>) -> Self {
@@ -63,15 +57,12 @@ impl Item {
             id,
             owner: ctx.actor,
             ledger: format!("@record/{id}"),
-            readers: vec![],
-            writers: vec![],
-            acl: 0,
         }
     }
     async fn load(t: &Transaction<'_>, ctx: &Context<'_>, table: &str, id: Uuid) -> Res<Self> {
         let r = t
             .query_opt(
-                "SELECT owner,ledger,readers,writers,grant_version FROM managed_item
+                "SELECT owner,ledger FROM managed_item
           WHERE dream=$1 AND resource=$2 AND collection=$3 AND id=$4
             AND (owner=$5 OR EXISTS(SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
                WHERE p.id=managed_item.owner AND p.enabled AND g.dream_id=$1 AND g.cap='open'
@@ -85,9 +76,6 @@ impl Item {
             id,
             owner: r.get(0),
             ledger: r.get(1),
-            readers: r.get(2),
-            writers: r.get(3),
-            acl: r.get(4),
         })
     }
     async fn create(
@@ -122,13 +110,13 @@ impl Item {
         if overwrite && expected.is_some() {
             return Err(BAD);
         }
-        if !overwrite && expected != Some(&revision(self.id, revision_id, self.acl)) {
+        if !overwrite && expected != Some(&revision(self.id, revision_id)) {
             return Err(Fault(409, "WRITE_CONFLICT"));
         }
         Ok(())
     }
     fn reply(&self, change: i64) -> Value {
-        json!({"id":self.id,"revision":revision(self.id,change,self.acl)})
+        json!({"id":self.id,"revision":revision(self.id,change)})
     }
     async fn save(
         &self,
@@ -138,7 +126,7 @@ impl Item {
         value: Option<Value>,
     ) -> Res<Value> {
         if self.owner != ctx.actor {
-            // Shared mutations consume the owner's live budget. Its other
+            // An authorized cloud action consumes the owner's live budget. Other
             // concurrent writes already lock the owner row in hotel::api.
             t.query_opt(
                 "SELECT 1 FROM traveler p JOIN grants_v2 g ON g.traveler_id=p.id
@@ -217,25 +205,21 @@ async fn change(t: &Transaction<'_>, ctx: &Context<'_>, action: &Change) -> Res<
             return kv(t, ctx, key, None, Some(revision), false).await;
         }
         Change::Create { table, values } => {
-            ctx.table(table)?.validate(values, true, true)?;
+            ctx.require(table, Access::Create, true)?;
+            ctx.table(table)?.validate(values, true)?;
             let item = Item::create(t, ctx, table, None).await?;
             return item.save(t, ctx, 0, Some(values.clone())).await;
         }
-        Change::Update { table, id, .. }
-        | Change::Delete { table, id, .. }
-        | Change::Share { table, id, .. } => (table, *id),
+        Change::Update { table, id, .. } | Change::Delete { table, id, .. } => (table, *id),
     };
     let definition = ctx.table(table)?;
-    let mut item = Item::load(t, ctx, table, id).await?;
-    let own = item.owner == ctx.actor;
-    if !own
-        && (!matches!(action, Change::Update { .. })
-            || definition.share != Sharing::Write
-            || !item.writers.contains(&ctx.member)
-            || !item.readers.contains(&ctx.member))
-    {
-        return Err(DENY);
-    }
+    let item = Item::load(t, ctx, table, id).await?;
+    let access = if matches!(action, Change::Update { .. }) {
+        Access::Update
+    } else {
+        Access::Delete
+    };
+    ctx.require(table, access, item.owner == ctx.actor)?;
     let (rev, mut previous) = item.fetch(t, ctx).await?;
     if previous.is_null() {
         return Err(DENY);
@@ -251,49 +235,17 @@ async fn change(t: &Transaction<'_>, ctx: &Context<'_>, action: &Change) -> Res<
                 return Err(DENY);
             }
             item.expect(rev, revision.as_deref(), *overwrite)?;
-            definition.validate(values, own, false)?;
+            definition.validate(values, false)?;
             previous
                 .as_object_mut()
                 .ok_or(BAD)?
                 .extend(values.as_object().ok_or(BAD)?.clone());
-            definition.validate(&previous, true, true)?;
+            definition.validate(&previous, true)?;
             item.save(t, ctx, rev, Some(previous)).await
         }
         Change::Delete { revision, .. } => {
             item.expect(rev, Some(revision), false)?;
             item.save(t, ctx, rev, None).await
-        }
-        Change::Share {
-            revision,
-            readers,
-            writers,
-            ..
-        } => {
-            item.expect(rev, Some(revision), false)?;
-            if definition.share == Sharing::Personal
-                || (!writers.is_empty() && definition.share != Sharing::Write)
-            {
-                return Err(DENY);
-            }
-            if readers.len() > 32
-                || writers.len() > 32
-                || readers.contains(&ctx.member)
-                || writers.iter().any(|r| !readers.contains(r))
-                || writers.iter().collect::<BTreeSet<_>>().len() != writers.len()
-            {
-                return Err(BAD);
-            }
-            let members=t.query("SELECT m.member FROM app_member m JOIN traveler p ON p.id=m.account AND p.enabled
-             JOIN grants_v2 g ON g.traveler_id=m.account AND g.dream_id=m.dream AND g.cap='open'
-             WHERE m.dream=$1 AND m.member=ANY($2)
-               AND NOT EXISTS(SELECT 1 FROM legal_restriction WHERE account=m.account)
-             FOR SHARE OF m,g",&[&ctx.app,readers]).await?;
-            if members.len() != readers.len() {
-                return Err(DENY);
-            }
-            item.acl=t.query_one("UPDATE managed_item SET readers=$1,writers=$2,grant_version=grant_version+1 WHERE id=$3 RETURNING grant_version",
-                &[readers,writers,&id]).await?.get(0);
-            Ok(item.reply(rev))
         }
         _ => Err(BAD),
     }

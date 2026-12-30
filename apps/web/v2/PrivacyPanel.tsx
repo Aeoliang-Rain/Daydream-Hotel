@@ -4,7 +4,7 @@ import {
   type CloudPreference,
   type CloudPrompt,
   cloudPreferences,
-  pullEncryptedSync,
+  pullCompleteEncryptedSync,
   readCachedSync,
   startCloudSession,
 } from "../../../platform/sdk/src/privacy";
@@ -14,6 +14,7 @@ import { confirmAttachment } from "./AttachmentAccess";
 import { encryptedAction } from "./StorageFiles";
 import { VaultPolicyPanel } from "./VaultPolicyPanel";
 import { PendingManage, useCloudManagement } from "./VisitPanel";
+import { browserBackend } from "./browser/connection";
 import { native, rpc } from "./connection";
 
 type Preference = CloudPreference & { label?: string; kind?: string };
@@ -45,7 +46,7 @@ function Preferences({ local }: { local: boolean }) {
       if (local) {
         const res = await rpc<{ changed?: boolean; clearedLocal?: string[] }>(
           "manageLocalPermissions",
-          object ? { object } : {},
+          { ...(browserBackend() ? { kind: "privacy" } : {}), ...(object ? { object } : {}) },
         );
         if (res.changed) {
           report("已在独立本机管理界面清除永久免提醒。已有资料保留，后续将恢复提醒。");
@@ -126,7 +127,7 @@ export function PrivacyPanel() {
         按数据库或文件夹分别只读展示。普通业务前端无权直接清除永久免提醒，请通过独立更高层级界面管理；清除后恢复提醒并轮换云端同步密钥，已保存资料保留。
       </p>
       {native && <VaultPolicyPanel product="traveler" />}
-      {native && <Preferences local />}
+      {(native || browserBackend()) && <Preferences local />}
       <Preferences local={false} />
     </section>
   );
@@ -234,7 +235,7 @@ function objectRequest(op: Record<string, unknown>) {
   throw Error("INVALID_OBJECT");
 }
 export function resourceAccess(
-  identity: RecordContext,
+  identity: RecordContext & { readonly dreamCall?: string; readonly issuingModule?: string },
   program: Program,
   source: string,
   storage: Store,
@@ -251,12 +252,19 @@ export function resourceAccess(
   // A restored native profile may instead receive a resource-bound run.
   type Cloud = Awaited<ReturnType<typeof startCloudSession>>;
   type Group = { api: Cloud; resource?: string };
-  let cloud: Promise<Group> | undefined;
+  const cloud = new Map<string, Promise<Group>>();
   const separate = new Map<string, Promise<Group>>();
-  async function begin(resource: string): Promise<Group> {
+  // The operation ticket belongs to this dispatch, never to the reusable
+  // privacy run. Standalone host maintenance does not inherit a guest ticket.
+  function business<T>(command: string, data?: unknown) {
+    const ticket = identity.dreamCall;
+    return rpc<T>(command, ticket ? { ...(data as object), dreamCall: ticket } : data);
+  }
+  async function begin(resource: string, issuingModule: string): Promise<Group> {
     let scoped = false;
     const api = await startCloudSession(
       async <T,>(command: string, data?: unknown) => {
+        if (command === "privacyRead") return business<T>(command, data);
         if (!native || (command !== "startPrivacyRun" && command !== "endPrivacyRun"))
           return rpc<T>(command, data);
         const value = await rpc<T & { resourceBound?: boolean }>(command, {
@@ -266,7 +274,7 @@ export function resourceAccess(
         if (command === "startPrivacyRun") scoped = value.resourceBound === true;
         return value;
       },
-      identity,
+      { ...identity, issuingModule },
       source,
       open,
       abort.signal,
@@ -274,21 +282,24 @@ export function resourceAccess(
     return { api, resource: scoped ? resource : undefined };
   }
   async function forResource(resource: string) {
-    cloud ??= begin(resource);
-    const pending = cloud;
+    const { issuingModule } = issuer();
+    const pending = cloud.get(issuingModule) ?? begin(resource, issuingModule);
+    cloud.set(issuingModule, pending);
     const initial = await pending.catch((error) => {
-      if (cloud === pending) cloud = undefined;
+      if (cloud.get(issuingModule) === pending) cloud.delete(issuingModule);
       throw error;
     });
-    if (closed || abort.signal.aborted || cloud !== pending) throw Error("PRIVACY_CONTEXT_CHANGED");
+    if (closed || abort.signal.aborted || cloud.get(issuingModule) !== pending)
+      throw Error("PRIVACY_CONTEXT_CHANGED");
     if (!initial.resource || initial.resource === resource) return initial.api;
-    const group = separate.get(resource) ?? begin(resource);
-    separate.set(resource, group);
+    const key = JSON.stringify([issuingModule, resource]);
+    const group = separate.get(key) ?? begin(resource, issuingModule);
+    separate.set(key, group);
     const result = await group.catch((error) => {
-      if (separate.get(resource) === group) separate.delete(resource);
+      if (separate.get(key) === group) separate.delete(key);
       throw error;
     });
-    if (closed || abort.signal.aborted || separate.get(resource) !== group)
+    if (closed || abort.signal.aborted || separate.get(key) !== group)
       throw Error("PRIVACY_CONTEXT_CHANGED");
     return result.api;
   }
@@ -305,10 +316,10 @@ export function resourceAccess(
       const info = await r.json();
       const target = new URL(prompt.url);
       if (
-        prompt.mode !== "external" ||
+        (prompt.mode !== "external" && prompt.mode !== "internal") ||
         prompt.transport !== "direct" ||
         target.protocol !== "https:" ||
-        target.origin === location.origin ||
+        (target.origin === location.origin && info.webIsolation !== "firefox-container") ||
         info.approvalOrigin !== target.origin ||
         !/^[0-9a-f-]{36}$/.test(prompt.id) ||
         target.href !== `${target.origin}/_ddh/privacy/${prompt.id}`
@@ -317,7 +328,7 @@ export function resourceAccess(
     }
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
     publish({
-      url: prompt.mode === "external" ? prompt.url : undefined,
+      url: !native || prompt.mode === "external" ? prompt.url : undefined,
       promptId: prompt.id,
       expires: prompt.expires,
       cancel: closeRequest,
@@ -325,22 +336,38 @@ export function resourceAccess(
   }
   function closeRequest() {
     abort.abort();
-    for (const group of [cloud, ...separate.values()])
+    for (const group of [...cloud.values(), ...separate.values()])
       if (group) void group.then((x) => x.api.close()).catch(() => {});
     separate.clear();
-    cloud = undefined;
+    cloud.clear();
     publish();
   }
-  function localBackendDigest() {
-    const localLayer = Object.values(program.layers).find((layer) => layer.role === "local");
-    return localLayer?.sha256 ?? identity.digest;
+  function issuer() {
+    const issuingModule = identity.issuingModule;
+    if (!issuingModule) throw Error("LOCAL_BACKEND_REQUIRED");
+    const layer = program.layers[issuingModule];
+    if (layer?.role !== "local" || !layer.sha256) throw Error("LOCAL_BACKEND_REQUIRED");
+    return { issuingModule, localDigest: layer.sha256 };
   }
   async function syncPull(resource?: string) {
     if (closed) throw Error("PRIVACY_CONTEXT_CHANGED");
-    const pulled = await pullEncryptedSync(rpc, identity, resource);
+    if (!native && !browserBackend()) throw Error("UNSUPPORTED_HOST");
+    if (abort.signal.aborted) abort = new AbortController();
+    const current = abort;
+    const ticket = resource ? identity.dreamCall : undefined;
+    const pulled = await pullCompleteEncryptedSync(
+      <T,>(cmd: string, data?: unknown) =>
+        rpc<T>(cmd, ticket ? { ...(data as object), dreamCall: ticket } : data),
+      identity,
+      resource,
+      current.signal,
+    );
+    if (closed || current !== abort || current.signal.aborted)
+      throw Error("PRIVACY_CONTEXT_CHANGED");
     return {
       epoch: pulled.epoch,
       dream: pulled.dream,
+      paused: pulled.paused ?? [],
       objects: pulled.objects.map((o) => ({
         objectId: o.objectId,
         resource: o.resource,
@@ -384,18 +411,22 @@ export function resourceAccess(
             itemCount: matched?.itemCount ?? 0,
           };
         }
-        if (!native) throw Error("UNSUPPORTED_HOST");
-        const localDigest = localBackendDigest();
-        const readArgs = (run?: string, syncKey?: { version: number; keyB64: string }) =>
-          readCachedSync(rpc, {
+        if (!native && !browserBackend()) throw Error("UNSUPPORTED_HOST");
+        const { issuingModule, localDigest } = issuer();
+        const readArgs = (run?: string, cacheRequest?: string) =>
+          readCachedSync(business, {
             dream: identity.dream,
+            digest: identity.digest,
+            epoch: identity.epoch,
             resource: item.id,
+            issuingModule,
             localDigest,
+            cacheRequest,
             ...(run ? { run } : {}),
-            ...(syncKey ? { syncKey } : {}),
           });
         if (operation.authorize === false) {
-          const existing = separate.get(item.id) ?? cloud;
+          const existing =
+            separate.get(JSON.stringify([issuingModule, item.id])) ?? cloud.get(issuingModule);
           const activeRun = existing
             ? await existing.then((g) => g.api.run).catch(() => undefined)
             : undefined;
@@ -412,18 +443,10 @@ export function resourceAccess(
           } catch (err) {
             if (!(err instanceof Error) || err.message !== "SYNC_KEY_REQUIRED") throw err;
           }
-          const probeOp =
-            item.kind === "folder" ? { command: "fileList" } : { kind: "list", limit: 1 };
-          await session.request(item.id, probeOp);
+          const cacheRequest = await session.authorizeCacheRead(item.id);
           if (closed || current !== abort || current.signal.aborted)
             throw Error("PRIVACY_CONTEXT_CHANGED");
-          const once = session.takeSyncKey(item.id);
-          return await readArgs(
-            session.run,
-            once && once.mode === "once"
-              ? { version: once.version, keyB64: once.keyB64 }
-              : undefined,
-          );
+          return await readArgs(session.run, cacheRequest);
         } catch (e) {
           if (
             current === abort &&
@@ -437,7 +460,7 @@ export function resourceAccess(
         }
       }
       if (operation.kind === "cacheGet" || operation.kind === "cacheClear") {
-        if (!native) throw Error("UNSUPPORTED_HOST");
+        if (!native && !browserBackend()) throw Error("UNSUPPORTED_HOST");
         if (
           item.location !== "cloud" ||
           item.kind !== "database" ||
@@ -462,7 +485,8 @@ export function resourceAccess(
         if (operation.ownerMember !== undefined) throw Error("INVALID_OBJECT");
         const invoke = (id: string, args: unknown) =>
           local(id, args, Boolean(item.verification && gesture));
-        if (!native || program.requirements.localState === item.id) throw Error("OPERATION_DENIED");
+        if ((!native && !browserBackend()) || program.requirements.localState === item.id)
+          throw Error("OPERATION_DENIED");
         if (fileAction) return encryptedAction(storage, invoke, item, operation, gesture);
         const op = objectRequest(operation);
         if (!item.encrypted) return local(item.id, op);
@@ -487,7 +511,7 @@ export function resourceAccess(
         item.kind === "database" &&
         item.schema
       )
-        return rpc("records", {
+        return business("records", {
           ...identity,
           sdk: 5,
           protocolVersion: 5,

@@ -1,0 +1,10 @@
+{
+  "routes": [
+    {
+      "intent": "visit.checkIn",
+      "operation": "points.claim",
+      "input": {},
+      "display": ["amount", "balance", "day", "awarded"]
+    }
+  ]
+}

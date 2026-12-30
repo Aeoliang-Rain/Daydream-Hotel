@@ -17,15 +17,19 @@ CREATE TABLE IF NOT EXISTS net_endpoint(
 );
 CREATE TABLE IF NOT EXISTS net_lease(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), actor uuid NOT NULL REFERENCES traveler,
+ actor_login uuid NOT NULL, client_channel uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(),
+ request_tag uuid NOT NULL, created timestamptz NOT NULL DEFAULT clock_timestamp(),
  dream uuid NOT NULL REFERENCES dream, binding text NOT NULL, persistent boolean NOT NULL,
  service text NOT NULL, provider text NOT NULL, caps text[] NOT NULL,
  started boolean NOT NULL DEFAULT false, expires timestamptz NOT NULL, generation bigint NOT NULL
 );
 CREATE INDEX IF NOT EXISTS net_lease_by_app ON net_lease(dream,actor,expires);
 CREATE INDEX IF NOT EXISTS net_lease_by_user ON net_lease(actor,expires);
+CREATE INDEX IF NOT EXISTS net_lease_live ON net_lease(generation,expires);
 CREATE TABLE IF NOT EXISTS net_meter(
  actor uuid NOT NULL REFERENCES traveler, dream uuid NOT NULL REFERENCES dream, minute bigint NOT NULL,
  bytes bigint NOT NULL, PRIMARY KEY(actor,dream)
 );
+CREATE INDEX IF NOT EXISTS net_meter_by_minute ON net_meter(minute);
 CREATE INDEX IF NOT EXISTS net_meter_by_app ON net_meter(dream,minute);
 COMMIT;

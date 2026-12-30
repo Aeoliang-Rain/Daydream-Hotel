@@ -1,4 +1,4 @@
-"""Build two independent copies of the standalone project from the source kit."""
+"""Publish only the Rust SDK. Run reproducibility checks against internal ABI fixtures."""
 import hashlib
 import json
 import os
@@ -14,54 +14,52 @@ def run(*args, **options):
     subprocess.run(args, check=True, **options)
 
 
-def package(output, cli):
+def package(output):
     base = Path(__file__).resolve().parent
-    # Explicit source list. Never distribute a developer's target directory or local config.
-    files = {
-        "compass/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "compass": ("examples/compass", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
-                                       "local/Cargo.lock", "manifest.json"]),
-        "compass/docs": ("sdk", ["compute.md"]),
-        "pulse/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "pulse": ("examples/pulse", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
-                                     "local/Cargo.lock", "manifest.json"]),
-        "pulse/docs": ("sdk", ["capture.md"]),
-        "scan/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "scan": ("examples/scan", ["frontend/main.ts", "local/src/lib.rs", "local/Cargo.toml",
-                                   "local/Cargo.lock", "manifest.json", "README.md"]),
-        "radio/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "radio": ("examples/radio", ["frontend/regular.ts", "frontend/large.ts",
-                  "shared/controls.ts", "local/src/lib.rs", "local/Cargo.toml",
-                  "local/Cargo.lock", "manifest.json"]),
-        "notes/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "notes": ("examples/notes", ["frontend/main.ts", "local/src/lib.rs",
-                  "local/Cargo.toml", "local/Cargo.lock", "manifest.json"]),
-        "manual": ("examples/manual", ["frontend/main.ts", "manifest.json"]),
-        "relay/sdk": ("sdk-rust", ["src/lib.rs", "Cargo.toml", "LICENSE"]),
-        "relay": ("examples/relay", ["frontend/main.ts", "frontend/brief.ts", "manifest.json", "README.md"]),
-        "relay/local": ("examples/notes/local", ["src/lib.rs", "Cargo.toml", "Cargo.lock"]),
-        "relay/cloud": ("examples/points/cloud", ["src/lib.rs", "Cargo.toml", "Cargo.lock"]),
-        "": (".", ["README.md"]),
-    }
-    with ZipFile(output, "w") as z:
-        with tempfile.TemporaryDirectory() as tmp:
-            generated = Path(tmp) / "api"
-            run("node", cli, "bind", base/"examples/scan", generated)
-            for dest in ("frontend/bindings.ts", "local/src/bindings.rs", "actions.json"):
-                z.writestr(ZipInfo("scan/"+dest), (generated/Path(dest).name).read_bytes(),
-                           compress_type=ZIP_DEFLATED)
-        for dest, (source, paths) in files.items():
-            for item in paths:
-                data = (base / source / item).read_bytes()
-                if Path(item).name == "Cargo.toml":
-                    data = data.replace(b"../../../sdk-rust", b"../sdk")
-                name = (Path(dest) / item).as_posix()
-                z.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
+    with ZipFile(output, "x") as z:
+        for name in ("src/lib.rs", "Cargo.toml", "LICENSE"):
+            z.writestr(ZipInfo("sdk-rust/" + name), (base / "sdk-rust" / name).read_bytes(),
+                       compress_type=ZIP_DEFLATED)
+        for name in ("compute.md", "capture.md"):
+            z.writestr(ZipInfo("docs/" + name), (base / "sdk" / name).read_bytes(),
+                       compress_type=ZIP_DEFLATED)
 
 
 def build(archive, cli, base):
     with ZipFile(archive) as z:
         z.extractall(base)
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "programs"
+    projects = ("manual", "notes", "radio", "relay", "scan", "pulse", "compass")
+    for name in projects:
+        project = base / name
+        # Only approved contract files are inputs. No workspace hooks or local configuration.
+        manifest = json.loads((fixtures / name / "manifest.json").read_bytes())
+        ui = {v["entry"] for v in manifest["entries"].values() if v["role"] == "frontend"
+              or v["entry"].endswith(".policy.json")}
+        if name == "radio":
+            ui.add("shared/controls.ts")
+        for path in (*ui, "manifest.json"):
+            if not path.startswith(("frontend/", "shared/", "local/")) and path != "manifest.json":
+                sys.exit("Unexpected test input")
+            if ".." in path or "\\" in path:
+                sys.exit("Invalid test path")
+            (project / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fixtures / name / path, project / path)
+        if name == "manual":
+            continue
+        shutil.copytree(base / "sdk-rust", project / "sdk")
+        for layer in (("local", "cloud") if name == "relay" else ("local",)):
+            case = ("notes" if layer == "local" else "points") if name == "relay" else name
+            for path in ("src/lib.rs", "Cargo.toml", "Cargo.lock"):
+                raw = (fixtures / case / layer / path).read_bytes()
+                if path == "Cargo.toml":
+                    raw = raw.replace(b"../../../../sdk-rust", b"../sdk")
+                (project / layer / path).parent.mkdir(parents=True, exist_ok=True)
+                (project / layer / path).write_bytes(raw)
+    generated = base / "api"
+    run("node", cli, "bind", base / "scan", generated, cwd=base)
+    for dest in ("frontend/bindings.ts", "local/src/bindings.rs", "actions.json"):
+        shutil.copyfile(generated / Path(dest).name, base / "scan" / dest)
     data = []
     for name, output in [("radio", "cloud_radio"), ("notes", "field_notes")]:
         data.append(compile_guest(base, name, output))
@@ -132,13 +130,13 @@ def compile_guest(base, name, output, layer="local", artifact=None):
 
 if __name__ == "__main__":
     output, executable = [Path(name).resolve() for name in sys.argv[1:]]
-    package(output, executable)
+    package(output)
     with tempfile.TemporaryDirectory() as tmp:
         a = build(output, executable, Path(tmp)/"project")
         b = build(output, executable, Path(tmp)/"other-path")
         if a != b:
             sys.exit("Independent builds differ")
-        original = Path(__file__).parent/"examples/manual/dream.lock.json"
+        original = Path(__file__).parent/"fixtures/programs/manual/dream.lock.json"
         if json.loads(a[3]) != json.loads(original.read_bytes()):
             sys.exit("Manual lock differs")
         evidence = {"toolchain": subprocess.check_output(["rustc", "-Vv"], text=True),

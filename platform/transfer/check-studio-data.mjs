@@ -1,20 +1,11 @@
 // Imported by check-recovery.mjs on a disposable PG17 cluster only.
 import assert from "node:assert/strict";
-import { createDecipheriv, createHash, randomBytes, sign, randomUUID as uuid } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createDecipheriv, createHash, randomBytes, randomUUID as uuid } from "node:crypto";
+import { businessLayer, notebookRoutes } from "../checks/business.mjs";
+import { currentProgram, notebook, stageProgram } from "../checks/program-fixture.mjs";
 import { fixtureSource } from "../checks/verify-source.mjs";
 const hash = (b) => createHash("sha256").update(b).digest("hex");
 const json = (b) => Buffer.from(JSON.stringify(b));
-const sort = (v) =>
-  Array.isArray(v)
-    ? v.map(sort)
-    : v && typeof v === "object"
-      ? Object.fromEntries(
-          Object.keys(v)
-            .sort()
-            .map((k) => [k, sort(v[k])]),
-        )
-      : v;
 export async function verifyStudio({
   registry,
   db,
@@ -221,9 +212,15 @@ export async function verifyStudio({
   assert.deepEqual(view.records[0], row);
   assert.equal(view.files.find((f) => f.id === "appendix").sha256, hash(body));
   assert(view.files.find((f) => f.id === "cover").thumbnail.length > 0);
+  const unrelatedPoint = (await rpc("checkpoint", {}, "admin")).point;
   const target = await upload(cipher, { dream: other, secret: key.toString("base64url") });
   const again = await review(target, { dream: other });
-  await commit(target, again, 200, { dream: other, confirmDream: other });
+  const imported = await commit(target, again, 200, { dream: other, confirmDream: other });
+  assert(imported.guard);
+  assert.deepEqual(
+    await commit(target, again, 200, { dream: other, confirmDream: other }),
+    imported,
+  );
   const fingerprints = async (app) =>
     (
       await db.query(
@@ -264,43 +261,33 @@ export async function verifyStudio({
 
   async function edition(version, rule, dreamId = dream) {
     const dream = dreamId;
-    const manifest = JSON.parse(
-      readFileSync(new URL("../examples/keepsake/dream.json", import.meta.url), "utf8"),
-    );
-    Object.assign(manifest, { version, resources: [], dataMigrations: rule ? [rule] : [] });
+    const manifest = currentProgram({ version, title: "书单" });
+    manifest.dataMigrations = rule ? [rule] : [];
     manifest.requirements.required = ["content.read"];
-    manifest.requirements.localState = undefined;
-    const meta = structuredClone(manifest);
-    for (const layer of Object.values(meta.layers)) layer.body = undefined;
-    const digest = hash(json(sort(meta)));
-    const revision = randomBytes(20).toString("hex");
-    const signature = sign(
-      null,
-      Buffer.from(["ddh-program-v1", instance, dream, revision, source, digest].join("\n")),
-      builder.privateKey,
+    manifest.layers.bridge = businessLayer(manifest, [
+      ...notebookRoutes(),
+      {
+        intent: "article.list",
+        operation: "content.request",
+        input: { type: "list", offset: 0 },
+        display: "all",
+      },
+      {
+        intent: "article.page",
+        operation: "content.request",
+        input: { type: "part", offset: { $: "offset" }, asset: { $: "asset" } },
+        display: "all",
+      },
+    ]);
+    const owner = (cmd, data, role, status) => rpc(cmd, data, role, status, "carol");
+    return stageProgram(
+      { rpc: owner, db, builder, instance },
+      { dream, source, revision: randomBytes(20).toString("hex"), pkg: manifest },
     );
-    await db.query(
-      "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,$3,$4,5,$5,$6)",
-      [dream, digest, version, revision, manifest, signature],
-    );
-    await db.query(
-      "INSERT INTO build_job(dream_id,digest,revision,status) VALUES($1,$2,$3,'verified')",
-      [dream, digest, revision],
-    );
-    return {
-      dream,
-      digest,
-      version,
-      sdk: 5,
-      manifestVersion: 1,
-      protocolVersion: 5,
-      hostSdkVersion: "0.5.1",
-    };
   }
   const publish = (opts, code = 200) =>
     studio("publish", { dream, policy: "compatible", ...opts }, code, "carol");
-  const approve = (pkg) =>
-    rpc("allowProgram", { dream, digest: pkg.digest, allow: ["localCompute", "read"] }, "traveler", 200, "bob");
+  const approve = (pkg) => notebook(rpc, pkg).admit("bob");
   const content = async (pkg, epoch, params = {}, code = 200) =>
     (
       await rpc(
@@ -344,6 +331,9 @@ export async function verifyStudio({
   await publish(first);
   await content(first, epoch, {}, 403);
   await approve(first);
+  assert.equal((await rpc("open", first, "traveler", 200, "bob")).epoch, epoch);
+  const progress = { key: "progress", value: "read", request: uuid() };
+  await notebook(rpc, { ...first, epoch }).set(progress, 200, "bob");
   const visible = await content(first, epoch);
   assert.equal(visible.records.length, 3);
   assert(!JSON.stringify(visible).includes("privateRecordMarker"));
@@ -399,14 +389,16 @@ export async function verifyStudio({
   assert.equal(next.schema, 2);
   assert.equal((await read()).currentDigest, second.digest);
   await content(first, next.epoch, {}, 409);
-  await rpc(
-    "write",
-    { ...first, epoch: next.epoch, key: "progress", value: true },
-    "traveler",
+  await notebook(rpc, { ...first, epoch: next.epoch }).set(
+    { key: "obsolete-write", value: true, request: uuid() },
     409,
     "bob",
   );
   await approve(second);
+  assert.equal((await rpc("open", second, "traveler", 200, "bob")).epoch, next.epoch);
+  const current = notebook(rpc, { ...second, epoch: next.epoch });
+  assert.equal((await current.read(progress.key, 200, "bob")).value, progress.value);
+  assert.equal((await current.read("obsolete-write", 200, "bob")).value, null);
   await content(second, changed.epoch, {}, 409);
   const latest = await content(second, next.epoch);
   assert.equal(latest.records[0].data.state, "read");
@@ -528,5 +520,52 @@ export async function verifyStudio({
   assert.equal((await content(reverse, fullEpoch)).records[0].data.rating, 1);
   console.log(
     "Studio: owner profile restored independently, compatible hotel rollback restored content but kept current code and revocations",
+  );
+
+  // The first import had no journal rows in this dream. Its own locked guard
+  // remains discoverable even if a later full rollback discarded staging tasks.
+  const prior = { scope: "dream", dream: other, point: imported.guard };
+  const list = (actor, status = 200) => studio("points", { dream: other }, status, actor);
+  await list("alice", 403);
+  await studio("setRecoveryDelegate", { dream: other, maintainer: alice, hours: 1 }, 200, "carol");
+  for (const user of ["carol", "alice"]) {
+    const visible = await list(user);
+    const guarded = visible.find((p) => p.id === imported.guard);
+    assert.equal(guarded.records, 0);
+    assert.equal(guarded.guardKind, "import");
+    for (const meta of ["actor", "source", "locked", "automatic", "guard"]) {
+      assert(!Object.hasOwn(guarded, meta));
+    }
+    for (const point of [unrelatedPoint, receipt.guard]) {
+      assert(!visible.some((p) => p.id === point));
+      await studio("inspect", { ...prior, point }, 403, user);
+    }
+    await studio("inspect", { scope: "hotel", point: imported.guard }, 403, user);
+    await studio(
+      "inspect",
+      { scope: "traveler", traveler: alice, point: imported.guard },
+      403,
+      user,
+    );
+  }
+  const preview = await studio("inspect", prior, 200, "alice");
+  assert(preview.plan && preview.changes > 0);
+  const approval = { ...prior, confirmScope: "dream", confirm: preview.plan };
+  const empty = await studio("restore", approval, 200, "alice");
+  assert.equal(empty.count, preview.changes);
+  assert(empty.guard);
+  const after = await read({ dream: other });
+  assert.equal(after.records, 0);
+  assert.equal(after.files, 0);
+  assert.equal((await read()).currentDigest, reverse.digest);
+  assert.equal((await read()).records, 3);
+  await studio("restore", approval, 409, "alice");
+  const redo = { ...prior, point: empty.guard };
+  const redoPlan = await studio("inspect", redo, 200, "carol");
+  await studio("restore", { ...redo, confirmScope: "dream", confirm: redoPlan.plan }, 200, "carol");
+  assert.equal((await read({ dream: other })).records, 2);
+  assert.equal((await read({ dream: other })).files, 2);
+  console.log(
+    "Studio: creator and delegate restored an empty import guard, isolated and reversible",
   );
 }

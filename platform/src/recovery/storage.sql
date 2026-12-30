@@ -3,22 +3,16 @@
 -- object's quota in this model. A chat adds a reference, not a second copy.
 WITH objects AS MATERIALIZED (
     SELECT a.id,a.traveler_id AS owner,a.dream_id AS dream,a.kind,a.bytes,a.committed,
-      coalesce(a.record_key,policy.linked::text) AS record_key,sm.room,sm.message,p.reason,p.point,p.locked,
-      coalesce(array(SELECT m.account FROM secure_member m WHERE m.room=sm.room AND m.admitted
-          UNION SELECT am.account FROM managed_item i JOIN app_member am ON am.dream=i.dream AND am.member=ANY(i.readers)
-            WHERE i.ledger=a.record_key AND i.dream=a.dream_id AND i.owner=a.traveler_id
-          UNION SELECT am.account FROM managed_file_permission fp JOIN app_member am ON am.dream=a.dream_id
-             LEFT JOIN managed_item mi ON mi.id=fp.linked AND mi.dream=a.dream_id AND mi.owner=a.traveler_id
-             LEFT JOIN live_record_size live ON (live.traveler_id,live.dream_id,live.k)=(mi.owner,mi.dream,mi.ledger)
-             WHERE fp.file_id=a.id AND (am.member=ANY(fp.independent)
-               OR (live.k IS NOT NULL AND am.member=ANY(fp.ceiling) AND am.member=ANY(mi.readers)))
+      policy.linked,sm.room,sm.message,p.reason,p.point,p.locked,p.disposable,
+      coalesce(array(SELECT r.account FROM secure_live_reader r WHERE r.room=sm.room AND r.n=sm.message
+          UNION SELECT r.account FROM recovery_file_reader r WHERE sm.file_id IS NULL AND r.file_id=a.id
           UNION SELECT er.actor FROM encrypted_edition ee JOIN encrypted_recipient er USING(owner,object_id,item)
-            WHERE ee.file_id=a.id AND (ee.change_id>er.boundary
+            WHERE sm.file_id IS NULL AND ee.file_id=a.id AND (ee.change_id>er.boundary
               OR (er.history='current' AND er.snapshot=ee.version)
               OR (er.history='history' AND ((er.history_from_ms IS NULL AND er.history_until_ms IS NULL)
                 OR (ee.created>=to_timestamp(er.history_from_ms::double precision/1000)
                 AND ee.created<to_timestamp(er.history_until_ms::double precision/1000)))))),'{}') AS readers
-    FROM attachment a JOIN legal_attachment_protection p ON p.id=a.id
+    FROM attachment a JOIN recovery_file_state p ON p.id=a.id
     LEFT JOIN managed_file_permission policy ON policy.file_id=a.id
     LEFT JOIN secure_media sm ON sm.file_id=a.id
     WHERE ($2::uuid IS NULL OR a.dream_id=$2)
@@ -33,17 +27,17 @@ WITH objects AS MATERIALIZED (
       OR ($10::text IN ('recipient','any') AND $1=ANY(o.readers))
 ), unique_chunks AS (
    SELECT c.object_key,max(c.bytes) bytes,bool_or(part>=0) original,
-      bool_and(s.reason IN ('expired','unreferenced') AND NOT EXISTS(
-        SELECT FROM encrypted_edition x WHERE x.file_id=s.id)) AS disposable,
+      bool_and(s.disposable) AS disposable,
       count(*) uses FROM attachment_chunk c JOIN subset s ON c.file_id=s.id GROUP BY c.object_key
 ), summary AS (
   SELECT coalesce(sum(bytes) FILTER(WHERE original),0) physical,
      coalesce(sum(bytes) FILTER(WHERE NOT original),0) thumbnails,
-     coalesce(sum(bytes) FILTER(WHERE disposable AND uses=(SELECT count(*) FROM attachment_chunk f WHERE f.object_key=c.object_key)),0) estimate
-  FROM unique_chunks c
+     coalesce(sum(bytes) FILTER(WHERE disposable AND uses=u.refs AND u.staged=0 AND NOT u.quarantined),0) estimate,
+     coalesce(sum(bytes) FILTER(WHERE u.staged>0),0) staged
+  FROM unique_chunks c CROSS JOIN LATERAL recovery_chunk_usage(c.object_key) u
 ), groups AS (
    SELECT owner,dream,kind,room,reason,count(*) AS files,sum(bytes) AS logical,
-     sum(1+(message IS NOT NULL)::int+(record_key IS NOT NULL)::int) AS refs,
+     sum(1+(message IS NOT NULL)::int+(linked IS NOT NULL)::int) AS refs,
      max(bytes) AS largest,max(committed) AS newest,
      count(*) FILTER(WHERE point IS NOT NULL) AS pinned,count(*) FILTER(WHERE locked) AS held,
      count(*) OVER () places
@@ -52,8 +46,8 @@ WITH objects AS MATERIALIZED (
 SELECT jsonb_build_object(
   'files',(SELECT count(*) FROM subset),
   'logical',(SELECT coalesce(sum(bytes),0) FROM subset),
-  'references',(SELECT coalesce(sum(1+(message IS NOT NULL)::int+(record_key IS NOT NULL)::int),0) FROM subset),
-  'physical',physical,'thumbnails',thumbnails,'reclaimable',estimate,
+  'references',(SELECT coalesce(sum(1+(message IS NOT NULL)::int+(linked IS NOT NULL)::int),0) FROM subset),
+  'physical',physical,'thumbnails',thumbnails,'reclaimable',estimate,'stagingOverlap',staged,
   'places',coalesce((SELECT places FROM groups LIMIT 1),0),
   'groups',coalesce((SELECT jsonb_agg(jsonb_build_object(
     'traveler',owner,'dream',dream,'kind',kind,'room',room,'state',reason,'count',files,'bytes',logical,

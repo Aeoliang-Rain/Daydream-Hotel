@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS hotel_instance(
  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),
  id uuid NOT NULL UNIQUE, epoch bigint NOT NULL DEFAULT 1, schema_version int NOT NULL DEFAULT 1
 );
-ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external','internal']::text[];
+ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS login_modes text[] NOT NULL DEFAULT ARRAY['external']::text[];
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS protocol_rules jsonb NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_days integer NOT NULL DEFAULT 7 CHECK(offline_days BETWEEN -1 AND 3650);
 ALTER TABLE hotel_instance ADD COLUMN IF NOT EXISTS offline_revision bigint NOT NULL DEFAULT 0;
@@ -62,8 +62,11 @@ CREATE TABLE IF NOT EXISTS event_log(
  actor uuid REFERENCES traveler, action text NOT NULL, detail jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS event_log_action_n ON event_log(action, n DESC);
+CREATE INDEX IF NOT EXISTS device_trust_event_actor ON event_log((detail->>'user'), n DESC)
+ WHERE action IN ('enroll','approve','revoke','requestRecovery','adminDeviceRecovery','ownerDeviceRecovery');
 CREATE TABLE IF NOT EXISTS grants_v2(
- traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream, cap text NOT NULL,
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream,
+ cap text NOT NULL CHECK(cap IN ('open','fileUpload','fileDelete')),
  PRIMARY KEY(traveler_id,dream_id,cap)
 );
 CREATE TABLE IF NOT EXISTS program_grant(
@@ -72,6 +75,29 @@ CREATE TABLE IF NOT EXISTS program_grant(
  PRIMARY KEY(traveler_id,dream_id,package,cap),
  FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
 );
+-- Only explicit persistent approvals survive publication. A complete
+-- localCompute grant is materialized in program_grant for the exact edition.
+CREATE TABLE IF NOT EXISTS program_module_grant(
+ traveler_id uuid REFERENCES traveler, dream_id uuid REFERENCES dream,
+ package text NOT NULL, module text NOT NULL, granted timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(traveler_id,dream_id,package,module),
+ FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
+);
+-- One ticket per login and dream. Pending tickets can only authorize a real
+-- online open. Active tickets never become saved capabilities or offline proof.
+CREATE TABLE IF NOT EXISTS program_run_grant(
+ traveler_id uuid REFERENCES traveler,dream_id uuid REFERENCES dream,
+ login uuid NOT NULL, package text NOT NULL, epoch bigint NOT NULL,
+ run_id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
+ required text[] NOT NULL,
+ caps text[] NOT NULL CHECK(cardinality(caps)>0 AND caps <@ ARRAY['localCompute','localState']::text[]),
+ active boolean NOT NULL DEFAULT false,
+ pending_until timestamptz NOT NULL DEFAULT now()+interval '2 minutes',
+ expires timestamptz NOT NULL,
+ PRIMARY KEY(traveler_id,dream_id,login),
+ FOREIGN KEY(dream_id,package) REFERENCES edition(dream_id,digest)
+);
+CREATE INDEX IF NOT EXISTS program_run_expiry ON program_run_grant(expires);
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS signature bytea;
 ALTER TABLE edition ADD COLUMN IF NOT EXISTS operator_hold boolean NOT NULL DEFAULT false;
 ALTER TABLE build_job ADD COLUMN IF NOT EXISTS claimed timestamptz;
@@ -121,7 +147,8 @@ CREATE TABLE IF NOT EXISTS sdk_membership(
  UNIQUE NULLS NOT DISTINCT (dream,person)
 );
 CREATE TABLE IF NOT EXISTS record_limits(
- scope text NOT NULL CHECK(scope IN ('person','dream','member')), target uuid,
+ scope text NOT NULL CHECK(scope IN ('instance','person','dream','member')), target uuid,
+ CHECK(scope<>'instance' OR target IS NULL), CHECK(scope<>'member' OR target IS NOT NULL),
  bytes bigint NOT NULL CHECK(bytes>=0), item int NOT NULL CHECK(item BETWEEN 0 AND 65536),
  UNIQUE NULLS NOT DISTINCT(scope,target)
 );
@@ -175,7 +202,7 @@ CREATE TABLE IF NOT EXISTS attachment(
  traveler_id uuid NOT NULL REFERENCES traveler, dream_id uuid NOT NULL REFERENCES dream,
  request_id uuid NOT NULL, ledger_key text GENERATED ALWAYS AS ('@file/' || id::text) STORED,
  bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 1073741824), kind text NOT NULL, name text NOT NULL,
- record_key text, epoch bigint NOT NULL, expected text NOT NULL,
+ epoch bigint NOT NULL, expected text NOT NULL,
  created timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL DEFAULT now()+interval '24 hours',
  committed timestamptz, cancelled boolean NOT NULL DEFAULT false, UNIQUE(traveler_id,dream_id,request_id)
 );
@@ -207,8 +234,12 @@ CREATE INDEX IF NOT EXISTS upload_consent_expiry ON upload_consent(expires);
 CREATE OR REPLACE VIEW visible_attachment AS
  SELECT a.* FROM attachment a JOIN live_record_size l ON l.traveler_id=a.traveler_id
   AND l.dream_id=a.dream_id AND l.k=a.ledger_key WHERE a.committed IS NOT NULL;
-CREATE OR REPLACE VIEW billed_size AS
- SELECT traveler_id,dream_id,bytes FROM live_record_size WHERE k NOT LIKE '@file/%'
+-- The final billed_size union also needs the delivery tables installed by mls/schema.sql.
+CREATE OR REPLACE VIEW core_billed_size AS
+ -- The room journal only holds a reference. Bill its live MLS payload below,
+ -- keeping encrypted storage records in the ordinary record budget.
+ SELECT traveler_id,dream_id,bytes FROM live_record_size
+ WHERE k NOT LIKE '@file/%' AND (k NOT LIKE '@sealed/%' OR k LIKE '@sealed/storage/%')
  UNION ALL SELECT traveler_id,dream_id,bytes FROM visible_attachment
  UNION ALL SELECT traveler_id,dream_id,bytes FROM attachment WHERE committed IS NULL
   AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance);
@@ -372,7 +403,7 @@ CREATE TABLE IF NOT EXISTS device_identity(
 CREATE INDEX IF NOT EXISTS device_roster ON device_identity(traveler_id,state,created);
 CREATE TABLE IF NOT EXISTS device_challenge(
   traveler_id uuid PRIMARY KEY REFERENCES traveler, nonce uuid UNIQUE NOT NULL,
-  body jsonb NOT NULL, revision bigint NOT NULL, expires timestamptz NOT NULL
+  body jsonb NOT NULL, revision bigint NOT NULL, expires timestamptz NOT NULL, operation text NOT NULL
 );
 CREATE TABLE IF NOT EXISTS device_recovery(
   id uuid PRIMARY KEY, traveler_id uuid NOT NULL UNIQUE REFERENCES traveler,
@@ -380,9 +411,8 @@ CREATE TABLE IF NOT EXISTS device_recovery(
   requested timestamptz NOT NULL DEFAULT now(), expires timestamptz NOT NULL
 );
 
--- Room membership and immutable delivery metadata are distinct from the
--- versioned ciphertext journal. A restore must never roll back device trust,
--- consumed one-time keys, sender counters or a withdrawn consent.
+-- Purpose tickets are transient. Membership and device admission are not
+-- journal state. A rewind cannot restore a revoked device or grant.
 CREATE TABLE IF NOT EXISTS secure_reader (
  dream uuid NOT NULL, package text NOT NULL, actor uuid NOT NULL REFERENCES traveler,
  changed timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(dream,package),
@@ -392,10 +422,10 @@ INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeExport','disabled'
 INSERT INTO sdk_policy(dream,cap,mode,rules) VALUES(NULL,'e2eeRead','disabled','[]') ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS secure_room(
  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), dream uuid NOT NULL REFERENCES dream,
+ protocol integer NOT NULL DEFAULT 5, data_epoch bigint NOT NULL CHECK (data_epoch>0),
  owner uuid NOT NULL REFERENCES traveler, revision bigint NOT NULL DEFAULT 1,
- created timestamptz NOT NULL DEFAULT now()
+ edits bigint NOT NULL DEFAULT 0, created timestamptz NOT NULL DEFAULT now()
 );
-ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS edits bigint NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS owned_rooms ON secure_room(owner,dream);
 CREATE TABLE IF NOT EXISTS secure_member(
  room uuid NOT NULL REFERENCES secure_room, account uuid NOT NULL REFERENCES traveler,
@@ -405,65 +435,34 @@ CREATE TABLE IF NOT EXISTS secure_member(
 CREATE INDEX IF NOT EXISTS secure_memberships ON secure_member(account,room);
 CREATE TABLE IF NOT EXISTS secure_consent(
  room uuid NOT NULL REFERENCES secure_room, device uuid NOT NULL REFERENCES device_identity,
- permission text NOT NULL CHECK(permission IN ('e2eeView','e2eeRead','e2eeSend')),
+ permission text NOT NULL CHECK(permission IN ('e2eeRead','e2eeSend')),
+ source text NOT NULL CHECK(source <> ''),
  challenge jsonb, ticket_hash text, expires timestamptz NOT NULL,
  package text NOT NULL, generation bigint NOT NULL, policy bigint NOT NULL,
  PRIMARY KEY(room,device,permission), CHECK((challenge IS NULL)<>(ticket_hash IS NULL))
 );
-CREATE TABLE IF NOT EXISTS secure_prekey(
- device uuid NOT NULL REFERENCES device_identity, number bigint NOT NULL,
- payload jsonb NOT NULL, expires timestamptz NOT NULL,
- PRIMARY KEY(device,number)
+-- NULL until a validated MLS commit admits this exact device. Dropping and
+-- re-approving a device cannot inherit a previous membership interval.
+CREATE TABLE IF NOT EXISTS secure_room_device(
+ room uuid NOT NULL REFERENCES secure_room,
+ device uuid NOT NULL REFERENCES device_identity,
+ joined_epoch bigint CHECK(joined_epoch >= 0),
+ PRIMARY KEY(room,device)
 );
-ALTER TABLE device_identity ADD COLUMN IF NOT EXISTS highest_prekey bigint NOT NULL DEFAULT 0;
-CREATE TABLE IF NOT EXISTS secure_envelope(
- room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL,
- sender uuid NOT NULL REFERENCES device_identity, recipient uuid NOT NULL REFERENCES device_identity,
- number bigint NOT NULL, payload jsonb NOT NULL,
- PRIMARY KEY(channel,sender,recipient), UNIQUE(recipient,number)
-);
-CREATE TABLE IF NOT EXISTS secure_message(
- n bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
- room uuid NOT NULL REFERENCES secure_room, channel text NOT NULL, context jsonb NOT NULL,
- sender uuid NOT NULL REFERENCES device_identity, step bigint NOT NULL,
- message_id uuid NOT NULL, packet_hash text NOT NULL, ledger_key text UNIQUE NOT NULL,
- retracted boolean NOT NULL DEFAULT false, created timestamptz NOT NULL DEFAULT now(),
- UNIQUE(channel,sender,step), UNIQUE(sender,message_id)
-);
-CREATE TABLE IF NOT EXISTS secure_media(
- file_id uuid PRIMARY KEY REFERENCES attachment,room uuid NOT NULL REFERENCES secure_room,
- sender uuid NOT NULL REFERENCES device_identity, message bigint UNIQUE REFERENCES secure_message
-);
-CREATE INDEX IF NOT EXISTS secure_timeline ON secure_message(room,n);
--- New signed programs cannot inherit the sessions of a legacy library.
-ALTER TABLE secure_room ADD COLUMN IF NOT EXISTS protocol integer NOT NULL DEFAULT 4;
-ALTER TABLE secure_consent ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT '';
--- Trust challenges also advance for pending devices. Only actual delivery
--- membership changes may rotate an encrypted conversation's sender channel.
-ALTER TABLE traveler ADD COLUMN IF NOT EXISTS secure_revision bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS secure_room_by_device ON secure_room_device(device);
+-- A trusted device that loses its status must explicitly re-enroll in
+-- each room. The next approval advances the roster revision under its lock.
 CREATE INDEX IF NOT EXISTS secure_consent_device ON secure_consent(device);
 CREATE OR REPLACE FUNCTION secure_device_change() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- IF (NEW.state='trusted') IS DISTINCT FROM (TG_OP='UPDATE' AND OLD.state='trusted') THEN
-   UPDATE traveler SET secure_revision=secure_revision+1 WHERE id=NEW.traveler_id;
-   IF NEW.state='revoked' THEN
-     DELETE FROM secure_consent WHERE device=NEW.id;
-     DELETE FROM secure_prekey WHERE device=NEW.id;
-   END IF;
- END IF;
+ DELETE FROM secure_consent WHERE device=NEW.id;
+ DELETE FROM secure_room_device WHERE device=NEW.id;
  RETURN NEW;
 END
 $$;
-DO $$
-BEGIN
- IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='device_identity'::regclass AND tgname='secure_device_change') THEN
-   DELETE FROM secure_consent c USING device_identity d WHERE d.id=c.device AND d.state='revoked';
-   DELETE FROM secure_prekey k USING device_identity d WHERE d.id=k.device AND d.state='revoked';
-   CREATE TRIGGER secure_device_change AFTER INSERT OR UPDATE OF state ON device_identity
-     FOR EACH ROW EXECUTE FUNCTION secure_device_change();
- END IF;
-END
-$$;
+CREATE OR REPLACE TRIGGER secure_device_change
+ AFTER UPDATE OF state ON device_identity FOR EACH ROW
+ WHEN (OLD.state='trusted' AND NEW.state<>'trusted') EXECUTE FUNCTION secure_device_change();
 -- A reserved alias cannot grant app membership. Profile disclosure requires
 -- a real launch and explicit authorization for this package digest.
 CREATE TABLE IF NOT EXISTS member_card(

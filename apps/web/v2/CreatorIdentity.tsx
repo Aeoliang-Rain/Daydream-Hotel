@@ -18,6 +18,7 @@ export function parseReceipt(text: string): OriginReceipt | undefined {
     const value = JSON.parse(text);
     if (
       !value ||
+      value.format !== "daydream.dream/1" ||
       Object.keys(value).length !== fields.length ||
       !fields.every((k) => typeof value[k] === "string" && value[k].length) ||
       !/^[a-f0-9]{64}$/.test(value.packageManifestDigest) ||

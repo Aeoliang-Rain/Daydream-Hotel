@@ -15,8 +15,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Account, LoginChoices } from "../../../platform/sdk/src/client";
 import { checkManagePrompt, openCloudManage } from "../../../platform/sdk/src/privacy";
+import { type CloudManageTask, presentCloudManage } from "./PersonalConfirmation";
 import { native, rpc } from "./connection";
 import { startVisiblePoll } from "./useVisiblePoll";
+import { announceDeviceWithdrawals } from "./webDeviceRevocation";
 
 const useStyles = makeStyles({
   sectionCard: {
@@ -176,13 +178,13 @@ const localPermissions: ReadonlyArray<PermissionSpec> = [
   ["backgroundRun", "后台运行（普通）", "normal"],
   ["foregroundCamera", "前台摄像（普通）", "normal"],
   ["foregroundMicrophone", "前台麦克风（普通）", "normal"],
-  ["singleLocation", "单次定位（普通）", "normal"],
+  ["singleLocation", "单次粗略定位（普通）", "normal"],
   ["clipboardWrite", "写入剪贴板（普通）", "normal"],
   ["localPrivacyRead", "本地隐私读取（高风险）", "high"],
   ["backgroundCamera", "后台摄像（高风险）", "high"],
   ["backgroundMicrophone", "后台麦克风（高风险）", "high"],
   ["screenCapture", "屏幕采集（高风险）", "high"],
-  ["continuousLocation", "连续定位（高风险）", "high"],
+  ["continuousLocation", "前台连续粗略定位（高风险）", "high"],
   ["clipboardRead", "读取剪贴板（高风险）", "high"],
   ["lanAndLocalhost", "局域网与本机服务（高风险）", "high"],
   ["plaintextNetwork", "明文 HTTP/WS 网络（高风险）", "high"],
@@ -201,56 +203,13 @@ const retentionLabels: ReadonlyArray<
   ["retainDeviceKeys", "保留设备密钥"],
 ];
 
-export type CloudManageTask = {
-  id: string;
-  url?: string;
-  mode: "external" | "internal";
-  expires?: number;
-  popupBlocked?: boolean;
-};
+export type { CloudManageTask } from "./PersonalConfirmation";
 
 type ManageRequest = { kind: "login" | "privacy"; object?: string };
 
 export async function startCloudManage(params: ManageRequest, signal?: AbortSignal) {
   const reply = await openCloudManage(rpc, params);
-  signal?.throwIfAborted();
-  if (reply.state !== "pending" || !reply.id || !reply.url) throw Error("PRIVACY_LOGIN_REQUIRED");
-  let popupBlocked = false;
-  if (!native) {
-    const r = await fetch("./client/info", {
-      signal,
-      redirect: "error",
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (!r.ok) throw Error("PRIVACY_LOGIN_REQUIRED");
-    const info = await r.json();
-    signal?.throwIfAborted();
-    const target = new URL(reply.url);
-    if (
-      reply.mode !== "external" ||
-      reply.transport !== "direct" ||
-      target.protocol !== "https:" ||
-      target.origin === location.origin ||
-      info.approvalOrigin !== target.origin ||
-      !/^[0-9a-f-]{36}$/.test(reply.id) ||
-      target.href !== `${target.origin}/_ddh/manage/${reply.id}`
-    )
-      throw Error("PRIVACY_LOGIN_REQUIRED");
-    // With noopener the browser may return null even after a successful open.
-    try {
-      window.open(target.href, "_blank", "noopener,noreferrer");
-    } catch {
-      popupBlocked = true;
-    }
-  }
-  return {
-    id: reply.id,
-    url: reply.mode === "external" ? reply.url : undefined,
-    mode: reply.mode,
-    expires: reply.expires,
-    popupBlocked,
-  } satisfies CloudManageTask;
+  return presentCloudManage(reply, signal);
 }
 
 // Keep one in-flight request per management panel.
@@ -593,12 +552,20 @@ function PermissionGroup({
 }
 
 export function VisitPanel({ account }: { account: Account }) {
+  const key = JSON.stringify([account.instance, account.id, account.context]);
+  return <AccountVisitPanel key={key} account={account} />;
+}
+
+function AccountVisitPanel({ account }: { account: Account }) {
   const styles = useStyles();
   const [choices, setChoices] = useState<LoginChoices>();
   const [tool, setTool] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [problem, setProblem] = useState(false);
   const [localManaging, setLocalManaging] = useState(false);
+  const [localPage, showLocalPage] = useState<string>();
+  const localPending = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => localPending.current?.abort(), []);
   const [cloudOpening, setCloudOpening] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{
     text: string;
@@ -654,25 +621,87 @@ export function VisitPanel({ account }: { account: Account }) {
   }, [busy, revision, account.id, account.instance, account.context]);
 
   async function openLocalManager() {
-    if (!native || busy) return;
+    if (busy || localPending.current) return;
+    const pending = new AbortController();
+    localPending.current = pending;
     setLocalManaging(true);
     setStatusMsg(undefined);
+    type Status = {
+      changed?: boolean;
+      revoked?: string[];
+      url?: string;
+      state?: "pending" | "completed" | "cancelled";
+      reminders?: string;
+    };
     try {
-      const res = await rpc<{ changed?: boolean; revoked?: string[]; clearedLocal?: string[] }>(
-        "manageLocalPermissions",
-        {},
-      );
+      let res = await rpc<Status>("manageLocalPermissions", {}, pending.signal);
+      pending.signal.throwIfAborted();
+      if (!native) {
+        if (res.url !== "./client/permissions") throw Error("LOCAL_UNAVAILABLE");
+        const url = new URL(res.url, location.href);
+        if (url.origin !== location.origin) throw Error("LOCAL_UNAVAILABLE");
+        showLocalPage(url.href);
+        try {
+          const info = await fetch("./client/info", {
+            signal: pending.signal,
+            redirect: "error",
+            credentials: "same-origin",
+            cache: "no-store",
+          });
+          if (!info.ok) throw Error("LOCAL_UNAVAILABLE");
+          const config = await info.json();
+          pending.signal.throwIfAborted();
+          if (config.webIsolation === "firefox-container") {
+            const login = await import("./web-login");
+            pending.signal.throwIfAborted();
+            await login.openIsolatedPrompt(url);
+          } else window.open(url.href, "_blank", "noopener,noreferrer");
+        } catch {
+          // The link below opens this same isolated, server-rendered page.
+        }
+        const end = Date.now() + 120_000;
+        while (!res.changed && (!res.state || res.state === "pending") && Date.now() < end) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          pending.signal.throwIfAborted();
+          res = await rpc<Status>("manageLocalPermissions", { status: true }, pending.signal);
+        }
+      }
+      pending.signal.throwIfAborted();
       if (res.changed) {
-        window.dispatchEvent(new Event("hotel-device-revoked"));
-        setStatusMsg({ state: "completed", text: "已在独立本机管理弹窗完成撤销。" });
+        if (!native) {
+          const me = await rpc<Account>("me", {}, pending.signal);
+          pending.signal.throwIfAborted();
+          if (
+            me.id !== account.id ||
+            me.instance !== account.instance ||
+            me.product !== account.product ||
+            me.context !== account.context
+          )
+            throw Error("UNVERIFIED_SESSION");
+          announceDeviceWithdrawals(me, res.revoked);
+          setChoices(me.loginChoices);
+        }
+        window.dispatchEvent(
+          new CustomEvent("hotel-device-revoked", { detail: { revoked: res.revoked ?? [] } }),
+        );
+        setStatusMsg(
+          res.reminders === "SYSTEM_CLEANUP_REQUIRED"
+            ? { state: "error", text: "权限已撤销。系统提醒清理失败，请在系统通知设置中检查。" }
+            : { state: "completed", text: "已在独立本机管理弹窗完成撤销。" },
+        );
+      } else if (!native && res.state === "pending") {
+        setStatusMsg({ state: "expired", text: "本次权限管理已超时，正在刷新当前状态。" });
       } else {
         setStatusMsg({ state: "cancelled", text: "未修改本机权限。" });
       }
-      change((n) => n + 1);
     } catch {
-      setStatusMsg({ state: "error", text: "无法打开独立本机权限管理界面，请重试。" });
+      if (!pending.signal.aborted)
+        setStatusMsg({ state: "error", text: "无法打开独立本机权限管理界面，请重试。" });
     } finally {
+      showLocalPage(undefined);
+      localPending.current = undefined;
       setLocalManaging(false);
+      change((n) => n + 1);
     }
   }
 
@@ -721,8 +750,9 @@ export function VisitPanel({ account }: { account: Account }) {
     <section className="visitOptions" aria-label="本次登录的自动允许（只读状态）">
       <h3>本次登录的自动允许</h3>
       <p>
-        这里只显示当前权限。要修改或撤销，请用下方的管理按钮，在独立窗口中确认。
-        {!native && "网页版只管理云端权限，账号保留方式由当前浏览器会话决定。"}
+        这里只显示本次登录预先允许的权限。未开启的项目仍可按需申请，已单独授予的权限继续有效。
+        要撤销预允许，请用下方的管理按钮，在独立窗口中确认。
+        {!native && "网页版也可分别管理云端和本机权限。浏览器和站点策略仍会限制可用能力。"}
       </p>
       {loading && !choices && <Spinner size="small" label="正在核验本次登录状态" />}
       <output aria-live="polite" aria-label={`当前预设：${activePreset}`}>
@@ -774,22 +804,15 @@ export function VisitPanel({ account }: { account: Account }) {
         emptyLabel="当前未开启任何云端高风险权限。"
       />
 
-      {!native ? (
-        <div className={styles.infoBar} role="note" aria-label="本机逐项权限状态">
-          <InfoRegular aria-hidden />
-          <span>本机权限（16 项）仅适用于 Windows / Android 原生客户端</span>
-        </div>
-      ) : (
-        <PermissionGroup
-          title={choices ? "本机权限（仅在这台设备生效）" : "本机权限（仅在这台设备生效 · 未核验）"}
-          ariaLabel="本机逐项权限状态"
-          items={localPermissions}
-          enabledSet={localSet}
-          verified={Boolean(choices)}
-          pending={Boolean(choices?.pending)}
-          emptyLabel="当前未开启任何本机权限。"
-        />
-      )}
+      <PermissionGroup
+        title={choices ? "本机权限（仅在这台设备生效）" : "本机权限（仅在这台设备生效 · 未核验）"}
+        ariaLabel="本机逐项权限状态"
+        items={localPermissions}
+        enabledSet={localSet}
+        verified={Boolean(choices)}
+        pending={Boolean(choices?.pending)}
+        emptyLabel="当前未开启任何本机权限。"
+      />
 
       {problem && <p role="alert">暂时无法核验本次登录的选择。</p>}
       {statusMsg && (
@@ -818,15 +841,21 @@ export function VisitPanel({ account }: { account: Account }) {
         />
       )}
       <div className="row">
-        {native && (
-          <Button
-            className={styles.actionButton}
-            appearance={hasActiveLocal ? "primary" : "secondary"}
-            disabled={busy || !choices}
-            onClick={() => void openLocalManager()}
-          >
-            管理本机权限
-          </Button>
+        <Button
+          className={styles.actionButton}
+          appearance={hasActiveLocal ? "primary" : "secondary"}
+          disabled={busy || !choices}
+          onClick={() => void openLocalManager()}
+        >
+          管理本机权限
+        </Button>
+        {localPage && (
+          <>
+            <a href={localPage} target="_blank" rel="noopener noreferrer">
+              重新打开本机权限页
+            </a>
+            <Button onClick={() => localPending.current?.abort()}>结束等待并刷新</Button>
+          </>
         )}
         {localManaging && (
           <output className={styles.inlineSpinner} aria-live="polite">

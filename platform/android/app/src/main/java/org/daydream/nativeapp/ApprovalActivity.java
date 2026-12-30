@@ -17,7 +17,7 @@ import java.io.ByteArrayInputStream;
 import java.util.Collections;
 
 // This non-exported process has its own cookie store. Only a fresh, native
-// activation can load the exact hotel approval form. No JavaScript bridge.
+// tunnel can load the exact hotel approval form. No JavaScript bridge.
 public final class ApprovalActivity extends Activity {
     private static boolean isolated;
     private WebView approval;
@@ -45,13 +45,9 @@ public final class ApprovalActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         String raw=getIntent().getStringExtra("target");
-        String token=getIntent().getStringExtra("activation");
         int tunnel=getIntent().getIntExtra("tunnel",-1);
-        getIntent().removeExtra("activation");
         getIntent().removeExtra("target");
-        if(state!=null||raw==null||!valid(Uri.parse(raw))||token==null||
-                (tunnel==0?!token.matches("[A-Za-z0-9_-]{43}"):
-                (tunnel<1024||tunnel>65535||!token.isEmpty()))) {
+        if(state!=null||raw==null||!valid(Uri.parse(raw))||tunnel<1024||tunnel>65535) {
             finish();return;
         }
         Uri target=Uri.parse(raw);
@@ -107,8 +103,7 @@ public final class ApprovalActivity extends Activity {
         jar.removeAllCookies(ignored->{
             if(!isFinishing() && approval==view)LoginActivity.route(this,tunnel,0,()->{
                 if(!isFinishing() && approval==view) {
-                    if(tunnel!=0)view.loadUrl(raw);
-                    else view.loadUrl(raw,Collections.singletonMap("x-hotel-approval",token));
+                    view.loadUrl(raw);
                 }
             });
         });

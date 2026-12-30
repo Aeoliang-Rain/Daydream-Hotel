@@ -4,16 +4,18 @@
 | --- | --- | --- |
 | 本地开发 | 当前修改及其直接依赖 | 运行模块测试和增量编译，登记逐项证据 |
 | 推送 dev | 实际推送的提交 | Development 的 `dev` 检查仓库、分支、锁文件、依赖声明、源文件和工作流定义 |
-| 手动里程碑 | 明确指定的 dev 提交 | Compatibility 的 `milestone` 与 Desktop 的 Windows、Android 完整构建 |
+| 手动里程碑 | 明确指定的 dev 提交 | [ci.yml](../.github/workflows/ci.yml) 的 `milestone` 与 Desktop 的 Windows、Android 完整构建 |
 | 合入前 | dev → main 的 GitHub 测试合并提交 | PR 转为可评审或重新打开时执行 `full` 和 Desktop |
 | 合入 main | 已合并的最终提交 | 校验合并来源，以最终 SHA 生成双通道后端和桌面、Android 候选，运行产物测试 |
 | 发布标签 | 经批准的受保护标签 | Desktop release 继续核验已批准的 main 运行、产物摘要和签名环境 |
 
-Android 的双通道 ARM64 候选使用固定摘要的 AndroidX WebKit 依赖。手动里程碑还生成专用 x86_64 模拟器包，包名与分发包不同，单独保留，禁止转入发布目录。模拟器的测试根证书和登录观测代码只在独立的本地测试副本内使用。
+[平台构建脚本](ci.sh)编译 SDK，运行 SDK 与 Web 测试，构建设备模块，检查独立模板与 Rust SDK，并打包三款产品的双通道网站。随后在专用 PostgreSQL 测试环境编译和验证 Linux 后端，输出部署工具、运行依赖清单和 `SHA256SUMS`。工作流通过不表示已经部署网站。通用部署默认关闭 Web。
+
+[原生构建脚本](native.sh)按产品生成 Windows x64 安装器和 Android ARM64 包。Android 的双通道 ARM64 候选使用固定摘要的 AndroidX WebKit 依赖。手动里程碑另建 Windows 回环测试程序和使用独立包名的 Android x86_64 模拟器包。带测试根证书的程序与分发产物分开，禁止转入发布目录。
 
 ## 里程碑
 
-在远程分支稳定后，从项目根目录用 PowerShell 运行以下命令。两个工作流都使用同一个 64 位提交号。保留输出的运行链接。不要在已有同一提交的手动构建运行时重复调用。
+在远程分支稳定后，从项目根目录用 PowerShell 运行以下命令。两个工作流都使用同一个 64 位十六进制提交号。保留输出的运行链接。不要在已有同一提交的手动构建运行时重复调用。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -27,16 +29,23 @@ foreach ($workflow in 'ci.yml', 'desktop-ci.yml') {
 
 若 dev 在排队期间前进，旧请求会被拒绝。按事件 `workflow_dispatch` 和指定 SHA 查询结果。首次引入手动入口时，GitHub 默认分支可能尚未展示新入口。若 API 尚未识别新触发器，使用下面的 PR 路径验证当前合并候选，记录真实的测试合并提交号。
 
-### CI08 取证和本地核对
+### 取证和本地核对
 
-在候选提交的检出目录中执行 `python -I -B platform/ci_evidence.py discover` 枚举入口。`python -I -B platform/test_ci_evidence.py -v` 只跑临时夹具。两者都不能用于签收。Compatibility 的 development 构建使用现有两个 Node 入口。预设选择按 10 个完成阶段计，Web 外部选择按 1 套完整流程计。Android 旅者的稳定和预览 ARM64 候选分别执行同一组 11 个宿主方法，使用断言并要求完成标记。管理端和模拟器包只记录该宿主组的跳过原因，模拟器使用独立的测试取件。每份 APK 另查测试类隔离并记录文件摘要。`CI08` 日志行包含运行、尝试、提交、发现和执行结果。标为 `local-check` 的本地记录不能用于远端验收。
+在候选提交的检出目录运行以下命令。第一条枚举可发现的用例，第二条用临时数据测试取证脚本。两者均不读取远端运行，也不能证明候选已通过验收。
+
+```sh
+python -I -B platform/ci_evidence.py discover
+python -I -B platform/test_ci_evidence.py -v
+```
+
+开发通道后端执行登录预设和 Web 外置登录两套 Node 测试。Android 旅者的稳定与预览 ARM64 包分别检查宿主测试入口、完成标记、测试类隔离和文件摘要。管理端与模拟器包单独记录适用范围。核对日志中的 `run_id`、`run_attempt`、`head` 和 `scope`，确认运行、尝试、提交、用例发现及执行结果相符。`local-check` 只表示本地检查。
 
 从 Actions 的对应运行取得三组材料，放在仓库外的专用目录，按下表建子目录。使用同一仓库同一 dev SHA。保留运行页链接、作业记录和每份原始 ZIP。日志可能含私有路径，仅交付核对汇总。
 
 | 子目录 | 事件 | 作业日志文件 | 需要核对的取件 |
 | --- | --- | --- | --- |
 | dev | Development，push | dev.log | 无上传，仍保留空取件清单 |
-| ci | Compatibility，workflow_dispatch | milestone.log | platform-candidates |
+| ci | ci.yml，workflow_dispatch | milestone.log | platform-candidates |
 | desktop-ci | Desktop，workflow_dispatch | windows.log、android.log | platform-windows、platform-android、platform-emulator |
 
 在对应子目录中保存以下 GitHub API 的原始响应。可用已配置仓库访问权限的 `gh api` 只读取得。`<repo>` 为 `所有者/仓库`，`<run>` 和 `<attempt>` 取自选定运行。跳过的非目标作业不能代替表中的任一作业。
@@ -44,7 +53,7 @@ foreach ($workflow in 'ci.yml', 'desktop-ci.yml') {
 - `repos/<repo>/actions/runs/<run>` 保存为 `run.json`。
 - `repos/<repo>/actions/runs/<run>/attempts/<attempt>/jobs?per_page=100` 保存为 `jobs.json`。再按作业 ID 将 `repos/<repo>/actions/jobs/<job>/logs` 的原始文本保存为表内文件名，保留原有时间戳与 JSON 行。
 - `repos/<repo>/actions/runs/<run>/artifacts?per_page=100` 保存为 `artifacts.json`。超过一页时合并同一响应字段下的数组并保留 `total_count`。
-- 从该次运行的 Artifacts 或 `repos/<repo>/actions/artifacts/<id>/zip` 获取上述四份原始压缩包，按 `<取件名>-<attempt>.zip` 保存。避免解压重打包或以文本方式重定向 ZIP。模拟器取件仅保留两天，如有旧工程预览包，仅登记其元数据。
+- 从该次运行的 Artifacts 或 `repos/<repo>/actions/artifacts/<id>/zip` 获取上述四份原始压缩包，按 `<取件名>-<attempt>.zip` 保存。避免解压重打包或以文本方式重定向 ZIP。模拟器取件仅保留两天。
 
 `python -I -B platform/ci_evidence.py audit <专用目录> <所有者/仓库> <完整候选SHA>` 只读导出材料，按运行与尝试编号对齐作业回执、测试、文件名、ZIP 摘要、包内 `SHA256SUMS` 和 APK 摘要。`complete` 仅表示离线材料一致。仍须核实来源可信、实际候选和正式分发清单。未触发、运行中、跳过必要作业、证据缺失或不一致均不得签收。仅有 Development 成功时保留其结论，另外两条仍待核实。该检查不签发制品，也不替代下述合入或正式发布审批。
 

@@ -21,38 +21,23 @@ CREATE TABLE IF NOT EXISTS cloud_run(
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     actor uuid NOT NULL, dream uuid NOT NULL, package text NOT NULL, source text NOT NULL,
     operation text NOT NULL, epoch bigint NOT NULL, expires timestamptz NOT NULL,
+    issuer text NOT NULL, reader text NOT NULL DEFAULT '',
     FOREIGN KEY (dream,actor) REFERENCES app_member,
     FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest)
 );
--- The regular frontend owns the empty reader. Each paired reader runs
--- independently. Never attach a tool to an existing frontend preference.
-ALTER TABLE cloud_run ADD COLUMN IF NOT EXISTS reader text NOT NULL DEFAULT '';
-ALTER TABLE cloud_run DROP CONSTRAINT IF EXISTS cloud_run_actor_dream_operation_key;
-CREATE UNIQUE INDEX IF NOT EXISTS cloud_run_reader ON cloud_run(actor,dream,operation,reader);
--- Private streams belong to the verified run and object. They must retire
--- before a remembered choice or run is reused by a new caller. Pre-upgrade
--- cursors without this binding cannot resume a private stream.
-DO $upgrade$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='managed_subscription'::regclass
-        AND attname='private_run' AND NOT attisdropped) THEN
-        -- Legacy subscriptions have no trustworthy object marker. Reset only
-        -- ephemeral streams for actor/dream pairs with an existing cloud run.
-        DELETE FROM managed_subscription s USING cloud_run r WHERE r.actor=s.actor AND r.dream=s.dream;
-        ALTER TABLE managed_subscription ADD COLUMN private_run uuid REFERENCES cloud_run ON DELETE CASCADE;
-    END IF;
-END;
-$upgrade$;
+-- A frontend run belongs to the business module that issued its requests.
+-- A paired tool has its own reader and cannot inherit a frontend decision.
+CREATE UNIQUE INDEX IF NOT EXISTS cloud_run_reader ON cloud_run(actor,dream,operation,issuer,reader);
+ALTER TABLE managed_subscription ADD COLUMN IF NOT EXISTS private_run uuid REFERENCES cloud_run ON DELETE CASCADE;
 ALTER TABLE managed_subscription ADD COLUMN IF NOT EXISTS private_object uuid REFERENCES cloud_object(object_id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS managed_private_streams ON managed_subscription(private_run,private_object) WHERE private_run IS NOT NULL;
 CREATE INDEX IF NOT EXISTS managed_private_objects ON managed_subscription(private_object,actor) WHERE private_object IS NOT NULL;
 CREATE TABLE IF NOT EXISTS cloud_preference(
     actor uuid NOT NULL REFERENCES traveler, object_id uuid NOT NULL REFERENCES cloud_object(object_id),
     revision bigint NOT NULL, trust text NOT NULL, epoch bigint NOT NULL,
+    package text NOT NULL, local_digest text NOT NULL,
     updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(actor,object_id)
 );
-ALTER TABLE cloud_preference ADD COLUMN IF NOT EXISTS package text;
-ALTER TABLE cloud_preference ADD COLUMN IF NOT EXISTS local_digest text;
 CREATE TABLE IF NOT EXISTS cloud_run_preference(
     run uuid NOT NULL REFERENCES cloud_run ON DELETE CASCADE,
     object_id uuid NOT NULL REFERENCES cloud_object(object_id), revision bigint NOT NULL,
@@ -86,6 +71,7 @@ CREATE TABLE IF NOT EXISTS cloud_manage_prompt(
     login_revision bigint NOT NULL,
     expires timestamptz NOT NULL DEFAULT clock_timestamp()+interval '180 seconds',
     action_taken jsonb,
+    confirmation_binding text,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS cloud_manage_prompt_expires ON cloud_manage_prompt(expires);

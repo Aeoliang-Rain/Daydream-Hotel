@@ -43,6 +43,8 @@ struct Object<'a> {
     app: Uuid,
     epoch: i64,
     resource: &'a str,
+    package: &'a str,
+    session: Option<Uuid>,
     folder: bool,
     object: Uuid,
     item: Uuid,
@@ -104,6 +106,8 @@ pub(crate) async fn run(
     object: Uuid,
     db: &Value,
     op: &Value,
+    session: Option<Uuid>,
+    package: &str,
     stage: &mut files::FileStage,
     fetch_plan: &mut Option<files::FetchPlan>,
 ) -> Res<Value> {
@@ -126,7 +130,7 @@ pub(crate) async fn run(
             object,
             true,
             op,
-            None,
+            session,
             stage,
             fetch_plan,
         )
@@ -154,6 +158,8 @@ pub(crate) async fn run(
         app,
         epoch,
         resource: db["id"].as_str().ok_or(INVALID)?,
+        package,
+        session,
         folder,
         object,
         item,
@@ -312,6 +318,8 @@ impl Object<'_> {
                 self.object,
                 file,
                 s.checksum.as_deref().ok_or(INVALID)?,
+                self.session,
+                &json!({"device":self.device,"item":self.item,"revision":revision,"parent":parent,"digest":self.package}),
                 stage,
             )
             .await?;

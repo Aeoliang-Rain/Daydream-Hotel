@@ -34,12 +34,18 @@ fn product_slot_cap(product: &str) -> usize {
 
 mod approval;
 mod independent_ui;
+// Both proofs are consumed together. A failed or interrupted callback must
+// never leave a partially verified visit for /private/finish.
+struct LoginProofs {
+    visit: String,
+    interaction: String,
+}
 struct Login {
+    isolation: Option<String>,
     product: &'static str,
     tool: Option<visit::LoginTool>,
     request: Option<(uuid::Uuid, &'static str, String)>,
-    verified: Mutex<Option<String>>,
-    interaction: Mutex<Option<String>>,
+    proofs: Mutex<Option<LoginProofs>>,
     mode: String,
     web: bool,
     admin_client: bool,
@@ -54,11 +60,10 @@ struct Login {
 }
 type Entries = HashMap<String, Arc<Login>>;
 struct Gateway {
+    web_isolation: Mutex<HashMap<String, (u64, String)>>,
     web_callbacks: HashMap<&'static str, String>,
     visit_key: Option<ring::hmac::Key>,
-    activations: approval::Activations,
     admin_key: Option<String>,
-    hotel_ui: bool,
     tls: Option<tokio_rustls::TlsAcceptor>,
     origin: String,
     private: String,
@@ -73,6 +78,7 @@ struct Gateway {
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
 struct Permit {
+    isolation: Option<String>,
     tool: Option<visit::LoginTool>,
     instance: Option<uuid::Uuid>,
     #[serde(default)]
@@ -121,6 +127,17 @@ pub(super) fn caller_product(h: &HeaderMap) -> Option<&'static str> {
                 .is_ok_and(|value| check(h, "x-identity-key", &value).is_ok())
         })
 }
+fn container_required() -> bool {
+    env::var("WEB_ISOLATED_EXTENSION").as_deref() == Ok("firefox-container")
+}
+fn container_proof(h: &HeaderMap, bound: Option<&str>) -> bool {
+    bound.is_none_or(|hash| {
+        let key = "sec-daydream-isolated";
+        h.get_all(key).iter().count() == 1 && h.get(key).is_some_and(|v| {
+            v.as_bytes().len() == 43 && ct_eq_str(&digest(v.as_bytes()), hash)
+        })
+    })
+}
 fn valid_web_callback(raw: &str) -> bool {
     web_url(raw).is_ok_and(|cb| {
         cb.scheme() == "https"
@@ -137,6 +154,12 @@ async fn grant(
     if p.tunnel && g.tls.is_none() {
         return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
     }
+    let mode = p.mode.as_deref().unwrap_or("external");
+    if !matches!(mode, "internal" | "external")
+        || p.tunnel != (mode == "internal" && p.web == Some(false))
+    {
+        return Err(deny());
+    }
     let authorize = p.authorize.ok_or_else(deny)?;
     let url = allowed_url(&g, &authorize)?;
     let field = |name: &str| -> Res<String> {
@@ -147,7 +170,9 @@ async fn grant(
         }
         Ok(v.into_owned())
     };
-    if field("response_type")? != "code"
+    if url.query_pairs().count() != 8
+        || field("client_id")?.len() > 128
+        || field("response_type")? != "code"
         || field("code_challenge_method")? != "S256"
         || !opaque(&field("state")?)
         || !opaque(&field("nonce")?)
@@ -173,7 +198,13 @@ async fn grant(
     if p.tool.as_ref().is_some_and(|tool| !tool.valid() || product!="traveler" || p.web!=Some(false) || g.visit_key.is_none() || p.instance.is_none()) {
         return Err(deny());
     }
-    if !valid || cb.origin() == url.origin() {
+    let shared = cb.origin() == url.origin();
+    let isolated = p.isolation.as_ref().is_some_and(|v|
+        v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    if !valid || (shared && !(container_required() && p.web == Some(true)
+        && cb.path() == format!("/{product}/client/callback") && isolated))
+        || (!shared && p.isolation.is_some())
+    {
         return Err(deny());
     }
     let mut t = g.tickets.lock().unwrap();
@@ -189,6 +220,7 @@ async fn grant(
     t.insert(
         digest(token.as_bytes()),
         Arc::new(Login {
+            isolation: p.isolation,
             product,
             tool: p.tool,
             request: if let (Some(_), Some(instance)) = (&g.visit_key, p.instance) {
@@ -196,8 +228,7 @@ async fn grant(
             } else {
                 None
             },
-            verified: Mutex::default(),
-            interaction: Mutex::default(),
+            proofs: Mutex::default(),
             mode: p.mode.unwrap_or_else(|| "external".into()),
             web: p.web.unwrap_or(true),
             admin_client: g
@@ -230,20 +261,14 @@ async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) ->
     if let Some(l) = a
         .values()
         .find(|l| l.account_key == account && l.expires > ts)
-        && let Some(proof) = l.verified.lock().unwrap().take()
+        && let Some(proofs) = l.proofs.lock().unwrap().take()
     {
-        let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
-        v.set_sensitive(true);
-        response.headers_mut().insert(visit::HEADER, v);
-    }
-    if let Some(l) = a
-        .values()
-        .find(|l| l.account_key == account && l.expires > ts)
-        && let Some(proof) = l.interaction.lock().unwrap().take()
-    {
-        let mut v = HeaderValue::from_str(&proof).map_err(|_| deny())?;
-        v.set_sensitive(true);
-        response.headers_mut().insert(privacy::ATTEST, v);
+        let mut visit = HeaderValue::from_str(&proofs.visit).map_err(|_| deny())?;
+        let mut interaction = HeaderValue::from_str(&proofs.interaction).map_err(|_| deny())?;
+        visit.set_sensitive(true);
+        interaction.set_sensitive(true);
+        response.headers_mut().insert(visit::HEADER, visit);
+        response.headers_mut().insert(privacy::ATTEST, interaction);
     }
     t.retain(|_, v| v.account_key != account && v.ticket_expires > ts);
     a.retain(|_, v| v.account_key != account && v.expires > ts);
@@ -279,7 +304,8 @@ async fn launch(
     let hash = digest(id.as_bytes());
     if !t
         .get(&hash)
-        .is_some_and(|v| v.ticket_expires > ts && matches_scope(v, scope.as_ref()))
+        .is_some_and(|v| v.ticket_expires > ts && matches_scope(v, scope.as_ref())
+            && container_proof(&h, v.isolation.as_deref()))
     {
         return Err(deny());
     }
@@ -314,61 +340,10 @@ fn target(path: &str) -> bool {
     {
         return false;
     }
-    let name = path.trim_start_matches(BASE);
-    let group = name.split('/').next().unwrap_or_default();
-    // Only the interactive session. The code exchange and key discovery are back-channel.
-    if group == "hotel" {
-        return independent_ui::asset_path(path) || independent_ui::action(path);
-    }
-    if group == "users" {
-        // The provider's login page may complete a challenge. Its session
-        // must never become a generic identity administration proxy.
-        return matches!(
-            name,
-            "users/register"
-                | "users/request_reset"
-                | "users/otp_start"
-                | "users/otp_finish"
-                | "users/otp_resend"
-                | "users/webauthn_start"
-                | "users/webauthn_finish"
-                | "users/values_config"
-        );
-    }
-    if group == "oidc" {
-        return matches!(
-            name,
-            "oidc/authorize"
-                | "oidc/authorize/refresh"
-                | "oidc/authorize/refresh/"
-                | "oidc/authorize/mfa"
-                | "oidc/logout"
-        );
-    }
-    matches!(
-        group,
-        "" | "_app"
-            | "assets"
-            | "static"
-            | "auth"
-            | "session"
-            | "webauthn"
-            | "pow"
-            | "login"
-            | "register"
-            | "password_reset"
-            | "i18n"
-            | "i18n_config"
-            | "keep_alive"
-            | "fonts"
-            | "favicon.ico"
-            | "logout"
-            | "account"
-            | "mfa"
-            | "fed_cm"
-            | "theme"
-            | "themes"
-    ) || (group == "clients" && name.ends_with("/logo"))
+    // There is no raw proxy for Rauthy UI, assets, session, or management.
+    matches!(path, AUTH | "/auth/v1/pow")
+        || independent_ui::asset_path(path)
+        || independent_ui::action(path)
 }
 async fn forward(
     State(g): State<Shared>,
@@ -379,15 +354,10 @@ async fn forward(
     body: Bytes,
 ) -> Res<Response> {
     check_host(&g, &h)?;
-    if !target(uri.path())
-        || !matches!(
-            method,
-            Method::GET | Method::POST | Method::HEAD | Method::PUT | Method::DELETE
-        )
-    {
+    if !target(uri.path()) || !matches!(method, Method::GET | Method::POST) {
         return Err(deny());
     }
-    if !matches!(method, Method::GET | Method::HEAD) {
+    if method == Method::POST {
         check(&h, "origin", &g.origin)?;
     }
     let mut cookies = h
@@ -406,7 +376,8 @@ async fn forward(
         .lock()
         .unwrap()
         .get(&digest(token.as_bytes()))
-        .filter(|l| l.expires > now() && matches_scope(l, scope.as_ref()))
+        .filter(|l| l.expires > now() && matches_scope(l, scope.as_ref())
+            && container_proof(&h, l.isolation.as_deref()))
         .cloned()
         .ok_or_else(deny)?;
     let path = uri.path_and_query().ok_or_else(deny)?.as_str();
@@ -417,123 +388,11 @@ async fn forward(
     if method == Method::GET && uri.path() == AUTH && public.as_str() != l.authorize {
         return Err(deny());
     }
-    if g.hotel_ui
-        && let Some(result) = independent_ui::handle(&g, &l, &method, &public, &h, &body).await?
-    {
-        return Ok(result);
-    }
-    if uri.path().starts_with(independent_ui::ROOT) {
-        return Err(deny());
-    }
-    let mut req = g
-        .http
-        .request(method, format!("{}{path}", g.private))
-        .header(header::CONTENT_LENGTH, body.len())
-        .body(body)
-        .header("host", &g.origin[8..])
-        .header("x-forwarded-proto", "https");
-    for k in [
-        "accept",
-        "accept-language",
-        "content-type",
-        "user-agent",
-        "origin",
-        "x-csrf-token",
-        "x-csrf",
-        "sec-fetch-site",
-        "sec-fetch-mode",
-        "sec-fetch-dest",
-        "sec-fetch-user",
-    ] {
-        if let Some(v) = h.get(k) {
-            req = req.header(k, v);
-        }
-    }
-    if let Some(v) = l.jar.cookies(&public) {
-        req = req.header(header::COOKIE, v);
-    }
-    let response = req.send().await?;
-    let status = response.status();
-    let headers = response.headers();
-    l.jar
-        .set_cookies(&mut headers.get_all(header::SET_COOKIE).iter(), &public);
-    let mut out = Response::builder().status(status);
-    for k in [
-        "content-type",
-        "content-encoding",
-        "content-language",
-        "content-security-policy",
-        "permissions-policy",
-        "www-authenticate",
-        "retry-after",
-        "x-csrf-token",
-        "x-csrf",
-    ] {
-        for v in headers.get_all(k) {
-            out = out.header(k, v);
-        }
-    }
-    let mut completed_operation: Option<String> = None;
-    if let Some(v) = headers.get(header::LOCATION) {
-        let u = public
-            .join(v.to_str().map_err(|_| deny())?)
-            .map_err(|_| deny())?;
-        let is_callback = u.as_str().split('?').next() == Some(l.callback.as_str());
-        if !((u.origin() == public.origin() && target(u.path())) || is_callback) {
-            return Err(deny());
-        }
-        if is_callback {
-            completed_operation = record_provider_callback(&g, &l, &u);
-        }
-        out = out.header(header::LOCATION, u.as_str());
-    }
-    let mut built = out
-        .body(Body::from_stream(response.bytes_stream()))
-        .map_err(|_| deny())?;
-    if let Some(operation) = completed_operation {
-        approval::complete(&g, &l, &operation, &mut built)?;
-    }
-    Ok(built)
+    independent_ui::handle(&g, &l, &method, &public, &h, &body)
+        .await?
+        .ok_or_else(deny)
 }
 
-fn record_provider_callback(g: &Gateway, l: &Login, u: &url::Url) -> Option<String> {
-    if u.fragment().is_some() || l.expires <= now() {
-        return None;
-    }
-    let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key) else {
-        return None;
-    };
-    let params: Vec<_> = u.query_pairs().collect();
-    let codes: Vec<_> = params.iter().filter(|(k, _)| k == "code").collect();
-    let states: Vec<_> = params.iter().filter(|(k, _)| k == "state").collect();
-    let expected_state = allowed_url(g, &l.authorize).ok().and_then(|auth| {
-        auth.query_pairs()
-            .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.into_owned())
-    });
-    if codes.len() != 1
-        || codes[0].1.is_empty()
-        || states.len() != 1
-        || !expected_state
-            .as_deref()
-            .is_some_and(|exp| ct_eq_str(exp, states[0].1.as_ref()))
-    {
-        return None;
-    }
-    let operation = visit::operation(*instance, product, nonce, &codes[0].1);
-    let mut verified = l.verified.lock().unwrap();
-    if verified.is_none() {
-        *verified = Some(visit::receipt_v2(
-            key,
-            &operation,
-            l.tool.as_ref(),
-            "personal",
-            &std::collections::BTreeSet::new(),
-        ));
-        return Some(operation);
-    }
-    None
-}
 // This rustls endpoint lives only inside an authenticated protocol upgrade.
 // Its router exposes neither the product API nor the gateway control plane.
 #[derive(Clone)]
@@ -613,9 +472,7 @@ fn current_privacy_entry_status(origin: &str, visit_key_configured: bool) -> Pri
 }
 
 async fn status(State(g): State<Shared>, h: HeaderMap) -> Res<Json<serde_json::Value>> {
-    if !g.keys.iter().any(|k| check(&h, "x-identity-key", k).is_ok()) {
-        return Err(deny());
-    }
+    let product = caller_product(&h).ok_or_else(deny)?;
     let visit_key_configured = g.visit_key.is_some();
     let privacy_entry_configured = matches!(
         current_privacy_entry_status(&g.origin, visit_key_configured),
@@ -623,6 +480,9 @@ async fn status(State(g): State<Shared>, h: HeaderMap) -> Res<Json<serde_json::V
     );
     Ok(Json(json!({
         "tls": g.tls.is_some(),
+        "origin": g.origin,
+        "product": product,
+        "webCallback": g.web_callbacks.get(product),
         "visitKeyConfigured": visit_key_configured,
         "privacyEntryConfigured": privacy_entry_configured,
     })))
@@ -750,7 +610,14 @@ pub async fn start() {
             let callback = required(&name);
             assert!(valid_web_callback(&callback), "invalid {name}");
             let target = web_url(&callback).unwrap().origin().ascii_serialization();
-            assert!(target != origin && owners.insert(target), "isolate web origins");
+            if target == origin {
+                assert!(container_required() && callback == format!("{origin}/{product}/client/callback"),
+                    "shared identity origin requires the isolated extension and a product prefix");
+            } else {
+                assert!(web_url(&target).unwrap().host() != web_url(&origin).unwrap().host()
+                    && owners.insert(web_url(&target).unwrap().host_str().unwrap().to_owned()),
+                    "isolate web origins and cookies");
+            }
             assert!(env::var_os(format!("IDENTITY_KEY_{upper}")).is_some());
             web_callbacks.insert(product, callback);
         }
@@ -811,16 +678,15 @@ pub async fn start() {
         }
         PrivacyEntryStatus::NotNeeded | PrivacyEntryStatus::Configured => {}
     }
+    assert!(
+        matches!(env::var("IDENTITY_UI").as_deref(), Err(env::VarError::NotPresent) | Ok("hotel")),
+        "identity UI must be hotel"
+    );
     let g = Arc::new(Gateway {
+        web_isolation: Mutex::default(),
         web_callbacks,
         visit_key,
-        activations: Default::default(),
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
-        hotel_ui: match env::var("IDENTITY_UI").as_deref() {
-            Err(env::VarError::NotPresent) | Ok("hotel") => true,
-            Ok("provider") => false,
-            _ => panic!("invalid IDENTITY_UI"),
-        },
         tls: tls_settings(),
         origin,
         private,
@@ -847,6 +713,7 @@ pub async fn start() {
                 .lock()
                 .unwrap()
                 .retain(|_, l| l.expires > ts);
+            sweep.web_isolation.lock().unwrap().retain(|_,(expiry,_)| *expiry > ts);
             sweep.launch_rate.prune();
             sweep.approval_rate.prune();
         }
@@ -855,7 +722,6 @@ pub async fn start() {
         .merge(approval::routes())
         .route("/private/status", get(status))
         .route("/private/privacy-tunnel", get(approval::tunnel))
-        .route("/private/privacy-activate", post(approval::activate))
         .route("/private/grant", post(grant))
         .route("/private/finish", post(finish))
         .route("/private/tunnel", get(tunnel))
@@ -889,8 +755,18 @@ mod tests {
             assert!(!target(p), "{p}");
         }
         assert!(target(AUTH));
-        assert!(target("/auth/v1/users/otp_start"));
-        assert!(target("/auth/v1/clients/traveler/logo"));
+        assert!(target("/auth/v1/pow"));
+        assert!(target("/auth/v1/hotel/access.js"));
+        assert!(!target("/auth/v1/users/otp_start"));
+        assert!(!target("/auth/v1/clients/traveler/logo"));
+        assert!(!target("/auth/v1/hotel/provider"));
+        assert!(target("/auth/v1/hotel/federation"));
+        assert!(target("/auth/v1/providers/callback"));
+        for raw in ["/auth/v1/providers/login", "/auth/v1/providers/minimal", "/auth/v1/providers/link",
+            "/auth/v1/oidc/device/verify", "/auth/v1/device", "/auth/v1/users/id/revoke/code"] {
+            assert!(!target(raw), "{raw}");
+        }
+        assert!(!target("/auth/v1/session"));
         assert!(!target("/private/status"));
     }
 
@@ -930,14 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn provider_callback_completes_privacy_interaction_and_sets_cookie_for_external() {
+    fn hotel_callback_completes_privacy_interaction_and_sets_cookie_for_external() {
         let visit_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[7u8; 32]);
         let g = Gateway {
+            web_isolation: Mutex::default(),
             web_callbacks: HashMap::new(),
             visit_key: Some(visit_key),
-            activations: Default::default(),
             admin_key: None,
-            hotel_ui: false,
             tls: None,
             origin: "https://auth.example.test".into(),
             private: "http://127.0.0.1:8080".into(),
@@ -953,11 +828,11 @@ mod tests {
         let state_tok = "a".repeat(43);
         let nonce_tok = "b".repeat(43);
         let make_login = |mode: &str, web: bool| Login {
+            isolation: None,
             product: "traveler",
             tool: None,
             request: Some((instance, "traveler", nonce_tok.clone())),
-            verified: Mutex::default(),
-            interaction: Mutex::default(),
+            proofs: Mutex::default(),
             mode: mode.into(),
             web,
             admin_client: false,
@@ -973,17 +848,17 @@ mod tests {
             jar: Jar::default(),
         };
 
-        // 1. External provider callback records verified receipt, interaction proof, and privacy cookie.
+        // Login, receipt and privacy evidence use the same validated callback.
         let ext = make_login("external", true);
         let good_cb = url::Url::parse(&format!(
             "https://app.example.test/client/callback?code=authcode123&state={state_tok}"
         ))
         .unwrap();
-        let op = record_provider_callback(&g, &ext, &good_cb).expect("callback operation");
-        assert!(ext.verified.lock().unwrap().is_some());
-        let mut resp = StatusCode::FOUND.into_response();
-        approval::complete(&g, &ext, &op, &mut resp).unwrap();
-        assert!(ext.interaction.lock().unwrap().is_some());
+        let mut ui = independent_ui::Screen::default();
+        let resp = independent_ui::test_complete(&ext, &g, &mut ui, good_cb.as_str()).unwrap();
+        let op = visit::operation(instance, "traveler", &nonce_tok, "authcode123");
+        assert!(ext.proofs.lock().unwrap().as_ref()
+            .is_some_and(|pair| !pair.visit.is_empty() && !pair.interaction.is_empty()));
         let set_cookie = resp
             .headers()
             .get(header::SET_COOKIE)
@@ -992,31 +867,66 @@ mod tests {
         assert!(set_cookie.starts_with(&format!("{}=", privacy::cookie_name(&op))));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("Secure"));
-        // Second call is idempotent/no-op once verified is populated.
-        assert!(record_provider_callback(&g, &ext, &good_cb).is_none());
+        assert!(independent_ui::test_complete(&ext, &g, &mut ui, good_cb.as_str()).is_err());
 
-        // 2. Native internal provider callback records interaction proof without setting external cookie.
         let native_internal = make_login("internal", false);
-        let op2 = record_provider_callback(&g, &native_internal, &good_cb).expect("op");
-        let mut resp2 = StatusCode::FOUND.into_response();
-        approval::complete(&g, &native_internal, &op2, &mut resp2).unwrap();
-        assert!(native_internal.interaction.lock().unwrap().is_some());
+        let mut ui = independent_ui::Screen::default();
+        let resp2 = independent_ui::test_complete(
+            &native_internal, &g, &mut ui, good_cb.as_str()
+        ).unwrap();
+        assert!(native_internal.proofs.lock().unwrap().as_ref()
+            .is_some_and(|pair| !pair.visit.is_empty() && !pair.interaction.is_empty()));
         assert!(resp2.headers().get(header::SET_COOKIE).is_none());
 
-        // 3. Mismatched state, fragment, duplicate code, or expired login are rejected.
+        let mut isolated = make_login("internal", true);
+        let proof = secret();
+        isolated.isolation = Some(digest(proof.as_bytes()));
+        let mut ui = independent_ui::Screen::default();
+        let out = independent_ui::test_complete(&isolated, &g, &mut ui, good_cb.as_str()).unwrap();
+        assert!(isolated.proofs.lock().unwrap().as_ref()
+            .is_some_and(|pair| !pair.visit.is_empty() && !pair.interaction.is_empty()));
+        assert!(out.headers()[header::SET_COOKIE].to_str().unwrap().contains("HttpOnly"));
+        let mut h = HeaderMap::new();
+        assert!(!container_proof(&h,isolated.isolation.as_deref()));
+        h.insert("sec-daydream-isolated",HeaderValue::from_str(&proof).unwrap());
+        assert!(container_proof(&h,isolated.isolation.as_deref()));
+        h.append("sec-daydream-isolated",HeaderValue::from_str(&proof).unwrap());
+        assert!(!container_proof(&h,isolated.isolation.as_deref()));
+
+        // Invalid callbacks cannot issue either receipt.
+        let mut ui = independent_ui::Screen::default();
         let bad_state = make_login("external", true);
         let wrong_cb = url::Url::parse(&format!(
             "https://app.example.test/client/callback?code=authcode123&state={}",
             "z".repeat(43)
         ))
         .unwrap();
-        assert!(record_provider_callback(&g, &bad_state, &wrong_cb).is_none());
+        assert!(independent_ui::test_complete(&bad_state, &g, &mut ui, wrong_cb.as_str()).is_err());
         let frag_cb = url::Url::parse(&format!(
             "https://app.example.test/client/callback?code=authcode123&state={state_tok}#frag"
         ))
         .unwrap();
-        assert!(record_provider_callback(&g, &bad_state, &frag_cb).is_none());
-        assert!(bad_state.verified.lock().unwrap().is_none());
-        assert!(bad_state.interaction.lock().unwrap().is_none());
+        assert!(independent_ui::test_complete(&bad_state, &g, &mut ui, frag_cb.as_str()).is_err());
+        let duplicate = format!("{good_cb}&code=second");
+        assert!(independent_ui::test_complete(&bad_state, &g, &mut ui, &duplicate).is_err());
+        let mut expired = make_login("external", true);
+        expired.expires = now();
+        assert!(independent_ui::test_complete(&expired, &g, &mut ui, good_cb.as_str()).is_err());
+        assert!(expired.proofs.lock().unwrap().is_none());
+        assert!(bad_state.proofs.lock().unwrap().is_none());
+
+        // No proof pair can survive failure to reserve a container binding.
+        let mut full = make_login("internal", true);
+        full.isolation = Some(digest(secret().as_bytes()));
+        let mut ui = independent_ui::Screen::default();
+        let until = now() + 3600;
+        g.web_isolation.lock().unwrap().extend(
+            (0..10000).map(|i| (i.to_string(), (until, String::new()))),
+        );
+        assert!(matches!(
+            independent_ui::test_complete(&full, &g, &mut ui, good_cb.as_str()),
+            Err(Fault(429, "LOGIN_LIMIT"))
+        ));
+        assert!(full.proofs.lock().unwrap().is_none());
     }
 }

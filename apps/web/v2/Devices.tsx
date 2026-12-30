@@ -9,6 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import { useDecision } from "./Decision";
 import { copyText } from "./LegalNotice";
+import { usePersonalConfirmation } from "./PersonalConfirmation";
 import { native, rpc } from "./connection";
 import {
   type Action,
@@ -27,6 +28,9 @@ import "./devices.css";
 
 function errorText(e: unknown) {
   const messages: Record<string, string> = {
+    PERSONAL_CONFIRMATION_CANCELLED: "已取消或已过期，设备状态未修改。",
+    TEMPORARY_DEVICE: "本次登录未保留设备密钥，不能登记为长期可信设备。",
+    DEVICE_CONFIRMATION_REQUIRED: "请在酒店独立页面确认本次设备操作。",
     DEVICE_UNAVAILABLE: "无法安全读写设备身份。请检查本机安全存储、剩余空间和连接。",
     DEVICE_CHANGED: "当前旅者或本机身份已发生变化。请刷新后再操作。",
     STALE_DEVICE_STATE: "本次确认已失效。请刷新，重新核对设备。",
@@ -96,6 +100,8 @@ function Print({ value }: { value: string }) {
 export function Devices({ account }: { account: Account }) {
   const { busy, notice, run } = useTask();
   const { ask, dialog } = useDecision();
+  const { confirm, prompt } = usePersonalConfirmation();
+  const keepKeys = account.loginChoices?.retention?.retainDeviceKeys === true;
   const [current, setCurrent] = useState<Current | null>(null);
   const [rows, setRows] = useState<Entry[]>([]);
   const [recovery, setRecovery] = useState("");
@@ -133,7 +139,10 @@ export function Devices({ account }: { account: Account }) {
       setCurrent(active);
       setRecovery("");
       setHash(await fingerprint(active.device));
-      const result = await changeTrust(account, active, action, target ?? active.device);
+      const result = await changeTrust(account, active, action, target ?? active.device, (nonce) =>
+        confirm("device", nonce, () => rpc("openCloudManage", { kind: "device", nonce })),
+      );
+      window.dispatchEvent(new Event("hotel-device-changed"));
       await refresh();
       setRecovery(result.request ?? "");
       if (result.request)
@@ -151,7 +160,13 @@ export function Devices({ account }: { account: Account }) {
         </Button>
       </div>
       <p>设备身份用于端到端加密，与登录验证方式分开管理。核对时请在两台设备上逐组比对完整指纹。</p>
-      {loaded && (
+      {prompt}
+      {!keepKeys && (
+        <p>
+          本次登录使用临时设备身份和密钥，结束后清除。请在登录时选择保留设备密钥后再管理长期信任。
+        </p>
+      )}
+      {loaded && keepKeys && (
         <div className="deviceEntry">
           <h3>
             {trusted
@@ -240,7 +255,11 @@ export function Devices({ account }: { account: Account }) {
                     ))
                   )
                     return;
-                  await clearIdentity(account, current);
+                  await clearIdentity(account, current, () =>
+                    confirm("device", current.device.deviceId, () =>
+                      rpc("openCloudManage", { kind: "clearDevice", target: current.device }),
+                    ),
+                  );
                   await refresh();
                   return "已清除本机密钥。";
                 })
@@ -310,6 +329,7 @@ export function Devices({ account }: { account: Account }) {
 export function DeviceRecovery({ account }: { account: Account }) {
   const { busy, notice, run } = useTask();
   const { ask, dialog } = useDecision();
+  const { confirm, prompt } = usePersonalConfirmation();
   const [requests, list] = useState<Recovery[] | null>(null);
   const [selected, select] = useState("");
   const [suffix, setSuffix] = useState("");
@@ -324,6 +344,7 @@ export function DeviceRecovery({ account }: { account: Account }) {
   return (
     <section className="stack devicePanel">
       <h2>设备信任恢复</h2>
+      {prompt}
       <p>
         先通过独立渠道确认旅者身份和新设备指纹。恢复将撤销原有设备。遗失的密钥和未备份的历史无法恢复。
       </p>
@@ -376,13 +397,18 @@ export function DeviceRecovery({ account }: { account: Account }) {
                     )
                       return;
                     assertAccount(account);
-                    await rpc("recoverDevice", {
+                    const recovery = {
                       user: item.user,
                       request: item.request,
                       fingerprint: item.fingerprint,
                       reason: reason.trim(),
                       confirm: "RESET DEVICE TRUST",
-                    });
+                    };
+                    await confirm("recovery", item.request, () =>
+                      rpc("openCloudManage", { kind: "recovery", recovery }),
+                    );
+                    assertAccount(account);
+                    await rpc("recoverDevice", recovery);
                     await refresh();
                     return "已重置设备信任并记录审核结果。";
                   })

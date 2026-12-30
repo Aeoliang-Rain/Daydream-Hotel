@@ -1,7 +1,8 @@
 import { Button } from "@fluentui/react-components";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ManifestReview } from "./CreatorRelease";
+import { type Job, ManifestReview } from "./CreatorRelease";
 import type { Current } from "./CreatorSource";
+import { StudioComparison } from "./StudioComparison";
 import { StudioCompile } from "./StudioCompile";
 import { StudioFrame } from "./StudioFrame";
 import { StudioKits } from "./StudioKits";
@@ -11,23 +12,32 @@ import { windowsClient } from "./connection";
 import "./Studio.css";
 type LocalHandle = { getFile: () => Promise<File> };
 type Picker = () => Promise<LocalHandle[]>;
-type Local = Awaited<ReturnType<typeof validateSource>>;
+type Local = Awaited<ReturnType<typeof validateSource>> & {
+  inputSha256: string;
+  compiled?: boolean;
+};
 const readBuild = async (f: File) => {
   if (f.size > 768 * 1024) throw Error("INVALID_PACKAGE");
-  return f.text();
+  // The builder records the original input bytes, before decoding or parsing JSON.
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  return {
+    raw: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    inputSha256: await hash(bytes),
+  };
 };
 const source = async (f: File, lock?: File) => {
   if (lock && lock.size > 128 * 1024) throw Error("INVALID_PACKAGE");
-  return validateSource(await readBuild(f), await lock?.text());
+  const { raw, inputSha256 } = await readBuild(f);
+  return { ...(await validateSource(raw, await lock?.text())), inputSha256 };
 };
-export function StudioLab({ project }: { project?: Current }) {
+export function StudioLab({ project, candidate }: { project?: Current; candidate?: Job }) {
   const picker = (window as Window & { showOpenFilePicker?: Picker }).showOpenFilePicker;
   const [data, load] = useState<Local>();
   const [watch, follow] = useState<LocalHandle>();
   const [note, say] = useState("");
   const [problem, tell] = useState("");
   const epoch = useRef(0);
-  const opened = useRef("");
+  const [reading, busy] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
   useEffect(
     () => () => {
@@ -36,10 +46,11 @@ export function StudioLab({ project }: { project?: Current }) {
     [],
   );
   const update = useCallback((result: Local, locked = false) => {
-    if (result.digest !== opened.current) {
-      opened.current = result.digest;
-      load(result);
-    }
+    // Formatting can change the build input without changing the package or its test session.
+    load((prior) =>
+      prior?.digest === result.digest ? { ...result, program: prior.program } : result,
+    );
+    busy(false);
     say(
       `加载于 ${new Date().toLocaleTimeString("zh-CN", { hour12: false })} · ${locked ? "锁文件与摘要一致" : "模块摘要一致，未提供锁文件"}`,
     );
@@ -48,6 +59,7 @@ export function StudioLab({ project }: { project?: Current }) {
   async function choose(files: File[]) {
     const n = ++epoch.current;
     follow(undefined);
+    busy(false);
     const lock = files.find((f) => f.name === "dream.lock.json");
     const input = files.filter((f) => f !== lock);
     if (input.length !== 1 || !input[0]?.name.endsWith(".json")) {
@@ -55,10 +67,13 @@ export function StudioLab({ project }: { project?: Current }) {
       return;
     }
     try {
+      busy(true);
       const result = await source(input[0], lock);
       if (n === epoch.current) update(result, !!lock);
     } catch (e) {
       if (n === epoch.current) tell(explain(e));
+    } finally {
+      if (n === epoch.current) busy(false);
     }
   }
   async function link() {
@@ -74,6 +89,7 @@ export function StudioLab({ project }: { project?: Current }) {
         return;
       }
       ++epoch.current;
+      busy(true);
       follow(file);
     } catch (e) {
       if (requested === epoch.current && !(e instanceof Error && e.name === "AbortError"))
@@ -95,18 +111,18 @@ export function StudioLab({ project }: { project?: Current }) {
         if (f.name !== "dream.json") throw new DOMException("Unexpected file", "SecurityError");
         // Editors can preserve timestamps across same-size rebuilds. Read only the
         // selected, bounded output and validate exactly the bytes we fingerprint.
-        const raw = await readBuild(f);
-        if (!current()) return;
-        const stamp = await hash(new TextEncoder().encode(raw));
+        const { raw, inputSha256: stamp } = await readBuild(f);
         if (!current()) return;
         if (last !== stamp) {
+          busy(true);
           const next = await validateSource(raw);
           if (!current()) return;
-          update(next);
+          update({ ...next, inputSha256: stamp });
           last = stamp;
         }
       } catch (e) {
         if (!current()) return;
+        busy(false);
         last = "";
         if (e instanceof DOMException && ["NotAllowedError", "SecurityError"].includes(e.name)) {
           ++epoch.current;
@@ -133,10 +149,10 @@ export function StudioLab({ project }: { project?: Current }) {
       <StudioKits />
       {windowsClient && (
         <StudioCompile
-          onBuilt={(value) => {
+          onBuilt={(value, inputSha256) => {
             ++epoch.current;
             follow(undefined);
-            update(value);
+            update({ ...value, inputSha256, compiled: true });
           }}
         />
       )}
@@ -163,6 +179,7 @@ export function StudioLab({ project }: { project?: Current }) {
               if (watch) {
                 epoch.current++;
                 follow(undefined);
+                busy(false);
               } else void link();
             }}
           >
@@ -175,7 +192,7 @@ export function StudioLab({ project }: { project?: Current }) {
               epoch.current++;
               follow(undefined);
               load(undefined);
-              opened.current = "";
+              busy(false);
               tell("");
               say("");
             }}
@@ -186,6 +203,8 @@ export function StudioLab({ project }: { project?: Current }) {
       </div>
       <small>
         用 <code>daydream build .</code> 生成 dream.json 与 dream.lock.json。
+        预览只使用当前包与独立测试数据，不连接正式酒店或外部付费服务。 可在 Codex 或熟悉的 IDE
+        中使用现有标注工具定位界面。
         {picker
           ? "跟随后会每 1.5 秒检查 dream.json，包内容变更将重新验证并重置测试数据。"
           : "重新构建后请重新选择文件。"}
@@ -200,6 +219,14 @@ export function StudioLab({ project }: { project?: Current }) {
       )}
       {data && (
         <>
+          {project && !problem && !reading && (
+            <StudioComparison
+              key={JSON.stringify([project.id, data.inputSha256, data.digest, !!data.compiled])}
+              project={project}
+              local={data}
+              job={candidate}
+            />
+          )}
           <details>
             <summary>{data.program.version} · 核对依赖与声明</summary>
             <code>包摘要 {data.digest}</code>

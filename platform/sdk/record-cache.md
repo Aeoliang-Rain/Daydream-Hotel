@@ -1,14 +1,39 @@
 # 旅者端云数据缓存
 
-协议 5 的 Windows 与 Android 旅者客户端可为已下载的梦境保留普通云数据库中的个人键值。管理员须允许离线使用，梦境在清单中声明 verified 或 unlimited，旅者选择保留登录、保留本地数据并下载梦境。独立 Web 部署不在远端后端代存设备离线副本，调用返回 UNSUPPORTED_HOST。
+Windows、Android 和采用浏览器内本地后端的旅者 Web 可缓存已下载梦境的普通云端键值。酒店须允许离线使用，梦境在清单中声明 `verified` 或 `unlimited`，旅者选择保留登录、保留本地数据并下载梦境。兼容性 Web 的本地后端运行在站点服务器，不代存设备离线副本，调用返回 `UNSUPPORTED_HOST`。两种 Web 都可部署为酒店自带或独立站点。
+
+## 读取主题色
+
+梦境前端声明对本地模块 `bridge` 的依赖。它只发送查看或清理主题色的意图，在 `receive` 中按意图名接收展示结果。
 
 ```ts
-import { recordCache } from "@daydream/sdk/guest";
+import { intent } from "@daydream/sdk/guest";
 
 export function interact(id: string) {
-  if (id === "theme") return { call: recordCache.get("prefs", "accent") };
-  if (id === "clear") return { call: recordCache.clear("prefs") };
+  if (id === "theme") return { call: intent("theme.load") };
+  if (id === "clear") return { call: intent("theme.clear") };
   return {};
+}
+```
+
+在 `local/bridge.policy.json` 中固定库名、键名和操作。酒店本地后端执行这份规则后验证业务请求。`recordCache.get` 和 `recordCache.clear` 构造的是服务请求，不能从前端直接发出。分层声明见[业务模块接入](business.md)。
+
+```json
+{
+  "routes": [
+    {
+      "intent": "theme.load",
+      "operation": "records.request",
+      "input": { "resource": "prefs", "operation": { "kind": "cacheGet", "key": "accent" } },
+      "display": ["value", "revision", "cache"]
+    },
+    {
+      "intent": "theme.clear",
+      "operation": "records.request",
+      "input": { "resource": "prefs", "operation": { "kind": "cacheClear" } },
+      "display": ["cleared"]
+    }
+  ]
 }
 ```
 

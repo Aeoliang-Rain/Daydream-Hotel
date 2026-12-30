@@ -14,7 +14,6 @@ const EXPIRED: Fault = Fault(410, "PRIVACY_EXPIRED");
 const SESSION: Fault = Fault(403, "PRIVACY_LOGIN_REQUIRED");
 pub(crate) const ATTEST: &str = "x-hotel-interaction";
 pub(crate) const GUARD: &str = "x-hotel-privacy";
-pub(crate) const APPROVAL: &str = "x-hotel-approval";
 pub(crate) const PROMPT: &str = "x-hotel-prompt";
 pub(crate) const PRIVATE: &str = "x-hotel-privacy-signature";
 
@@ -49,14 +48,33 @@ fn text<'a>(v: &'a Value, k: &str) -> Res<&'a str> {
 fn fingerprint(v: &Value) -> String {
     digest(v.to_string().as_bytes())
 }
+// The verified business ticket supplies issuingModule. Internal tools without
+// a ticket are unambiguous only when the signed package has a single backend.
+fn issuing_local<'a>(m: &'a Value, data: &Value) -> Res<(&'a str, &'a str)> {
+    let mut candidates = m["layers"].as_object().ok_or(BAD)?.iter()
+        .filter(|(_, layer)| layer["role"] == "local");
+    let (id, layer) = if let Some(issuer) = data.get("issuingModule") {
+        let issuer = issuer.as_str().ok_or(DENIED)?;
+        candidates.find(|(id, _)| id.as_str() == issuer).ok_or(DENIED)?
+    } else {
+        let only = candidates.next().ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?;
+        if candidates.next().is_some() {
+            return Err(DENIED);
+        }
+        only
+    };
+    Ok((id.as_str(), text(layer, "sha256")?))
+}
+
 fn permanent_trust(
-    web: bool,
+    backend: &str,
     origin: &str,
     client: &str,
+    issuer: &str,
     local_digest: &str,
     reader: &str,
 ) -> String {
-    fingerprint(&json!([web, origin, client, local_digest, reader]))
+    fingerprint(&json!([backend, origin, client, issuer, local_digest, reader]))
 }
 
 struct Session<'a> {
@@ -69,6 +87,28 @@ struct Session<'a> {
     expires: i64,
     revision: i64,
 }
+// Ciphertext is scoped to a single private owner resource. Password-wrapped
+// storage and ordinary snapshots have separate data and consent paths.
+fn supports_cache(db: &Value) -> bool {
+    db["location"] == "cloud"
+        && db["access"] == "owner"
+        && db["classification"] == "private"
+        && db["encrypted"] == false
+        && db["encryption"] != "server_password_wrapped"
+        && (db["kind"] == "folder"
+            || (db["kind"] == "database" && db["schema"].is_object()))
+}
+
+fn table_paused(reason: &Fault) -> bool {
+    matches!(reason, Fault(403, "TABLE_MODE_DISABLED" | "RECORD_DENIED"))
+}
+
+fn cache_session(sess: &Session<'_>, auth: &Value) -> bool {
+    // The client proxy sets this marker after checking the browser backend.
+    // It must never be taken from the untrusted operation or its data.
+    !sess.web || (auth["fromClientProxy"] == true && auth["browserBackend"] == true)
+}
+
 async fn session<'a>(t: &Transaction<'_>, instance: Uuid, auth: &'a Value) -> Res<Session<'a>> {
     session_for_product(t, instance, "traveler", auth).await
 }
@@ -100,7 +140,9 @@ async fn session_for_product<'a>(
         || expires > issued + 3600
         || !matches!(
             (mode, transport, web),
-            ("external", "direct", _) | ("internal", "direct" | "tunnel", false)
+            ("external", "direct", _)
+                | ("internal", "direct", true)
+                | ("internal", "tunnel", false)
         )
         || !origin.starts_with("https://")
         || crate::web_url(origin)?.origin().ascii_serialization() != origin
@@ -200,21 +242,27 @@ pub(crate) async fn end(
     master_key: Option<&[u8; 32]>,
 ) -> Res<Value> {
     if let Some(op) = auth["privacySession"]["operation"].as_str() {
-        t.execute(
-            "UPDATE cloud_login SET ended=true WHERE actor=$1 AND operation=$2",
+        let ended = t.execute(
+            "UPDATE cloud_login SET ended=true WHERE actor=$1 AND operation=$2 AND NOT ended",
             &[&uid, &op],
         )
         .await?;
+        if ended == 0 {
+            return Ok(json!({"closed":true}));
+        }
         t.execute(
             "DELETE FROM cloud_run WHERE actor=$1 AND operation=$2",
             &[&uid, &op],
         )
         .await?;
+        t.execute("DELETE FROM connector_consent WHERE actor=$1 AND operation=$2", &[&uid,&op]).await?;
+        t.execute("DELETE FROM cloud_manage_prompt WHERE actor=$1 AND operation=$2", &[&uid,&op]).await?;
         rotate_all_sync_keys(t, master_key, uid, None).await?;
     }
     Ok(json!({"closed":true}))
 }
 
+pub(crate) mod confirmation;
 mod ordinary;
 pub(crate) mod reviews;
 pub(crate) async fn publish(
@@ -261,6 +309,12 @@ pub(crate) async fn publish(
                 .await?;
                 t.execute("DELETE FROM cloud_prompt WHERE object_id=$1", &[&object])
                     .await?;
+                t.execute(
+                    "UPDATE sync_object_key SET revoked_at=clock_timestamp()
+                     WHERE object_id=$1 AND revoked_at IS NULL",
+                    &[&object],
+                )
+                .await?;
                 records::advance_private(
                     t,
                     app,
@@ -505,15 +559,18 @@ pub(crate) async fn open_manage(
 pub(crate) async fn check_manage(
     t: &Transaction<'_>,
     uid: Uuid,
-    data: &Value,
+    auth: &Value,
 ) -> Res<Value> {
-    let prompt = id(data, "prompt")?;
+    let prompt = id(&auth["data"], "prompt")?;
+    let op = auth["privacySession"]["operation"].as_str().ok_or(SESSION)?;
     let row = t
         .query_opt(
             "SELECT action_taken, expires>clock_timestamp(), extract(epoch from expires)::bigint
              FROM cloud_manage_prompt
-             WHERE id=$1 AND actor=$2",
-            &[&prompt, &uid],
+             WHERE id=$1 AND actor=$2 AND operation=$3
+               AND EXISTS(SELECT 1 FROM cloud_login WHERE actor=$2 AND operation=$3
+                          AND bound=$4 AND NOT ended AND expires>clock_timestamp())",
+            &[&prompt, &uid, &op, &fingerprint(&auth["privacySession"])],
         )
         .await?;
     let Some(row) = row else {
@@ -624,18 +681,13 @@ pub(crate) async fn run(
     } else {
         (String::new(), None)
     };
-    let local_layer = m["layers"]
-        .as_object()
-        .and_then(|o| o.iter().find(|(_, l)| l["role"] == "local"));
-    let local_digest = local_layer
-        .and_then(|(_, l)| l["sha256"].as_str())
-        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?;
+    let (issuer, local_digest) = issuing_local(m, data)?;
     let login_allowed = interactive.is_some() && login_allowed && auth["visit"] == session;
     if cmd == "startPrivacyRun" {
         let source = if tool_label.is_some() {
             if let Some(existing)=t.query_opt("SELECT id FROM cloud_run WHERE actor=$1 AND dream=$2
-              AND operation=$3 AND reader=$4 AND package=$5 AND epoch=$6 AND expires>clock_timestamp() FOR UPDATE",
-              &[&uid,&app,&session,&reader,&package,&epoch]).await? {
+              AND operation=$3 AND reader=$4 AND package=$5 AND epoch=$6 AND issuer=$7 AND expires>clock_timestamp() FOR UPDATE",
+              &[&uid,&app,&session,&reader,&package,&epoch,&issuer]).await? {
                 return Ok(json!({"run":existing.get::<_,Uuid>(0)}));
             }
             if t.query_one(
@@ -653,14 +705,18 @@ pub(crate) async fn run(
         } else {
             text(data, "source")?
         };
-        if reader.is_empty() && m["layers"][source]["role"] != "frontend" {
+        if reader.is_empty()
+            && (m["layers"][source]["role"] != "frontend"
+                || m["layers"][source]["requires"][issuer].is_null()
+                || m["layers"][source]["requires"][issuer] != m["layers"][issuer]["interface"])
+        {
             return Err(DENIED);
         }
-        t.execute("DELETE FROM cloud_run WHERE expires<=clock_timestamp() OR (actor=$1 AND dream=$2 AND operation=$3 AND reader=$4)",&[&uid,&app,&session,&reader]).await?;
+        t.execute("DELETE FROM cloud_run WHERE expires<=clock_timestamp() OR (actor=$1 AND dream=$2 AND operation=$3 AND reader=$4 AND issuer=$5)",&[&uid,&app,&session,&reader,&issuer]).await?;
         let run: Uuid = t
             .query_opt(
-                "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires,reader)
-             SELECT $1,$2,$3,$4,$5,$6,to_timestamp($7::bigint::double precision),$8
+                "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires,reader,issuer)
+             SELECT $1,$2,$3,$4,$5,$6,to_timestamp($7::bigint::double precision),$8,$9
              WHERE EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND account=$1) RETURNING id",
                 &[
                     &uid,
@@ -671,6 +727,7 @@ pub(crate) async fn run(
                     &epoch,
                     &expires,
                     &reader,
+                    &issuer,
                 ],
             )
             .await?
@@ -682,8 +739,8 @@ pub(crate) async fn run(
         return Ok(json!({"run":run}));
     }
     let run = id(data, "run")?;
-    let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND reader=$7 AND expires>clock_timestamp() FOR UPDATE",
-        &[&run,&uid,&app,&package,&session,&epoch,&reader]).await?.ok_or(CHANGED)?.get(0);
+    let source:String=t.query_opt("SELECT source FROM cloud_run WHERE id=$1 AND actor=$2 AND dream=$3 AND package=$4 AND operation=$5 AND epoch=$6 AND reader=$7 AND issuer=$8 AND expires>clock_timestamp() FOR UPDATE",
+        &[&run,&uid,&app,&package,&session,&epoch,&reader,&issuer]).await?.ok_or(CHANGED)?.get(0);
     if cmd == "endPrivacyRun" {
         let run_objects: Vec<Uuid> = t
             .query(
@@ -739,7 +796,28 @@ pub(crate) async fn run(
     let op = &data["operation"];
     let encrypted = db["encrypted"] == true;
     let is_file_share = !encrypted && is_folder && op["command"] == "fileShare";
-    let (read, cap) = if encrypted {
+    let cache_read = op["kind"] == "authorizeCacheRead";
+    let supports_sync = supports_cache(db)
+        && tool_label.is_none()
+        && interactive.as_ref().is_some_and(|s| cache_session(s, auth));
+    let (read, cap) = if cache_read {
+        if !supports_sync || op != &json!({"kind":"authorizeCacheRead"}) {
+            return Err(DENIED);
+        }
+        sync_key.ok_or(Fault(409, "SYNC_KEY_UNAVAILABLE"))?;
+        if is_folder {
+            t.query_opt(
+                "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2
+                 AND cap='open' FOR SHARE",
+                &[&uid, &app],
+            )
+            .await?
+            .ok_or(DENIED)?;
+            (true, "fileRead")
+        } else {
+            (true, "read")
+        }
+    } else if encrypted {
         crate::vault::access(is_folder, text(op, "command")?)?
     } else if is_folder {
         match op["command"].as_str() {
@@ -777,7 +855,23 @@ pub(crate) async fn run(
         if is_folder || encrypted || is_paired_tool {
             return Err(DENIED);
         }
-        Some(crate::functions::own::prepare(t,scope,m,&source,data).await?)
+        Some(crate::functions::own::prepare(t,scope,m,&source,data,auth).await?)
+    } else {
+        None
+    };
+    // A database key unlocks every cached collection. Check that scope on
+    // each request (including the return from a prompt) under the policy
+    // lock. A direct read may still use the other tables while sync pauses.
+    let mut sync_paused = None;
+    let snapshot = if supports_sync && !is_folder && read && own.is_none() {
+        match records::sync::Snapshot::check(t, (uid, app, epoch), m, data).await {
+            Ok(checked) => Some(checked),
+            Err(reason) if !cache_read && table_paused(&reason) => {
+                sync_paused = Some(reason.1);
+                None
+            }
+            Err(reason) => return Err(reason),
+        }
     } else {
         None
     };
@@ -793,7 +887,14 @@ pub(crate) async fn run(
         } else {
             &m["layers"][&source]
         };
-        let trust = permanent_trust(sess.web, sess.origin, sess.client, local_digest, &reader);
+        let backend = if !sess.web {
+            "native"
+        } else if cache_session(sess, auth) {
+            "browser"
+        } else {
+            "remote"
+        };
+        let trust = permanent_trust(backend, sess.origin, sess.client, issuer, local_digest, &reader);
         let revision = db["privacy"]["revision"].as_i64().ok_or(BAD)?;
         let permanent = if is_file_share {
             None
@@ -806,19 +907,19 @@ pub(crate) async fn run(
             .map(|r| {
                 (
                     r.get::<_, String>(0),
-                    r.get::<_, Option<String>>(1),
-                    r.get::<_, Option<String>>(2),
+                    r.get::<_, String>(1),
+                    r.get::<_, String>(2),
                 )
             })
         };
         let upgraded = permanent.as_ref().is_some_and(|(_, saved_pkg, saved_local)| {
-            saved_pkg.as_deref() != Some(package) || saved_local.as_deref() != Some(local_digest)
+            saved_pkg != package || saved_local != local_digest
         });
         let permanent_matches = !is_file_share
             && permanent.as_ref().is_some_and(|(saved_trust, saved_pkg, saved_local)| {
                 saved_trust == &trust
-                    && saved_pkg.as_deref() == Some(package)
-                    && saved_local.as_deref() == Some(local_digest)
+                    && saved_pkg == package
+                    && saved_local == local_digest
             });
         let run_remembered = !is_file_share
             && !permanent_matches
@@ -888,13 +989,19 @@ pub(crate) async fn run(
                     .query_one("SELECT title FROM dream WHERE id=$1", &[&app])
                     .await?
                     .get(0);
-                let sec = crate::program::resource_security(db);
+                let mut sec = crate::program::resource_security(db);
+                if own.is_some() {
+                    sec["cloudFunctionReadable"] = json!(true);
+                }
                 let mut display = json!({"title":title,"label":db["label"],"kind":db["kind"],"purpose":db["privacy"]["purpose"],"contents":db["privacy"]["contents"],
-                   "client":format!("{} · {}",if sess.web{"酒店 Web 客户端后端"}else{"酒店原生客户端后端"},sess.client),
-                   "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"localDigest":local_digest,
+                   "client":format!("{} · {}",if !sess.web{"酒店原生本地后端"}else if cache_session(sess,auth){"浏览器内的酒店本地后端"}else{"兼容性 Web 的服务器端本地后端"},sess.client),
+                   "frontend":frontend["label"].as_str().unwrap_or(&source),"source":source,"sha256":frontend["sha256"],"issuingModule":issuer,"localDigest":local_digest,
                    "upgraded":upgraded,"trustChanged":permanent.is_some(),
                    "encryption":sec["encryption"],"cloudFunctionReadable":sec["cloudFunctionReadable"],"backupDecryptable":sec["backupDecryptable"],
                    "other":source!=m["defaultFrontend"],"clientVerified":false});
+                if cache_read {
+                    display["operation"] = json!("authorizeCacheRead");
+                }
                 if is_file_share {
                     let file_id = id(op, "id")?;
                     let file_name: Option<String> = t
@@ -914,6 +1021,7 @@ pub(crate) async fn run(
                     display["onlyOnce"] = json!(true);
                 }
                 if let Some(action) = &own {
+                    display["operation"] = json!("readOwn");
                     display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
                 }
                 let row=t.query_one("INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision)
@@ -963,7 +1071,19 @@ pub(crate) async fn run(
         return Ok(Value::Null);
     }
     let mut inner_fetch: Option<files::FetchPlan> = None;
-    let result = if encrypted {
+    // Direct reads are charged by records::authorized. An explicit cache
+    // authorization has no business query, so charge it here after consent.
+    let attach_record_key = snapshot.is_some()
+        && matches!(
+            op["kind"].as_str(),
+            Some("kvGet" | "kvList" | "list" | "count" | "query" | "subscribe" | "poll")
+        );
+    let result = if cache_read {
+        if !is_folder {
+            snapshot.ok_or(DENIED)?.authorize(t).await?;
+        }
+        json!({"authorized":true})
+    } else if encrypted {
         crate::vault::run(
             t,
             disk,
@@ -971,6 +1091,8 @@ pub(crate) async fn run(
             object,
             db,
             op,
+            files::login(auth),
+            package,
             file_stage,
             &mut inner_fetch,
         )
@@ -1017,16 +1139,18 @@ pub(crate) async fn run(
     };
     let sync_key_meta = if read
         && !is_file_share
-        && db["classification"] == "private"
-        && !is_paired_tool
-        && sync_mode != "once"
-        && interactive.as_ref().is_some_and(|s| !s.web)
+        && supports_sync
+        && (cache_read || (sync_mode != "once" && attach_record_key))
         && let Some(master_key) = sync_key
     {
         let sk = crate::mls::active_sync_key(t, master_key, uid, object).await?;
         Some(json!({
             "objectId": object.to_string(),
+            "issuingModule": issuer,
             "localDigest": local_digest,
+            "digest": package,
+            "epoch": epoch,
+            "expires": expires,
             "mode": sync_mode,
             "version": sk.key_version,
             "keyB64": STANDARD.encode(sk.as_bytes()),
@@ -1051,6 +1175,11 @@ pub(crate) async fn run(
     if let Some(sk) = sync_key_meta {
         out["syncKey"] = sk;
     }
+    if let Some(reason) = sync_paused {
+        out["discardSyncKey"] = json!(true);
+        out["objectId"] = json!(object);
+        out["syncPaused"] = json!(reason);
+    }
     Ok(out)
 }
 
@@ -1061,8 +1190,10 @@ pub(crate) struct SyncPullPlan {
     uid: Uuid,
     app: Uuid,
     epoch: i64,
-    local_digest: String,
+    digest: String,
+    local_digests: Vec<String>,
     objects: Vec<SyncObjectPlan>,
+    paused: Vec<Value>,
     next_cursor: Option<String>,
 }
 
@@ -1086,14 +1217,18 @@ struct PendingSyncFile {
     chunks: Vec<(String, String)>,
 }
 
-fn parse_sync_cursor(raw: Option<&str>) -> Res<Option<(usize, Uuid)>> {
-    let Some(s) = raw.filter(|s| !s.is_empty()) else {
+fn parse_sync_cursor(raw: Option<&str>, revision: i64) -> Res<Option<(usize, Uuid)>> {
+    let Some(s) = raw else {
         return Ok(None);
     };
+    let (policy, s) = s.split_once(':').ok_or(BAD)?;
+    if policy != revision.to_string() {
+        return Err(CHANGED);
+    }
     let (idx, id_str) = s.split_once(':').ok_or(BAD)?;
     let res_idx: usize = idx.parse().map_err(|_| BAD)?;
     let last_id = Uuid::parse_str(id_str).map_err(|_| BAD)?;
-    if last_id.to_string() != id_str {
+    if last_id.to_string() != id_str || res_idx.to_string() != idx {
         return Err(BAD);
     }
     Ok(Some((res_idx, last_id)))
@@ -1143,6 +1278,7 @@ pub(crate) async fn sync_pull_prepare(
     // read access. Require the same live traveler session as an interactive run.
     let live = session(t, instance, auth).await?;
     if auth["visit"] != live.operation
+        || !cache_session(&live, auth)
         || auth["ordinaryRestore"] == true
         || data.get("pairedReader").is_some()
         || data.get("delegation").is_some()
@@ -1158,17 +1294,49 @@ pub(crate) async fn sync_pull_prepare(
     .ok_or(SESSION)?;
     let package = text(data, "digest")?;
     let master_key = sync_key.ok_or(Fault(409, "SYNC_KEY_UNAVAILABLE"))?;
-    let local_digest = m["layers"]
-        .as_object()
-        .and_then(|o| o.iter().find(|(_, l)| l["role"] == "local"))
-        .and_then(|(_, l)| l["sha256"].as_str())
-        .ok_or(Fault(400, "LOCAL_BACKEND_REQUIRED"))?
-        .to_owned();
-    let filter_resource = data.get("resource").and_then(Value::as_str);
-    let cursor = parse_sync_cursor(data.get("cursor").and_then(Value::as_str))?;
+    if data.get("issuingModule").is_some() {
+        issuing_local(m, data)?;
+    }
+    // Background synchronization has no business issuer. Store ciphertext
+    // with the set of signed code digests. Only an exact issuer's separate
+    // approved grant and live ticket can open it.
+    let mut local_digests = m["layers"].as_object().ok_or(BAD)?.values()
+        .filter(|layer| layer["role"] == "local")
+        .map(|layer| text(layer, "sha256").map(str::to_owned))
+        .collect::<Res<Vec<_>>>()?;
+    local_digests.sort_unstable();
+    local_digests.dedup();
+    if local_digests.is_empty() {
+        return Err(Fault(400, "LOCAL_BACKEND_REQUIRED"));
+    }
+    let filter_resource = data.get("resource").map(|_| text(data, "resource")).transpose()?;
     let resources = m["resources"].as_array().ok_or(BAD)?;
+    if data.get("sql").is_some() {
+        return Err(BAD);
+    }
+    // A full pull may already have staged an earlier database when its
+    // cursor points at a different object. Restart that batch if the table
+    // policy changed. A scoped pull always rechecks its one object below.
+    let revision = if filter_resource.is_none()
+        && resources.iter().any(|r| supports_cache(r) && r["kind"] == "database")
+    {
+        records::sync::policy_revision(t).await?
+    } else {
+        0
+    };
+    let cursor = parse_sync_cursor(
+        data.get("cursor").map(|_| text(data, "cursor")).transpose()?,
+        revision,
+    )?;
+    if let Some((index, _)) = cursor {
+        let target = resources.get(index).filter(|r| supports_cache(r)).ok_or(CHANGED)?;
+        if filter_resource.is_some_and(|requested| target["id"] != requested) {
+            return Err(CHANGED);
+        }
+    }
 
     let mut objects = Vec::new();
+    let mut paused = Vec::new();
     let mut used_bytes = 0usize;
     let mut emitted_items = 0usize;
     let mut next_cursor = None;
@@ -1179,12 +1347,7 @@ pub(crate) async fn sync_pull_prepare(
         {
             continue;
         }
-        if db["location"] != "cloud"
-            || db["access"] != "owner"
-            || db["classification"] != "private"
-            || db["encrypted"] == true
-            || db["encryption"] == "server_password_wrapped"
-        {
+        if !supports_cache(db) {
             continue;
         }
         let Some(res_id) = db["id"].as_str() else {
@@ -1206,7 +1369,7 @@ pub(crate) async fn sync_pull_prepare(
         let granted = if kind == "folder" {
             t.query_opt(
                 "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2
-                         AND cap='fileRead' FOR SHARE",
+                         AND cap='open' FOR SHARE",
                 &[&uid, &app],
             )
             .await?
@@ -1219,7 +1382,7 @@ pub(crate) async fn sync_pull_prepare(
             .await?
         };
         if granted.is_none() {
-            if filter_resource.is_some() {
+            if filter_resource.is_some() || cursor.is_some_and(|(index, _)| index == res_idx) {
                 return Err(DENIED);
             }
             continue;
@@ -1227,36 +1390,30 @@ pub(crate) async fn sync_pull_prepare(
 
         let Some(obj_row) = t
             .query_opt(
-                "SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3",
+                "SELECT object_id FROM cloud_object WHERE dream=$1 AND resource=$2 AND declaration=$3 FOR SHARE",
                 &[&app, &res_id, &db["privacy"]],
             )
             .await?
         else {
-            continue;
+            return Err(CHANGED);
         };
         let object_id: Uuid = obj_row.get(0);
-        let sk = crate::mls::active_sync_key(t, master_key, uid, object_id).await?;
         let after_id = cursor
             .filter(|(idx, _)| *idx == res_idx)
             .map(|(_, id)| id);
 
         if kind == "database" {
-            let rows = t
-                .query(
-                    "SELECT m.id, m.collection, m.alias, j.change_id, b.payload
-                     FROM managed_item m
-                     JOIN LATERAL (
-                         SELECT change_id, digest FROM journal
-                         WHERE traveler_id=$1 AND dream_id=$2 AND k=m.ledger
-                         ORDER BY change_id DESC LIMIT 1
-                     ) j ON true
-                     JOIN record_blob b ON b.digest=j.digest
-                     WHERE m.dream=$2 AND m.resource=$3 AND m.owner=$1
-                       AND ($4::uuid IS NULL OR m.id > $4)
-                     ORDER BY m.id LIMIT 129",
-                    &[&uid, &app, &res_id, &after_id],
-                )
-                .await?;
+            let target = json!({"resource":res_id,"epoch":epoch,"digest":package});
+            let checked = match records::sync::Snapshot::check(t, (uid, app, epoch), m, &target).await {
+                Ok(checked) => checked,
+                Err(reason) if filter_resource.is_none() && after_id.is_none() && table_paused(&reason) => {
+                    paused.push(json!({"resource":res_id,"objectId":object_id,"error":reason.1}));
+                    continue;
+                }
+                Err(reason) => return Err(reason),
+            };
+            let rows = checked.page(t, after_id).await?;
+            let sk = crate::mls::active_sync_key(t, master_key, uid, object_id).await?;
             let mut packets = Vec::new();
             let mut last_emitted = after_id;
             let mut truncated = false;
@@ -1265,7 +1422,7 @@ pub(crate) async fn sync_pull_prepare(
                 let collection: String = r.get(1);
                 let alias: Option<String> = r.get(2);
                 let change_id: i64 = r.get(3);
-                let payload: Vec<u8> = r.get(4);
+                let payload = r.get::<_, Option<Vec<u8>>>(4).ok_or(Fault(503, "BLOB_CORRUPT"))?;
                 let item_id = if collection.is_empty() {
                     alias.clone().unwrap_or_else(|| item_uuid.to_string())
                 } else {
@@ -1278,14 +1435,14 @@ pub(crate) async fn sync_pull_prepare(
                     &payload,
                 )?;
                 if clear.len() > 768 * 1024 {
-                    continue;
+                    return Err(Fault(413, "SYNC_ITEM_LIMIT"));
                 }
                 let est_bytes = clear.len().div_ceil(3) * 4 + 384;
                 if emitted_items > 0 && used_bytes + est_bytes > SYNC_PULL_BUDGET {
                     truncated = true;
                     break;
                 }
-                if packets.len() >= 128 {
+                if packets.len() >= records::sync::PAGE_SIZE {
                     truncated = true;
                     break;
                 }
@@ -1319,16 +1476,18 @@ pub(crate) async fn sync_pull_prepare(
             });
             if truncated {
                 let cur_id = last_emitted.unwrap_or_else(Uuid::nil);
-                next_cursor = Some(format!("{res_idx}:{cur_id}"));
+                next_cursor = Some(format!("{revision}:{res_idx}:{cur_id}"));
                 break;
             }
         } else {
+            let sk = crate::mls::active_sync_key(t, master_key, uid, object_id).await?;
             let files = t
                 .query(
                     "SELECT a.id, a.name, a.kind, a.bytes, a.expected, a.epoch
                      FROM visible_attachment a
                      JOIN cloud_folder f ON f.file_id=a.id
                      WHERE a.traveler_id=$1 AND a.dream_id=$2 AND f.object_id=$3
+                       AND NOT EXISTS(SELECT 1 FROM secure_media WHERE file_id=a.id)
                        AND ($4::uuid IS NULL OR a.id > $4)
                      ORDER BY a.id LIMIT 65",
                     &[&uid, &app, &object_id, &after_id],
@@ -1345,7 +1504,7 @@ pub(crate) async fn sync_pull_prepare(
                 let expected: String = f.get(4);
                 let file_epoch: i64 = f.get(5);
                 if bytes_len <= 0 || bytes_len > 512 * 1024 {
-                    continue;
+                    return Err(Fault(413, "SYNC_ITEM_LIMIT"));
                 }
                 let blen = bytes_len as usize;
                 // Double base64 expansion: file bytes -> dataB64 -> sealed ciphertextB64.
@@ -1407,19 +1566,24 @@ pub(crate) async fn sync_pull_prepare(
             });
             if truncated {
                 let cur_id = last_emitted.unwrap_or_else(Uuid::nil);
-                next_cursor = Some(format!("{res_idx}:{cur_id}"));
+                next_cursor = Some(format!("{revision}:{res_idx}:{cur_id}"));
                 break;
             }
         }
     }
 
+    if filter_resource.is_some() && objects.is_empty() {
+        return Err(DENIED);
+    }
     Ok(SyncPullPlan {
         instance,
         uid,
         app,
         epoch,
-        local_digest,
+        digest: package.to_owned(),
+        local_digests,
         objects,
+        paused,
         next_cursor,
     })
 }
@@ -1449,6 +1613,9 @@ pub(crate) async fn sync_pull_finish(plan: SyncPullPlan, disk: &Volume) -> Res<V
                         let mut content = Vec::with_capacity(f.bytes_len);
                         for (h, k) in &f.chunks {
                             content.extend_from_slice(&disk.read(k, h).await?);
+                        }
+                        if content.len() != f.bytes_len {
+                            return Err(Fault(409, "SYNC_PULL_INCOMPLETE"));
                         }
                         let clear = serde_json::to_vec(&json!({
                             "kind": "file",
@@ -1493,14 +1660,16 @@ pub(crate) async fn sync_pull_finish(plan: SyncPullPlan, disk: &Volume) -> Res<V
             "resource": obj.resource,
             "kind": obj.kind,
             "keyVersion": obj.key_version,
-            "localDigest": plan.local_digest,
+            "localDigests": plan.local_digests,
             "items": packets,
         }));
     }
     Ok(json!({
         "epoch": plan.epoch,
+        "digest": plan.digest,
         "dream": plan.app,
         "objects": out_objects,
+        "paused": plan.paused,
         "nextCursor": plan.next_cursor,
     }))
 }
@@ -1541,6 +1710,18 @@ pub(crate) async fn gateway(
         let mode: String = row.get(3);
         let transport: String = row.get(4);
         let mut display: Value = row.get(5);
+        if display.get("confirmation").is_some() {
+            if payload["action"] == "manage_show" {
+                return Ok(json!({
+                    "kind":"manage","product":product,"operation":operation,
+                    "mode":mode,"transport":transport,"display":display,
+                }));
+            }
+            if payload["operation"] != operation {
+                return Err(DENIED);
+            }
+            return confirmation::apply(t, actor, prompt, &display, payload).await;
+        }
         if payload["action"] == "manage_show" {
             if let Some(st) = visits.status(&operation, actor, &product) {
                 if let Some(p) = st.get("preset") {
@@ -1570,9 +1751,12 @@ pub(crate) async fn gateway(
         let taken = match op {
             "cancel" => json!({"cancelled": true}),
             "revoke_login" => {
-                let scope = text(payload, "scope")?;
+                let scope = match text(payload, "scope")? {
+                    "cloudPrivacy" => "cloudPrivacyRead",
+                    scope => scope,
+                };
                 match scope {
-                    "all" | "cloudPrivacy" => {
+                    "all" => {
                         visits.revoke_all(&operation, actor, &product);
                         rotate_all_sync_keys(t, sync_key, actor, None).await?;
                         let detail = json!({"id": prompt, "scope": scope, "product": product});
@@ -1706,43 +1890,65 @@ mod tests {
 
     #[test]
     fn permanent_trust_is_invariant_across_frontends_but_binds_local_backend_client_and_reader() {
-        let a = permanent_trust(false, "https://id.example.test", "native", "local_v1", "");
-        let b = permanent_trust(false, "https://id.example.test", "native", "local_v1", "");
+        let a = permanent_trust("native", "https://id.example.test", "native", "bridge", "local_v1", "");
+        let b = permanent_trust("native", "https://id.example.test", "native", "bridge", "local_v1", "");
         assert_eq!(a, b);
+        assert_ne!(a, permanent_trust("native", "https://id.example.test", "native", "another", "local_v1", ""));
+        assert_ne!(
+            permanent_trust("browser", "https://id.example.test", "web", "bridge", "local_v1", ""),
+            permanent_trust("remote", "https://id.example.test", "web", "bridge", "local_v1", ""),
+        );
         // Changing local backend digest invalidates trust.
         assert_ne!(
             a,
-            permanent_trust(false, "https://id.example.test", "native", "local_v2", "")
+            permanent_trust("native", "https://id.example.test", "native", "bridge", "local_v2", "")
         );
         // Changing client, origin, web mode, or paired automation reader invalidates trust.
         assert_ne!(
             a,
-            permanent_trust(false, "https://id.example.test", "other-client", "local_v1", "")
+            permanent_trust("native", "https://id.example.test", "other-client", "bridge", "local_v1", "")
         );
         assert_ne!(
             a,
-            permanent_trust(true, "https://id.example.test", "native", "local_v1", "")
+            permanent_trust("browser", "https://id.example.test", "native", "bridge", "local_v1", "")
         );
         assert_ne!(
             a,
-            permanent_trust(false, "https://other.example.test", "native", "local_v1", "")
+            permanent_trust("native", "https://other.example.test", "native", "bridge", "local_v1", "")
         );
         assert_ne!(
             a,
-            permanent_trust(false, "https://id.example.test", "native", "local_v1", "tool-fp")
+            permanent_trust("native", "https://id.example.test", "native", "bridge", "local_v1", "tool-fp")
         );
+    }
+
+    #[test]
+    fn business_issuer_is_never_inferred_from_layer_order() {
+        let package = json!({"layers":{
+            "a":{"role":"local","sha256":"a-digest"},
+            "b":{"role":"local","sha256":"b-digest"},
+            "main":{"role":"frontend","sha256":"frontend-digest"}
+        }});
+        for fields in [json!({}), json!({"issuingModule":"main"}), json!({"issuingModule":"absent"})] {
+            assert!(issuing_local(&package, &fields).is_err());
+        }
+        assert_eq!(issuing_local(&package, &json!({"issuingModule":"b"})).ok(), Some(("b", "b-digest")));
     }
 
     #[test]
     fn sync_pull_cursor_and_raw_record_encoding_work_without_dom_parse() {
         let id = Uuid::new_v4();
-        assert_eq!(parse_sync_cursor(None).unwrap(), None);
+        assert_eq!(parse_sync_cursor(None, 7).unwrap(), None);
         assert_eq!(
-            parse_sync_cursor(Some(&format!("2:{id}"))).unwrap(),
+            parse_sync_cursor(Some(&format!("7:2:{id}")), 7).unwrap(),
             Some((2, id))
         );
-        assert!(parse_sync_cursor(Some("bad")).is_err());
-        assert!(parse_sync_cursor(Some(&format!("0:{}", id.to_string().to_uppercase()))).is_err());
+        assert!(matches!(
+            parse_sync_cursor(Some(&format!("7:2:{id}")), 8),
+            Err(Fault(409, "PRIVACY_CONTEXT_CHANGED"))
+        ));
+        assert!(parse_sync_cursor(Some("bad"), 0).is_err());
+        assert!(parse_sync_cursor(Some(&format!("0:0:{}", id.to_string().to_uppercase())), 0).is_err());
 
         let encoded = encode_record_sync_payload(
             id,

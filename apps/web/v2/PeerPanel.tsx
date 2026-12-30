@@ -12,9 +12,10 @@ import {
   Select,
 } from "@fluentui/react-components";
 import { useCallback, useRef, useState } from "react";
-import type { Listing } from "../../../platform/sdk/src/client";
+import { type Listing, catalogPageSize, client } from "../../../platform/sdk/src/client";
 import type { Peer, PeerSpec } from "../../../platform/sdk/src/peer";
 import type { Source } from "./PeerBridge";
+import { browserBackend } from "./browser/connection";
 import { native, rpc } from "./connection";
 import { useDialogFocusRestore } from "./dialogFocus";
 
@@ -42,9 +43,10 @@ export function usePeerFile() {
           return;
         }
         setOffer({ entry, title: entry.target });
-        void rpc<Listing[]>("catalog")
-          .then((list) => {
-            const name = list.find((l) => l.id === entry.target)?.title;
+        void client(rpc)
+          .listing(entry.target)
+          .then((listing) => {
+            const name = listing?.title;
             if (name && pending.current === resolve) setOffer({ entry, title: name });
           })
           .catch(() => {});
@@ -88,7 +90,13 @@ export function usePeerFile() {
                     秒后失效。请先确认文件中没有敏感信息。
                   </p>
                 )}
-                {!native && <p>网页版会上传文件到运行客户端后端的服务器。</p>}
+                {!native && (
+                  <p>
+                    {browserBackend()
+                      ? "文件在此浏览器内交给目标梦境。酒店会核对梦境身份和操作。"
+                      : "兼容性 Web 会上传文件到运行酒店本地后端的服务器。"}
+                  </p>
+                )}
                 <Field
                   label="选择文件（最多 8 KiB）"
                   validationMessage={
@@ -125,6 +133,7 @@ export function PeerPanel({
   title,
 }: { from: Source; names: string[]; title: string }) {
   const [list, setList] = useState<Listing[]>([]);
+  const [page, setPage] = useState<{ offset: number; next?: number }>({ offset: 0 });
   const [target, setTarget] = useState("");
   const [name, setName] = useState(names[0] ?? "");
   const [version, setVersion] = useState(1);
@@ -158,12 +167,12 @@ export function PeerPanel({
       wait(false);
     }
   };
-  const load = () =>
+  const load = (offset = 0) =>
     run(async () => {
       review(undefined);
-      const entries = (await rpc<Listing[]>("catalog")).filter(
-        (e) => e.id !== from.dream && e.manifest.sdk === 5,
-      );
+      const result = await client(rpc).catalogPage({ protocol: 5, offset });
+      setPage({ offset, next: result.next });
+      const entries = result.items.filter((e) => e.id !== from.dream && e.manifest.sdk === 5);
       setList(entries);
       setTarget(entries[0]?.id ?? "");
       await reload();
@@ -193,6 +202,19 @@ export function PeerPanel({
             ))}
           </Select>
         </Field>
+        {(page.offset > 0 || page.next !== undefined) && (
+          <div className="row">
+            <Button
+              disabled={busy || !page.offset}
+              onClick={() => load(Math.max(0, page.offset - catalogPageSize))}
+            >
+              上一页目标
+            </Button>
+            <Button disabled={busy || page.next === undefined} onClick={() => load(page.next)}>
+              下一页目标
+            </Button>
+          </div>
+        )}
         <Field label="允许的操作">
           <Select
             disabled={busy}
@@ -318,7 +340,7 @@ export function PeerPanel({
             </Button>
           </div>
         ))}
-        <Button disabled={busy} onClick={load}>
+        <Button disabled={busy} onClick={() => load()}>
           刷新授权
         </Button>
       </div>

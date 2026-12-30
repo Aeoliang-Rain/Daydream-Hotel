@@ -5,8 +5,8 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { verifyProgram } from "./sdk/dist/program.js";
 
-export async function verifyLayerReleases({ files, origin, dev, travel, build }) {
-  const source = `${origin}/example/library`;
+export async function verifyLayerReleases({ files, origin, dev, travel, build, accept }) {
+  const source = `${origin}/example/journey`;
   const { id: dream } = await dev.create({
     slug: "relay",
     title: "旅途打卡簿",
@@ -15,7 +15,7 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
     source,
   });
   const original = JSON.parse(
-    readFileSync(new URL("./examples/relay/dream.json", import.meta.url)),
+    readFileSync(new URL("./fixtures/programs/relay/dream.json", import.meta.url)),
   );
   const revision = async (pkg, status) => {
     const key = randomBytes(32).toString("hex");
@@ -42,10 +42,11 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
   const prior = await revision(original);
   assert.equal(
     prior,
-    JSON.parse(readFileSync(new URL("./examples/relay/dream.lock.json", import.meta.url)))
+    JSON.parse(readFileSync(new URL("./fixtures/programs/relay/dream.lock.json", import.meta.url)))
       .packageManifestDigest,
   );
   await dev.publish(dream, prior, null, "compatible");
+  await accept(travel, dream, prior, original.version);
   await consent(prior);
   const baseline = await open(prior);
   assert.equal(baseline.result.defaultFrontend, "main");
@@ -66,6 +67,7 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
   assert.equal((await travel("check", context(prior))).state, "UPDATE_AVAILABLE");
   const permissions = async () => (await travel("permissions", { dream })).sort();
   assert.deepEqual(await permissions(), ["localCompute", "localState", "open"]);
+  await accept(travel, dream, next, original.version);
   assert.equal((await open(next)).result.defaultFrontend, "brief");
   await dev.publish(dream, prior, next, "force");
   const restored = await open(prior);
@@ -95,11 +97,42 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build })
   device.sha256 = createHash("sha256").update(bytes).digest("hex");
   const changedId = await revision(changed);
   await dev.publish(dream, changedId, prior, "force");
+  await accept(travel, dream, changedId, original.version);
   assert.deepEqual(await permissions(), ["localState", "open"]);
   assert.equal((await travel("open", context(changedId), 403)).error, "CONSENT_REQUIRED");
   const request = { dream, digest: changedId, allow: ["localCompute", "localState"] };
   await travel("allowProgram", { ...request, review: ["localState"] }, 409);
-  await travel("allowProgram", { ...request, review: ["localCompute"] });
+  const details = async () => (await travel("permissions", {dream, detail:true})).sort();
+  assert.deepEqual(await details(), ["localState","open","reviewModule:notebook"]);
+  await travel("allowProgram",{...request,review:["localCompute"],reviewModules:["other"]},409);
+  await travel("allowProgram", { ...request, review: ["localCompute"],reviewModules:["notebook"] });
+  await open(changedId);
+  // Adding a second local module must not revoke the unchanged one. Its
+  // pending name is part of the review so an old dialog cannot approve it.
+  const extended=structuredClone(changed);
+  extended.layers.second=structuredClone(original.layers.notebook);
+  delete extended.layers.second.intents;
+  for (const page of ["main","brief"]) extended.layers[page].requires.second=1;
+  // An implicit device ledger can only belong to a single local module.
+  await revision(extended, "invalid");
+  delete extended.requirements.localState;
+  const more=await revision(extended);
+  await dev.publish(dream,more,changedId,"force");
+  await accept(travel, dream, more, original.version);
+  assert.deepEqual(await permissions(),["localState","open"]);
+  assert.deepEqual(await details(),["localCompute:notebook","localState","open","reviewModule:second"]);
+  const partial={...request,digest:more,review:["localCompute"]};
+  await travel("allowProgram",partial,409);
+  await travel("allowProgram",{...partial,reviewModules:["notebook"]},409);
+  await travel("allowProgram",{...partial,reviewModules:["second"]});
+  await open(more);
+  await dev.publish(dream,changedId,more,"force");
+  // Removing the implicit ledger cleared its old grant. Reintroducing it
+  // on rollback must not resurrect the prior local storage decision.
+  assert.deepEqual(await permissions(), ["localCompute", "open"]);
+  assert.equal((await travel("open", context(changedId), 403)).error, "CONSENT_REQUIRED");
+  await travel("allowProgram", { ...request, review: ["localState"] });
+  assert.deepEqual(await permissions(), ["localCompute", "localState", "open"]);
   await open(changedId);
   await travel("revoke", { dream, cap: "open" });
   await dev.publish(dream, prior, changedId, "force");

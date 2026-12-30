@@ -11,7 +11,7 @@ import { useCallback, useState, useSyncExternalStore } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import type { LocationDriver, LocationRequest } from "./LocationBridge";
-import { native, rpc } from "./connection";
+import { rpc } from "./connection";
 import { useDialogFocusRestore } from "./dialogFocus";
 
 function scope(mode: LocationRequest["mode"]) {
@@ -174,14 +174,17 @@ export function locationDriver(
       document.visibilityState === "visible" &&
       node.ownerDocument.visibilityState === "visible",
     foreground: visible,
-    policy: async (locationProbe, signal) => {
+    release: async (locationProbe, auth) => {
+      await rpc("check", { ...context, ...auth, validationOnly: true, locationProbe });
+    },
+    policy: async (locationProbe, signal, auth) => {
       const reply = await rpc<{ result?: Awaited<ReturnType<LocationDriver["policy"]>> }>(
         "check",
-        { ...context, validationOnly: true, locationProbe },
+        { ...context, ...auth, validationOnly: true, locationProbe },
         signal,
       );
       if (!reply.result) return undefined;
-      return { ...reply.result, automaticDevice: native && reply.result.automaticDevice === true };
+      return { ...reply.result, automaticDevice: reply.result.automaticDevice === true };
     },
     prompt,
     event,

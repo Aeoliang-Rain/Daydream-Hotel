@@ -84,6 +84,10 @@ describe("client pairing guidance", () => {
           expect(prose.includes("只提供逐步手动指引")).toBe(!agent && !compile);
           expect(prose).toContain("复制本提示词不授予任何权限");
           expect(prose).toContain("完整酒店前端独立登录");
+          expect(prose).toContain("在已登录客户端内操作");
+          expect(prose).toContain("无需重新登录");
+          expect(prose).toContain("配对不自动继承账号权限");
+          expect(prose.includes("工具授权确认")).toBe(agent);
           expect(prose).toContain("脚本");
           expect(prose).toContain("更高层级受信界面");
           expect(prose).toContain("不得越权、自授或代点");

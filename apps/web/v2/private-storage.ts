@@ -2,7 +2,7 @@ import type { Account } from "../../../platform/sdk/src/client";
 import type { Resource } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { storageHost } from "../../../platform/sdk/src/storage-host";
-import { native } from "./connection";
+import { native, rpc } from "./connection";
 import { type Current, assertAccount, operation, status } from "./device-host";
 import type { Dialogs } from "./secure-host";
 import { resized } from "./secure-media";
@@ -137,6 +137,26 @@ export function storageBridge(
     operation: <T>(op: string, generation: string, args: unknown) =>
       operation<T>(account, op, generation, args),
     resized,
+    authorizeUpload: async (descriptor, resource, file) => {
+      assertAccount(account);
+      const dream = identity.dream;
+      const allowed = await rpc<string[]>("permissions", { dream });
+      assertAccount(account);
+      if (allowed.includes("fileUpload")) return;
+      const choice = await ui.prompt({
+        kind: "storage",
+        action: "upload",
+        resource,
+        object: descriptor.vault.item,
+        name: file.name,
+        bytes: file.size,
+      });
+      assertAccount(account);
+      if (choice === "once") await rpc("consentUpload", descriptor);
+      else if (choice === "always") await rpc("grant", { dream, cap: "fileUpload" });
+      else throw Error("CANCELLED");
+      assertAccount(account);
+    },
     nativePasswordPrompt: native,
     passwordPrompt: native ? undefined : webPasswordModal,
   });

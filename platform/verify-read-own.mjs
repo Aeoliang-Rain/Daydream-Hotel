@@ -52,7 +52,7 @@ function reader() {
 }
 export function installOwnReader(pkg, hash) {
   const source = JSON.parse(
-    readFileSync(new URL("./examples/points/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/points/dream.json", import.meta.url), "utf8"),
   );
   const wasm = reader();
   pkg.layers.issuer = {

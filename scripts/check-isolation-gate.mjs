@@ -50,9 +50,9 @@ const stepDigests = {
   dev: "4cdd6e804170813fad2a89b09cd198786bf2a3254b54e3e1475481dd5d83e324",
   deleted_dev: "b6a4e5e0e271229b181c2669da4493c20ce5c8bff8b8c478b0d68a3b73b1573f",
   deleted: "ad0f72f507275fb0ecdfb732758ad544864546ba3ab1c5879e7cd1b57119d43c",
-  full: "808bfb1fdf36fa5afdb9189fe473fc4bb01630a2ae9332cf4ad9f2aa17548956",
-  windows: "518b1b8b130c49d45fc2df14e43f67b5833f4030346ae17629f343486aecbcc0",
-  android: "da42d9fe6a1fc9e7fe8bea850be7254bb32bfc0a732b65696ce06f9b29ae8eab",
+  full: "38b16023e62b0b1ff5f05222ca2bef45d70475fb8691851d8be3b9921ebb1230",
+  windows: "7c4e2f357ede6fe494298ccd962ee57af716134d9e37905851f6197fa75916c4",
+  android: "44859613868e6f745301e77c59cdc044e21a1c289a4f4d6db232df875ae6191c",
   sign: "f63269974d0ca452a03913eb3bedda4b49a2b2f10fdad8f45fa9266ee0714d3f",
 };
 export function checkWorkflow(data, file = "ci.yml") {
@@ -184,13 +184,12 @@ export function checkWorkflow(data, file = "ci.yml") {
       assert(!job.if && job.steps.every((step, i) => !step.if || (name === "android" && i === 6)));
       const text = job.steps.map((s) => s.run ?? "").join("\n");
       for (const check of [
-        "node scripts/test-sdk.mjs",
-        "cargo check --locked --offline",
-        "cargo test --locked --offline",
-        name === "windows" ? "cargo build" : "cargo rustc",
+        "pnpm test:sdk",
+        "pnpm install --frozen-lockfile",
         "GITHUB_WORKFLOW_SHA",
         "git init --object-format=sha256",
-        name === "windows" ? "msi,nsis" : "assembleRelease",
+        `bash platform/native.sh ${name}`,
+        name === "windows" ? "platform/test-installers.ps1" : "ndk;27.2.12479018",
       ])
         assert(text.includes(check));
     }

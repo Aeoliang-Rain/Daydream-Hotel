@@ -1,5 +1,6 @@
 import { Button, Field, Input, Select, Switch, makeStyles } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
+import { uiActions } from "../../../platform/sdk/src/action-dependencies";
 import {
   type FunctionAccess,
   type FunctionPolicy,
@@ -41,32 +42,35 @@ const useStyles = makeStyles({
 });
 
 export function cloudActions(program: Program, source?: string) {
-  const ui = source && program.layers[source];
-  if (!ui || ui.role !== "frontend") return [];
-  return program.actions.filter((a) => {
-    const target = program.layers[a.layer];
-    const reachable =
-      target &&
-      Object.entries(ui.requires).some(([id, iface]) => {
-        const mid = program.layers[id];
-        return (
-          mid?.role === "local" &&
-          mid.interface === iface &&
-          mid.requires[a.layer] === target.interface
-        );
-      });
-    return (
-      target?.role === "cloud" &&
-      (a.cloud?.operation === "daily" ||
-        a.cloud?.operation === "readOwn" ||
-        a.cloud?.operation === "compute" ||
-        a.cloud?.operation === "merge" ||
-        (a.cloud?.operation === "connector" && a.sideEffect === "payment")) &&
-      reachable &&
-      ui.allow?.includes(a.name) &&
-      a.audience.includes("ui")
-    );
-  });
+  return uiActions(program, source).filter((a) => program.layers[a.layer]?.role === "cloud");
+}
+
+const effects = { create: "新增", read: "读取", update: "修改", delete: "删除" } as const;
+export function cloudPurpose(spec: Action): string {
+  const rule = spec.cloud;
+  switch (rule?.operation) {
+    case "connector":
+      return "允许此版本的云函数访问下方固定目标。代发需另行授权，不使用付费凭据。";
+    case "daily":
+      return `每天按世界协调时结算，可向当前旅者账户发放 ${rule.amount} 积分。`;
+    case "merge":
+    case "record": {
+      const verbs =
+        rule.operation === "merge"
+          ? `读取并合并写入，字段为 ${rule.fields.join("、")}`
+          : `${effects[rule.verb]}记录`;
+      const extra = rule.elevate?.map((verb) => effects[verb]).join("、");
+      return `酒店云函数将在 ${rule.resource} 的 ${rule.table} 表中${verbs}。${
+        extra
+          ? `酒店额外授予云函数${extra}权限，可能超出你本人对这张表的操作范围。`
+          : "操作范围限于你本人对这张表的权限。"
+      }`;
+    }
+    case "readOwn":
+      return `只读取你本人在 ${rule.resource} 的 ${rule.key}。隐私数据仍按酒店规则提醒。`;
+    default:
+      return "在酒店运行已发布的计算。";
+  }
 }
 
 export function FunctionConsent({
@@ -85,7 +89,7 @@ export function FunctionConsent({
   useEffect(() => {
     void refresh;
     void attempt;
-    if (spec.cloud?.operation === "connector") return;
+    if (spec.cloud?.operation === "connector" && spec.sideEffect !== "external") return;
     let live = true;
     const check = () =>
       cloudFunctions(rpc, { dream, digest, version, epoch, hostSdkVersion }, source)
@@ -111,6 +115,7 @@ export function FunctionConsent({
   }, [
     source,
     spec.cloud?.operation,
+    spec.sideEffect,
     dream,
     digest,
     version,
@@ -122,7 +127,7 @@ export function FunctionConsent({
     refresh,
     attempt,
   ]);
-  if (spec.cloud?.operation === "connector")
+  if (spec.cloud?.operation === "connector" && spec.sideEffect !== "external")
     return <small>外部服务 · {spec.cloud.service} · 每次操作都需本人确认外发与付费。</small>;
   async function decide(allow: boolean) {
     wait(true);
@@ -139,16 +144,14 @@ export function FunctionConsent({
   return (
     <section className="stack" aria-label={`酒店云函数 · ${spec.name}`}>
       <strong>酒店云函数 · {spec.name}</strong>
-      <small>
-        {spec.cloud?.operation === "daily"
-          ? `每天按世界协调时结算，可向当前旅者账户发放 ${spec.cloud.amount} 积分。`
-          : spec.cloud?.operation === "merge"
-            ? `可在酒店读取并合并写入 ${spec.cloud.resource} 的 ${spec.cloud.table} 表。范围限你有权编辑的记录，字段为 ${spec.cloud.fields.join("、")}。`
-            : spec.cloud?.operation === "readOwn"
-              ? `只读取你本人在 ${spec.cloud.resource} 的 ${spec.cloud.key}。隐私数据仍按酒店规则提醒。`
-              : "在酒店运行已发布的计算。"}{" "}
-        授权仅对当前版本的此界面生效。
-      </small>
+      <small>{cloudPurpose(spec)} 授权仅对当前版本的此界面生效。</small>
+      {spec.cloud?.operation === "connector" && (
+        <small>
+          <bdi>{spec.cloud.purpose}</bdi> · <bdi>{spec.cloud.categories.join("、")}</bdi>
+          {" · POST "}
+          <bdi dir="ltr">{spec.cloud.target}</bdi>
+        </small>
+      )}
       {status && !status.enabled && <output>酒店尚未开放这项能力。</output>}
       {message && <output>{message}</output>}
       <div className="row">

@@ -341,6 +341,9 @@ impl Forge {
 pub(crate) struct Entry {
     pub(crate) view: Inspection,
     pub(crate) snapshot: Option<Snapshot>,
+    // A fresh permission is bound before fetching, and checked again while
+    // committing. Never rewrite the proof that the signer actually saw.
+    publication: Option<Guard>,
 }
 fn approval_required() -> Fault {
     Fault(403, "PRIVATE_APPROVAL_REQUIRED")
@@ -468,9 +471,10 @@ impl Forge {
         t.commit().await?;
         drop(db);
         let view = self.inspect(&source, owner, cmd == "create").await?;
+        let mut publication = None;
         let snapshot = if let Some(dream) = dream {
             let rev = match &guard {
-                Some(proof) => proof.revision.as_str(),
+                Some((proof, _)) => proof.revision.as_str(),
                 None => str_field(v, "revision")?,
             };
             validate_revision(rev)?;
@@ -484,16 +488,27 @@ impl Forge {
                 if mode=="request"&& t.query_opt("SELECT 1 FROM forge_permission WHERE instance=$1 AND service=$2 AND generation=$3 AND dream=$4 AND repository=$5 AND requested_by=$6 AND status='approved'
                  AND (scope='ongoing' OR (scope='until' AND expires>clock_timestamp()) OR (scope='once' AND revision=$7))",
                  &[&instance,&self.service,&generation,&dream,&view.repo,&owner,&rev]).await?.is_none(){return Err(approval_required());}
-                if let Some(proof) = &guard {
-                    self.check(&t, instance, dream, proof).await?;
+                if let Some((proof, published)) = &guard {
+                    // An unpublished candidate remains fenced by the policy
+                    // that approved its build. A released, withdrawn edition
+                    // can instead be approved anew for its exact snapshot.
+                    let active = if *published {
+                        self.decide(&t, instance, dream, proof).await?
+                    } else {
+                        proof.clone()
+                    };
+                    self.check(&t, instance, dream, &active).await?;
+                    publication = Some(active);
                 }
                 t.commit().await?;
+            } else if let Some((proof, _)) = &guard {
+                publication = Some(proof.clone());
             }
             Some(self.snapshot(&view, rev).await?)
         } else {
             None
         };
-        Ok(Some(Entry { view, snapshot }))
+        Ok(Some(Entry { view, snapshot, publication }))
     }
     pub(crate) async fn check(
         &self,
@@ -595,9 +610,17 @@ impl Forge {
     }
 }
 
-async fn guard_for(t: &Transaction<'_>, dream: Uuid, h: &str) -> Res<Guard> {
-    let raw:Value=t.query_opt("SELECT source_guard FROM build_job WHERE dream_id=$1 AND digest=$2 AND status='verified' AND source_guard IS NOT NULL",&[&dream,&h]).await?.ok_or_else(denied)?.get(0);
-    serde_json::from_value(raw).map_err(|_| denied())
+async fn guard_for(t: &Transaction<'_>, dream: Uuid, h: &str) -> Res<(Guard, bool)> {
+    let row = t.query_opt(
+        "SELECT b.source_guard,b.published FROM build_job b
+         JOIN build_source f ON f.job=b.id JOIN edition e USING(dream_id,digest,revision)
+         WHERE b.dream_id=$1 AND b.digest=$2 AND b.status='verified'
+           AND b.source_guard->>'snapshot'=f.hash AND b.source_guard->>'revision'=b.revision
+         FOR SHARE OF b,f",
+        &[&dream, &h],
+    ).await?.ok_or_else(denied)?;
+    let proof = serde_json::from_value(row.get(0)).map_err(|_| denied())?;
+    Ok((proof, row.get(1)))
 }
 impl Guard {
     fn matches(&self, snapshot: &Snapshot) -> bool {
@@ -666,6 +689,21 @@ impl Forge {
         }
         self.decide(t, instance, dream, p).await
     }
+    /// Report only the current local source-policy decision. A successful result
+    /// never replaces re-fetching and revalidating the exact commit at publish.
+    pub(crate) async fn source_allowed(
+        &self, t: &Transaction<'_>, instance: Uuid, uid: Uuid, dream: Uuid, h: &str,
+    ) -> Res<()> {
+        let (built, published) = guard_for(t, dream, h).await?;
+        if built.owner != uid {
+            return Err(denied());
+        }
+        let active = self.decide(t, instance, dream, &built).await?;
+        if !published && active != built {
+            return Err(stale());
+        }
+        Ok(())
+    }
     pub(crate) async fn publish(
         &self,
         t: &Transaction<'_>,
@@ -675,15 +713,18 @@ impl Forge {
         h: &str,
         entry: &Entry,
     ) -> Res<()> {
-        let expected = guard_for(t, dream, h).await?;
+        let (built, published) = guard_for(t, dream, h).await?;
         let snapshot = entry.snapshot.as_ref().ok_or_else(denied)?;
-        if expected.owner != uid
-            || !expected.matches(snapshot)
+        let active = entry.publication.as_ref().ok_or_else(denied)?;
+        if built.owner != uid
+            || !built.matches(snapshot)
+            || !active.matches(snapshot)
+            || (!published && *active != built)
         {
             return Err(stale());
         }
-        self.check(t, instance, dream, &expected).await?;
-        if let Some(id) = expected.approval {
+        self.check(t, instance, dream, active).await?;
+        if let Some(id) = active.approval {
             let status=t.query_opt("UPDATE forge_permission SET status=CASE WHEN scope='once' THEN 'used' ELSE status END,
                 used_digest=$2,used_at=clock_timestamp() WHERE id=$1 AND status='approved' AND (expires IS NULL OR expires>clock_timestamp()) RETURNING scope",
                 &[&id,&h]).await?.ok_or_else(approval_required)?;
@@ -691,15 +732,13 @@ impl Forge {
                 t,
                 uid,
                 "forgeUsed",
-                &json!({"dream":dream,"id":id,"scope":status.get::<_,String>(0),"digest":h}),
+                &json!({"dream":dream,"id":id,"scope":status.get::<_,String>(0),"digest":h,
+                    "buildApproval":built.approval,"snapshot":built.snapshot,
+                    "revision":built.revision,"republished":published}),
             )
             .await?;
         }
-        t.execute(
-            "UPDATE build_job SET published=true WHERE dream_id=$1 AND digest=$2",
-            &[&dream, &h],
-        )
-        .await?;
+        // publish_build marks the job and records the outcome in this transaction.
         Ok(())
     }
     pub(crate) async fn fetch(

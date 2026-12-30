@@ -39,6 +39,7 @@ pub(super) fn issue(s: Shared, h: HeaderMap, bindings: Value) -> Outcome<Respons
                 if c.disconnected {
                     return None;
                 }
+                c.binding.services.require(crate::Service::Delivery).ok()?;
                 let cookie = c.session.as_ref()?;
                 let request = c
                     .http

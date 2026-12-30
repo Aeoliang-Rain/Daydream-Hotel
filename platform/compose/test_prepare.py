@@ -4,7 +4,6 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("prepare", Path(__file__).with_name("prepare.py"))
 prepare = importlib.util.module_from_spec(SPEC)
@@ -28,11 +27,11 @@ class TestPreparation(unittest.TestCase):
             (self.source / name).write_bytes(content)
             self.rows.append(hashlib.sha256(content).hexdigest() + "  " + name)
 
-    def build(self, *, pin=None, candidate=True):
+    def build(self, *, pin=None, candidate=True, products=prepare.PRODUCTS):
         manifest = "\n".join(self.rows).encode()
         (self.source / "SHA256SUMS").write_bytes(manifest)
         return prepare.prepare(self.source, pin or hashlib.sha256(manifest).hexdigest(),
-                               "development", candidate, self.context)
+                               "development", candidate, self.context, products)
 
     def test_no_other_downloads_or_secrets(self):
         (self.source / ".env").write_text("not a build input")
@@ -42,7 +41,7 @@ class TestPreparation(unittest.TestCase):
                          {"SHA256SUMS", *self.names})
         self.assertEqual({p.name for p in self.context.iterdir()},
                          {"incoming", "Dockerfile", "release.py", "args.json", "runtime.py",
-                          "init.py", "nginx.conf"})
+                          "init.py", "nginx.conf", "routes.py"})
 
     def test_manifest_pin(self):
         with self.assertRaisesRegex(ValueError, "manifest"):
@@ -67,12 +66,24 @@ class TestPreparation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             self.build(candidate=False)
 
-    def test_download_checks_manifest_first(self):
-        from io import BytesIO
-        with patch.object(prepare.urllib.request, "urlopen", return_value=BytesIO(b"wrong")) as get:
-            with self.assertRaisesRegex(ValueError, "manifest"):
-                prepare.download_preview(self.context / "download")
-            self.assertEqual(get.call_count, 1)
+    def test_original_manifest_is_checked_before_any_archive(self):
+        with self.assertRaisesRegex(ValueError, "manifest"):
+            self.build(pin="1" * 64)
+        self.assertEqual(list((self.context / "incoming").iterdir()), [])
+
+    def test_native_artifact_does_not_require_web(self):
+        self.build(products=())
+        self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
+                         {"SHA256SUMS", self.names[0]})
+
+    def test_only_the_requested_website_is_packaged(self):
+        self.build(products=["admin"])
+        self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
+                         {"SHA256SUMS", self.names[0], self.names[-1]})
+
+    def test_duplicate_web_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "duplicated"):
+            self.build(products=["admin", "admin"])
 
 
 if __name__ == "__main__":

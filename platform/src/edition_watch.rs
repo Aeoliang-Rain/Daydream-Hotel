@@ -12,6 +12,67 @@ pub(super) fn changed(dream: Option<Uuid>) {
     WAKE.send_replace((Uuid::new_v4(), dream));
 }
 
+/// The operator hold only prevents republishing an edition. A restricted
+/// edition remains usable until its actual cutoff, including for group work.
+/// Writers take the same publication lock as the rest of the business path.
+pub(super) async fn admit(
+    s: &Hotel,
+    t: &Transaction<'_>,
+    app: Uuid,
+    h: &str,
+    data: &Value,
+    pure_read: bool,
+) -> Res<tokio_postgres::Row> {
+    if !pure_read {
+        t.execute("SELECT pg_advisory_xact_lock_shared(208001)", &[])
+            .await?;
+    }
+    let pkg_sql = if pure_read {
+        "SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),h.protocol_rules FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL"
+    } else {
+        "SELECT e.version,e.sdk,e.revoked,e.until_time<=clock_timestamp(),d.current_digest, h.epoch,extract(epoch from e.until_time)::bigint, EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision AND b.status='verified' AND b.published),h.protocol_rules FROM dream d JOIN edition e ON d.id=e.dream_id CROSS JOIN hotel_instance h WHERE d.id=$1 AND e.digest=$2 AND d.current_digest IS NOT NULL FOR SHARE OF d,e"
+    };
+    let pkg_stmt = t.prepare_cached(pkg_sql).await?;
+    let row = t
+        .query_opt(&pkg_stmt, &[&app, &h])
+        .await?
+        .ok_or(Fault(403, "UNKNOWN_PACKAGE"))?;
+    if !row.get::<_, bool>(7) || row.get::<_, bool>(2) {
+        return Err(Fault(410, "VERSION_REVOKED"));
+    }
+    let protocol: i32 = row.get(1);
+    validate_binding(data, protocol, &row.get::<_, String>(0))?;
+    if row.get::<_, Option<bool>>(3) == Some(true) {
+        return Err(Fault(409, "UPDATE_REQUIRED"));
+    }
+    protocol_policy::check(s, row.get(8), protocol)?;
+    Ok(row)
+}
+
+fn validate_binding(data: &Value, protocol: i32, version: &str) -> Res<()> {
+    if ["hostSdkVersion", "protocolVersion", "manifestVersion"]
+        .iter()
+        .any(|&key| data.get(key).is_none())
+    {
+        return Err(Fault(400, "MISSING_RUNTIME_CONTEXT"));
+    }
+    if data["hostSdkVersion"].as_str()
+        .is_none_or(|v| v.len() > 128 || semver::Version::parse(v).is_err())
+    {
+        return Err(Fault(400, "INVALID_SDK_VERSION"));
+    }
+    if protocol != PROTOCOL || data["protocolVersion"] != protocol {
+        return Err(Fault(409, "PROTOCOL_INCOMPATIBLE"));
+    }
+    if data["manifestVersion"] != PROGRAM_MANIFEST {
+        return Err(Fault(409, "MANIFEST_INCOMPATIBLE"));
+    }
+    if data["version"] != version || data["sdk"] != protocol {
+        return Err(Fault(409, "SDK_INCOMPATIBLE"));
+    }
+    Ok(())
+}
+
 pub(super) async fn listen(s: &Hotel, subject: &str, envelope: &Value) -> Res<Value> {
     let data=&envelope["data"];
     const BAD: Fault = Fault(400, "INVALID_EDITION_WATCH");

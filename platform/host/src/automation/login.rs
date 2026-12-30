@@ -88,9 +88,6 @@ impl Hub {
     // A different resource needs a new explicit grant under the same pairing.
     // Destroy the old grant first. Only a pending, single-session tool remains.
     pub(super) fn change_object(&mut self, id: &str) -> Outcome<Value> {
-        if self.proof(id).is_none() {
-            return Err(denied());
-        }
         let (_, grant) = self.grant(id)?;
         if grant.scope.object.is_none() || grant.inflight.is_some() || grant.expires.is_some() {
             return Err(denied());

@@ -45,12 +45,22 @@ export async function verifyInspection({
   const hash = createHash("sha256").update(bytes).digest("hex");
   await db.query("INSERT INTO record_blob VALUES ($1,$2,$2) ON CONFLICT DO NOTHING", [hash, bytes]);
   await db.query(
-    "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) " +
-      "SELECT $1,$2,'window-'||i,$3,gen_random_uuid() FROM generate_series(1,129) i",
+    "WITH ids AS (SELECT gen_random_uuid() id,n FROM generate_series(1,129)n), " +
+      "items AS (INSERT INTO managed_item(id,dream,resource,collection,owner,ledger,alias) " +
+      "SELECT id,$2,'notebook','',$1,'@record/'||id,'window-'||n FROM ids RETURNING ledger) " +
+      "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) SELECT $1,$2,ledger,$3,gen_random_uuid() FROM items",
     [alice, data.dream, hash],
   );
   const target = { scope: "dream", dream: data.dream, point: await checkpoint() };
-  const write = (key) => ({ ...data, key, value: "saved", revision: 0, request: randomUUID() });
+  const write = (key) => ({
+    ...data,
+    resource: "notebook",
+    operation: {
+      kind: "commit",
+      request: randomUUID(),
+      actions: [{ kind: "kvSet", key, value: "saved" }],
+    },
+  });
   for (const user of ["alice", "bob"]) await rpc("open", data, "traveler", 200, user);
 
   // A held write-side shared boundary must permit an entire inspection.
@@ -69,7 +79,7 @@ export async function verifyInspection({
     const cancelled = assert.rejects(pending, { name: "AbortError" });
     worker = (await blocked()).pid;
     const start = performance.now();
-    await rpc("write", write("inspection-foreground"));
+    await rpc("records", write("inspection-foreground"));
     metrics.foregroundMs = Math.round(performance.now() - start);
     ac.abort();
     await cancelled;
@@ -114,7 +124,7 @@ export async function verifyInspection({
       ),
     );
     sentAt = performance.now();
-    writing = rpc("write", next, "traveler", 409, "bob");
+    writing = rpc("records", next, "traveler", 409, "bob");
     await until(
       "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND objid=208001 AND NOT granted AND mode='ShareLock' AND $1=ANY(pg_blocking_pids(pid))",
       [pid],
@@ -123,7 +133,17 @@ export async function verifyInspection({
   assert.equal((await restoring).count, 1);
   assert.equal((await writing).error, "DATA_GENERATION_CHANGED");
   metrics.queuedMs = Math.round(performance.now() - sentAt);
-  assert.equal(await one("SELECT 1 FROM journal WHERE request_id=$1", [next.request]), undefined);
+  assert.equal(
+    await one("SELECT 1 FROM managed_receipt WHERE request=$1", [next.operation.request]),
+    undefined,
+  );
+  assert.equal(
+    await one("SELECT 1 FROM managed_item WHERE dream=$1 AND alias=$2", [
+      data.dream,
+      next.operation.actions[0].key,
+    ]),
+    undefined,
+  );
   console.log(
     "PASS inspection batches, concurrent write, cancellation, revocation, recovery lock",
     metrics,

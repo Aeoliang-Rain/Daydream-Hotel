@@ -83,7 +83,7 @@ impl Origins {
             return Err(DENIED);
         }
         let key = self.issuers.get(&issuer).ok_or(DENIED)?;
-        if !matches!(r.format.as_str(), "daydream.library/1" | program::FORMAT)
+        if r.format != program::FORMAT
             || !matches!(r.revision.len(), 40 | 64)
             || !hash(&r.revision)
             || r.package_manifest_digest.len() != 64
@@ -96,7 +96,6 @@ impl Origins {
         }
 
         let bytes = builder::signed_message(
-            &json!({"format":r.format}),
             issuer,
             app,
             &r.revision,

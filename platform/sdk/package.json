@@ -10,7 +10,10 @@
     "LICENSE",
     "automation.openapi.json",
     "automation.md",
+    "studio.md",
+    "skills",
     "peer.md",
+    "business.md",
     "react.md",
     "push.md",
     "clipboard.md",
@@ -54,7 +57,11 @@
       "import": "./dist/host.js"
     }
   },
-  "bin": { "daydream": "./bin/daydream.mjs", "daydream-agent": "./bin/daydream-agent.mjs" },
+  "bin": {
+    "daydream": "./bin/daydream.mjs",
+    "daydream-agent": "./bin/daydream-agent.mjs",
+    "daydream-studio": "./bin/daydream-studio.mjs"
+  },
   "dependencies": { "esbuild": "0.25.12" },
   "scripts": {
     "build": "tsc -p tsconfig.json",

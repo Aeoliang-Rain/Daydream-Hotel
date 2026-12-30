@@ -16,23 +16,18 @@ import {
   ArrowEnterLeftRegular,
   ArrowMaximizeRegular,
   ArrowMinimizeRegular,
-  BookOpenRegular,
   DismissRegular,
   OpenRegular,
   SplitHorizontalRegular,
 } from "@fluentui/react-icons";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Account, Listing } from "../../../platform/sdk/src/client";
-import { bindHost } from "../../../platform/sdk/src/host";
+import { type Account, type Listing, client, context } from "../../../platform/sdk/src/client";
 import {
   type Environment,
   type Mode,
-  type Update,
-  dream,
+  hostRequirements,
   manifestVersion,
   sdkVersion,
-  supportsLibrary,
-  verifyLibrary,
   windowPolicy,
 } from "../../../platform/sdk/src/index";
 import {
@@ -44,24 +39,24 @@ import {
 import type { PushItem } from "../../../platform/sdk/src/push";
 import { type Task, ensure, namedPage, pageSpec } from "./AssistProtocol";
 import { AssistSurface } from "./AssistSurface";
-import { Attachments } from "./Attachments";
 import { BackgroundIndicators, BackgroundPreference } from "./BackgroundActivity";
 import { CaptureIndicators } from "./CapturePrompt";
 import { useEditionReview } from "./EditionReview";
-import { watchEdition } from "./EditionStream";
-import { EncryptionDemo } from "./EncryptionDemo";
 import { useHotelBack } from "./HotelBack";
+import { displayDirection, splitPosition, updateDisplay } from "./HotelDisplay";
 import { AgreementPanel } from "./LegalView";
 import { LocationIndicators } from "./LocationPrompt";
-import { NoteCloseGuard, type NoteClosers } from "./NoteCloseGuard";
+import type { NoteClosers } from "./NoteCloseGuard";
 import { OfflineDownload } from "./Offline";
 import { PackageGrants, reviewProgram } from "./PackageGrants";
 import { ProgramView } from "./ProgramView";
 import { enter as enterNotification } from "./PushBridge";
 import { PushSurface } from "./PushSurface";
-import { useSecureDialog } from "./SecurePanel";
-import { assess, spaces } from "./ShelfCompatibility";
+import { assess, requiresPolicy, sessionJournal, spaces } from "./ShelfCompatibility";
+import { readHostPolicy } from "./ShelfPolicies";
 import { type Detached, Surface, detach } from "./Surface";
+import { LaunchError, confirmTerms } from "./UpdateDraft";
+import { browserBackend } from "./browser/connection";
 import { hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
 import {
@@ -73,60 +68,63 @@ import {
   reserve,
   scopeOf,
 } from "./launch";
-import { sealedHost } from "./secure-host";
 import { type VisiblePollHandle, startVisiblePoll } from "./useVisiblePoll";
 import "./runtime.css";
-interface Library {
-  format: "daydream.library/1";
-  sdk: 1 | 2 | 3 | 4;
-  version: string;
-  books: { title: string; author: string }[];
-}
 export type Opened = {
   recovered?: { owner: string; text: string };
-  local?: LocalBinding;
+  local: LocalBinding;
   entry: Listing;
-  data: Library | Program;
-  notes: boolean;
+  data: Program;
   epoch: number;
 };
 export const supported = (entry: Listing) =>
-  !!entry.manifest &&
-  (supportsLibrary(entry.manifest, entry.protocols) ||
-    supportsProgram(entry.manifest, entry.protocols));
+  !!entry.manifest && !entry.protocolHeld && supportsProgram(entry.manifest, entry.protocols);
 const identity = (entry: Listing) => ({
   dream: entry.id,
   version: entry.version,
   digest: entry.digest,
-  sdk: entry.manifest.sdk as Library["sdk"],
+  sdk: 5 as const,
   hostSdkVersion: sdkVersion,
-  protocolVersion: entry.manifest.sdk as number,
+  protocolVersion: 5 as const,
   manifestVersion,
 });
-export async function start(entry: Listing, notes: boolean) {
+export async function start(entry: Listing, prior?: Opened): Promise<Opened> {
   if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
+  const restart = prior && {
+    session: prior.local.session,
+    digest: prior.entry.digest,
+    epoch: prior.epoch,
+  };
   const { result, epoch, local } = await rpc<{
-    result: Library | Program;
+    result: Program;
     epoch: number;
-    local?: LocalBinding;
-  }>("open", identity(entry));
-  if (result.format === "daydream.dream/1") {
-    if (result.version !== entry.version || result.sdk !== entry.manifest.sdk)
+    local: LocalBinding;
+  }>("open", { ...identity(entry), ...(restart ? { restart } : {}) });
+  try {
+    if (
+      !local?.session ||
+      !local.owner ||
+      !Number.isSafeInteger(epoch) ||
+      result.version !== entry.version ||
+      result.sdk !== entry.manifest.sdk
+    )
       throw Error("INVALID_PACKAGE");
     await verifyProgram(result, entry.digest);
-    return { entry, data: result, notes: false, epoch, local };
+    return { entry, data: result, epoch, local };
+  } catch (error) {
+    if (local?.session)
+      void rpc("close", { dream: entry.id, session: local.session }).catch(() => {});
+    throw error;
   }
-  if (
-    !supportsLibrary({ ...result }, entry.protocols) ||
-    result.version !== entry.version ||
-    result.sdk !== entry.manifest.sdk
-  )
-    throw Error("INVALID_PACKAGE");
-  await verifyLibrary(result, entry.digest, entry.protocols);
-  return { entry, data: result, notes, epoch };
 }
+
 function requirements(entry: Listing) {
   return entry.manifest.requirements as Program["requirements"] | undefined;
+}
+// A temporary journal is part of the signed package contract. Never infer
+// permission to discard a persistent store from a failed storage check.
+function temporaryJournal(entry: Listing, retainLocalData?: boolean) {
+  return !native && (!browserBackend() || retainLocalData === false) && sessionJournal(entry);
 }
 function features(entry: Listing) {
   const caps: string[] = [];
@@ -166,13 +164,17 @@ export function Permission({
     cap: string;
     label: string;
   }>();
-  const [notes, change] = useState(false);
+  const [temporary, setTemporary] = useState<string[]>([]);
+  const [launchFailure, describeLaunch] = useState("");
+  const supportsOffline = native || browserBackend();
   const id = entry.id;
-  const storage = Boolean(requirements(entry)?.localState || entry.manifest.localObjects === true);
+  const transient = temporaryJournal(entry, launcher.retainLocalData);
+  const storage =
+    !transient && Boolean(requirements(entry)?.localState || entry.manifest.localObjects === true);
   const [canStore, allowStorage] = useState<boolean | null>(null);
   const [unavailable, markUnavailable] = useState(false);
   const [reload, retry] = useState(0);
-  const previous = useRef<string | undefined>(undefined);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: manual retry must restart the same request and cancel its predecessor.
   useEffect(() => {
     if (!supported(entry) || busy) return;
@@ -182,18 +184,15 @@ export function Permission({
         const attempt = ++sequence;
         try {
           const [v, status] = await Promise.all([
-            rpc<string[]>("permissions", { dream: id }, signal),
-            storage && native
+            rpc<string[]>("permissions", { dream: id, detail: true }, signal),
+            storage && supportsOffline
               ? rpc<{ canStore?: boolean; reason?: string }>("offlineStatus", { dream: id }, signal)
               : undefined,
           ]);
           if (signal.aborted || sequence !== attempt) return;
           if (!Array.isArray(v)) throw Error("PERMISSIONS_UNAVAILABLE");
-          const key = JSON.stringify([id, entry.digest, [...v].sort()]);
-          if (key !== previous.current) change(v.includes("read") && v.includes("write"));
-          previous.current = key;
           set(v);
-          allowStorage(!storage || (native && status?.canStore === true));
+          allowStorage(!storage || (supportsOffline && status?.canStore === true));
           markUnavailable(false);
         } catch {
           if (!signal.aborted && sequence === attempt) {
@@ -218,7 +217,7 @@ export function Permission({
       window.removeEventListener(permissionsChanged, invalidate);
       window.removeEventListener("focus", invalidate);
     };
-  }, [entry, id, busy, storage, reload]);
+  }, [entry, id, busy, storage, reload, supportsOffline]);
   if (!supported(entry))
     return <output>此梦境需要当前客户端尚未提供的运行环境。仍可收藏或评价。</output>;
   const offline = requirements(entry)?.offline;
@@ -227,17 +226,21 @@ export function Permission({
       ? revocation
       : undefined;
   function update(open: boolean, cap = "open") {
+    describeLaunch("");
     wait(true);
     run(async () => {
       try {
         if (!open) {
           await rpc("revoke", { dream: id, cap });
           launcher.close(id);
-          if (cap === "open") change(false);
+          setTemporary([]);
           return;
         }
         if (!grants || (storage && !canStore)) return;
-        await launcher.open(entry, notes, grants);
+        await launcher.open(entry, grants, temporary);
+      } catch (error) {
+        if (!(error instanceof LaunchError)) throw error;
+        describeLaunch(error.message);
       } finally {
         // Grant and open are separate transactions. Even a failed open may
         // have completed the grant. Read the authority again before retry.
@@ -257,10 +260,10 @@ export function Permission({
         onWithdraw={() => {
           launcher.close(entry.id);
           set([]);
-          change(false);
+          setTemporary([]);
         }}
       />
-      <h2>{entry.manifest.sdk === 5 ? "梦境权限" : "书库梦境"}</h2>
+      <h2>梦境权限</h2>
       <p>打开后，酒店会记录最近使用时间以统计使用人数和在线人数。你可以随时撤销授权。</p>
       {requirements(entry)?.required?.includes("content.read") && (
         <p>允许此版本读取造梦者发布的公开内容及附件。此项授权不包含成员记录或写入权限。</p>
@@ -277,7 +280,7 @@ export function Permission({
         <p>此版本会在客户端后端运行造梦者提供的计算模块，切换界面时保留当前状态。</p>
       )}
       {disabledReason && <output>{disabledReason}</output>}
-      {storage && native && canStore === false && (
+      {storage && supportsOffline && canStore === false && (
         <output>
           此梦境需要保留本机数据。请重新登录并选择记住账号、保留本机数据，再打开梦境。现有授权不会因此改变。
         </output>
@@ -292,16 +295,18 @@ export function Permission({
       )}
       {storage && (
         <p>
-          {native
+          {supportsOffline
             ? "允许此梦境在本机保存你的记录。移除离线包后，记录仍会保留。"
-            : "该梦境需要本机存储，请使用 Windows 或 Android 客户端。"}
+            : "此梦境需要本机存储，请使用浏览器本地运行模式或本机客户端。"}
         </p>
       )}
       {entry.manifest.playsAudio === true && (
         <p>允许此版本控制你主动选择的音频播放和暂停。原文件由客户端保管。</p>
       )}
-      {entry.manifest.sdk === 5 && grants && (
+      {grants && (
         <PackageGrants
+          temporary={temporary}
+          onTemporaryChange={setTemporary}
           required={features(entry)}
           granted={grants}
           busy={busy}
@@ -309,17 +314,18 @@ export function Permission({
           revoke={(cap, label) => reviewRevocation({ id, digest: entry.digest, cap, label })}
         />
       )}
-      {entry.manifest.sdk !== 5 && (
-        <label>
-          <input
-            type="checkbox"
-            checked={notes}
-            disabled={!grants || busy}
-            onChange={(e) => change(e.target.checked)}
-          />{" "}
-          允许读写我在此梦境的阅读笔记
-        </label>
+      {transient && (
+        <p>
+          {supportsOffline
+            ? "本次登录未开启保留本机数据，此梦境只在浏览器中临时保存记录。"
+            : "此站点只支持临时会话数据。"}
+          切换账号或退出后数据会清除，持久本地库与离线运行不可用。长期授权不会延长数据保留时间。
+        </p>
       )}
+      {!!temporary.length && !transient && (
+        <p>本次运行授权不能用于安装离线包，原有持久数据仍会保留。</p>
+      )}
+      {launchFailure && <p role="alert">{launchFailure}</p>}
       <div className="row">
         <Button
           appearance="primary"
@@ -377,245 +383,18 @@ export function Permission({
           </DialogSurface>
         </Dialog>
       )}
-      {native && entry.manifest.sdk === 5 && offline && offline !== "online" && grants && (
+      {supportsOffline && offline && offline !== "online" && grants && (
         <OfflineDownload
           key={`offline-${id}`}
           identity={identity(entry)}
-          authorized={consent && authorized(entry, grants)}
+          authorized={
+            consent && authorized(entry, grants) && temporary.length === 0 && !disabledReason
+          }
           busy={busy}
           run={run}
         />
       )}
     </section>
-  );
-}
-function LibraryView({
-  account,
-  value,
-  closers,
-  quit,
-  renew,
-}: {
-  account: Account;
-  value: Opened;
-  closers: NoteClosers;
-  quit: () => void;
-  renew: (draft?: string) => Promise<void>;
-}) {
-  const ref = useRef<HTMLElement>(null);
-  const launchAccount = useRef(account);
-  const { ui, dialog } = useSecureDialog(account, value.entry, ref);
-  const [note, edit] = useState("");
-  const savedNote = useRef("");
-  const draft = useRef<string | undefined>(undefined);
-  const [revision, set] = useState<number | null>(null);
-  const [status, tell] = useState("");
-  const [pending, wait] = useState(false);
-  const [update, notify] = useState<Update | null>(null);
-  const [attachments, expose] = useState<ReturnType<typeof dream>["files"]>();
-  const handle = useRef<ReturnType<typeof dream> | null>(null);
-  const callbacks = useRef({ quit, renew });
-  callbacks.current = { quit, renew };
-  useEffect(() => {
-    const node = ref.current;
-    if (!node) return;
-    let live = true;
-    let replacing = false;
-    const info = environment(node);
-    const host = bindHost(
-      identity(value.entry),
-      info.current(),
-      () => rpc("capabilities", { dream: value.entry.id }),
-      rpc,
-      async () => {
-        await callbacks.current.renew(draft.current);
-        replacing = true;
-      },
-      () => {
-        if (live && !replacing) callbacks.current.quit();
-      },
-      sealedHost(launchAccount.current, identity(value.entry), value.epoch, ui),
-    );
-    const sdk = dream(host.bridge);
-    handle.current = sdk;
-    expose(sdk.files);
-    const stop = info.listen(host.resize);
-    const trace = import.meta.env.DEV
-      ? sdk.subscribeEnv((next) => {
-          node.dispatchEvent(new CustomEvent("ddh-environment", { detail: next, bubbles: true }));
-        })
-      : undefined;
-    if (import.meta.env.DEV)
-      node.dispatchEvent(
-        new CustomEvent("ddh-environment", { detail: sdk.getEnvSnapshot(), bubbles: true }),
-      );
-    sdk.app.onUpdateAvailable(notify);
-    sdk.app.onUpdateRequired(notify);
-    const stopVersions = watchEdition({ ...identity(value.entry), epoch: value.epoch }, (event) => {
-      if (!live) return;
-      if (event.state === "DENIED" || event.state === "VERSION_REVOKED") {
-        refreshPermissions(value.entry.id);
-        host.close();
-      } else if (event.epoch !== value.epoch) {
-        set(null);
-        tell("数据已回档，请复制草稿后重新打开。");
-      } else host.notify(event);
-    });
-    const check = () =>
-      sdk.app.checkUpdate().catch((e) => {
-        if (!live) return;
-        if (
-          [
-            "DENIED",
-            "CAPABILITY_DISABLED",
-            "APPROVAL_REQUIRED",
-            "POLICY_DENIED",
-            "SIGNED_OUT",
-            "INVALID_PACKAGE",
-            "UNVERIFIED_BUILD",
-            "PROTOCOL_DISABLED",
-            "PROTOCOL_INCOMPATIBLE",
-            "PROTOCOL_HELD",
-          ].includes(e.message)
-        ) {
-          refreshPermissions(value.entry.id);
-          host.close();
-        } else if (e.message === "DATA_GENERATION_CHANGED") {
-          set(null);
-          tell("数据已回档，请复制草稿后重新打开。");
-        } else if (e.message !== "UPDATE_REQUIRED") tell("暂时无法检查版本，请检查网络。");
-      });
-    const poller = startVisiblePoll(
-      async () => {
-        await check();
-      },
-      { intervalMs: 30000, immediate: false },
-    );
-    if (value.notes)
-      void sdk.records
-        .read<string>("reading-notes")
-        .then((v) => {
-          if (live) {
-            savedNote.current = typeof v.value === "string" ? v.value : "";
-            edit(savedNote.current);
-            set(v.revision);
-          }
-        })
-        .catch(() => {
-          if (live) tell("未能读取笔记。请检查权限后重新打开。");
-        });
-    return () => {
-      live = false;
-      host.close();
-      handle.current = null;
-      stopVersions();
-      stop();
-      trace?.();
-      poller.stop();
-    };
-  }, [value.entry, value.epoch, value.notes, ui]);
-
-  async function save() {
-    if (!handle.current || revision === null || pending || update?.state === "UPDATE_REQUIRED")
-      return false;
-    const host = handle.current;
-    wait(true);
-    try {
-      const result = await host.records.write("reading-notes", note, revision);
-      if (host !== handle.current) return false;
-      savedNote.current = note;
-      draft.current = undefined;
-      set(result.revision);
-      tell("已保存");
-      return true;
-    } catch (e) {
-      if (host !== handle.current) return false;
-      const cause = e instanceof Error ? e.message : "";
-      if (cause === "DENIED") {
-        callbacks.current.quit();
-        return false;
-      }
-      tell(
-        cause === "WRITE_CONFLICT"
-          ? "笔记已在其他地方更新，请先复制草稿再重新打开。"
-          : "未能保存，请先保留这份草稿。",
-      );
-      return false;
-    } finally {
-      wait(false);
-    }
-  }
-  return (
-    <article className="library stack" aria-label={value.entry.title} ref={ref} tabIndex={-1}>
-      {update && (
-        <div className="panel">
-          <p>
-            {update.state === "UPDATE_REQUIRED"
-              ? "版本已过期，请复制草稿，30 秒后将重新打开。"
-              : "有新版可用。"}
-          </p>
-          <Button
-            onClick={() =>
-              void handle.current?.app
-                .restart()
-                .catch(() => tell("新版尚未就绪，草稿仍保留在本窗口。"))
-            }
-          >
-            重新打开
-          </Button>
-        </div>
-      )}
-      <h2>{value.entry.title}</h2>
-      {dialog}
-      {import.meta.env.DEV && (
-        <EncryptionDemo key={value.entry.digest} api={() => handle.current?.e2ee} />
-      )}
-      {value.data.format === "daydream.library/1" &&
-        value.data.books.map((book, i) => (
-          <div className="bookLine" key={String(i) + book.title}>
-            <BookOpenRegular />
-            <span>
-              <strong>{book.title}</strong>
-              <small>{book.author}</small>
-            </span>
-          </div>
-        ))}
-      {value.notes && (
-        <>
-          <NoteCloseGuard
-            id={value.entry.id}
-            closers={closers}
-            dirty={draft.current !== undefined}
-            busy={pending}
-            readonly={revision === null || update?.state === "UPDATE_REQUIRED"}
-            save={save}
-            quit={quit}
-          />
-          <Field label="阅读笔记">
-            <Textarea
-              value={note}
-              rows={5}
-              maxLength={8000}
-              disabled={revision === null || pending}
-              onChange={(e) => {
-                draft.current = e.target.value === savedNote.current ? undefined : e.target.value;
-                edit(e.target.value);
-                tell("");
-              }}
-            />
-          </Field>
-          <Button
-            appearance="primary"
-            onClick={save}
-            disabled={revision === null || pending || update?.state === "UPDATE_REQUIRED"}
-          >
-            保存笔记
-          </Button>
-        </>
-      )}
-      <output>{status}</output>
-      {attachments && <Attachments files={attachments} dreamId={value.entry.id} />}
-    </article>
   );
 }
 export function Workspace({
@@ -665,8 +444,10 @@ export function Workspace({
             (capsule) =>
               capsule.dataset.dreamWindow === focusTarget.id && !capsule.closest("[hidden]"),
           )
-          ?.parentElement?.querySelector<HTMLElement>(".library");
-    target?.focus({ preventScroll: true });
+          ?.parentElement?.querySelector<HTMLElement>(".programView");
+    if (target && !target.contains(target.ownerDocument.activeElement)) {
+      target.focus({ preventScroll: true });
+    }
   }, [focusTarget]);
   const [surface, measure] = useState<Environment>();
   useLayoutEffect(() => {
@@ -680,7 +461,7 @@ export function Workspace({
     return !r || !surface || windowPolicy(r, surface).allowed.includes(mode);
   }
   const [selected, choose] = useState("");
-  const [percent, ratio] = useState(49);
+  const [requestedPercent, ratio] = useState(49);
   const [parallel, pair] = useState("");
   const [overrides, assignMode] = useState<Record<string, boolean>>({});
   const scope = `${selected}-${layout}-${width < height ? "portrait" : "landscape"}`;
@@ -702,8 +483,23 @@ export function Workspace({
   const forced = import.meta.env.DEV && ["split", "fullscreen", "window"].includes(simulation);
   const docked = tabs.filter((t) => !outside.current.has(t.entry.id));
   const active = docked.find((t) => t.entry.id === selected) ?? docked[0];
+  const activeRequirements =
+    active?.data.format === "daydream.dream/1" ? active.data.requirements : undefined;
+  const direction = displayDirection(surface, activeRequirements);
+  useLayoutEffect(() => {
+    updateDisplay(direction);
+  }, [direction]);
+  useLayoutEffect(() => () => updateDisplay("shell"), []);
+  const split = surface && splitPosition(surface, activeRequirements, requestedPercent);
+  const percent = split?.value ?? requestedPercent;
   const canSplit = layout !== "phone" && width >= 560;
-  const auto = width < 700 || (layout === "tablet" && width < height);
+  const auto = layout === "tablet" && width <= height;
+  function available(entry: Listing, mode: Mode) {
+    if (!permits(entry, mode)) return false;
+    if (!surface || !requirements(entry)) return true;
+    const fit = assess(entry, surface, percent, mode);
+    return !fit.blocked && !!fit.available?.includes(mode);
+  }
   const projected =
     active &&
     surface &&
@@ -728,7 +524,7 @@ export function Workspace({
           (permits(active.entry, "fullscreen") && (override ?? auto)));
   const mocked = forced && simulation === "window";
   const showTabs = desktop && !mocked;
-  const pairable = docked.filter((t) => permits(t.entry, "split"));
+  const pairable = docked.filter((t) => available(t.entry, "split"));
   const canPair =
     showTabs &&
     active &&
@@ -742,13 +538,13 @@ export function Workspace({
   }
   function pop(id: string) {
     const tab = tabs.find((t) => t.entry.id === id);
-    if (!tab || !desktop || forced || outside.current.has(id) || !permits(tab.entry, "window"))
+    if (!tab || !desktop || forced || outside.current.has(id) || !available(tab.entry, "window"))
       return;
     const r = requirements(tab.entry);
     const handle = detach(
       tab.entry.title,
       () => merge(id),
-      surface && r ? spaces(surface, r, percent).window : undefined,
+      surface && r ? spaces(surface, hostRequirements(r, surface), percent).window : undefined,
     );
     if (!handle) {
       tell("窗口未能打开。请允许此站点弹出窗口，再试一次。");
@@ -775,8 +571,21 @@ export function Workspace({
     const leases = owners.current;
     const list = outside.current;
     const pending = closing.current;
+    const generation = !native && !browserBackend() ? context() : undefined;
+    let closed = false;
+    const closeRemote = (event?: PageTransitionEvent) => {
+      if (!generation || closed || event?.persisted || context() !== generation) return;
+      closed = true;
+      for (const tab of latest.current.tabs) {
+        if (leases.has(tab.entry.id))
+          void rpc("close", { dream: tab.entry.id, session: tab.local.session }).catch(() => {});
+      }
+    };
+    if (generation) window.addEventListener("pagehide", closeRemote);
     return () => {
       live.current = false;
+      if (generation) window.removeEventListener("pagehide", closeRemote);
+      closeRemote();
       for (const lease of leases.values()) lease.release();
       leases.clear();
       for (const h of list.values()) h.dispose();
@@ -808,7 +617,7 @@ export function Workspace({
     set((prev) => {
       if (!v) return prev.filter((t) => t.entry.id !== id);
       if (!prev.some((t) => t.entry.id === id)) return [...prev, v];
-      return prev.map((t) => (t.entry.id === id && t.notes !== v.notes ? v : t));
+      return prev;
     });
     if (v && handle) handle.win.focus();
     else if (v) {
@@ -817,15 +626,52 @@ export function Workspace({
     } else {
       if (id === active?.entry.id || handle) requestFocus({ id, restore: true });
       if (id === parallel) pair("");
-      void rpc("close", { dream: id }).catch(() => {});
+      const prior = tabs.find((t) => t.entry.id === id);
+      if (prior) void rpc("close", { dream: id, session: prior.local.session }).catch(() => {});
     }
   };
   type Assisted = { task: Task; check: () => Promise<void> };
-  const open = async (entry: Listing, notes: boolean, grants?: string[], assist?: Assisted) => {
+  function preflight(entry: Listing, preferred?: Mode) {
+    if (!desk.current) throw Error("CLOSED");
+    const env = environment(desk.current).current().effectiveEnvironment;
+    const fit = assess(entry, env, percent, preferred, undefined, me.webCapabilities);
+    if (fit.blocked) throw new LaunchError(fit.blocked);
+    if (!fit.mode || (forced && !fit.available?.includes(env.mode)))
+      throw new LaunchError("当前窗口模式不在此版本支持范围内。");
+    const raw = requirements(entry);
+    if (!raw) throw Error("INVALID_PACKAGE");
+    return { env, fit, r: hostRequirements(raw, env) };
+  }
+  const retainLocalData = me.loginChoices?.pending
+    ? undefined
+    : me.loginChoices?.retention?.retainLocalData;
+  async function verifyConditions(entry: Listing, preferred?: Mode) {
+    const { env, r } = preflight(entry, preferred);
+    const transient = temporaryJournal(entry, retainLocalData);
+    const storage = !transient && Boolean(r.localState || entry.manifest.localObjects === true);
+    const [access, status] = await Promise.all([
+      requiresPolicy(entry, env) ? readHostPolicy(entry.id) : undefined,
+      storage ? rpc<{ canStore?: boolean }>("offlineStatus", { dream: entry.id }) : undefined,
+    ]);
+    if (storage && status?.canStore !== true)
+      throw new LaunchError("请先为这个账号开启本机数据保留。");
+    const fresh = preflight(entry, preferred);
+    const policy =
+      !access && requiresPolicy(entry, fresh.env) ? await readHostPolicy(entry.id) : access;
+    const fit = assess(entry, fresh.env, percent, preferred, policy, me.webCapabilities);
+    if (fit.blocked) throw new LaunchError(fit.blocked);
+    return { ...fresh, fit };
+  }
+  const open = async (
+    entry: Listing,
+    grants?: string[],
+    temporary?: string[],
+    activation?: Assisted | { shortcut: () => boolean },
+  ) => {
+    const assist = activation && "task" in activation ? activation : undefined;
+    const shortcut = activation && "shortcut" in activation ? activation.shortcut : undefined;
     const id = entry.id;
-    if (!supported(entry)) throw Error("SDK_INCOMPATIBLE");
     const running = tabs.find((t) => t.entry.id === id);
-    if (grants && running && notes !== running.notes) throw Error("CLOSE_TO_CHANGE");
     const focus = () => {
       if (!live.current) return;
       const out = outside.current.get(id);
@@ -845,17 +691,29 @@ export function Workspace({
             !outside.current.has(id),
         );
       if (assist && namedPage(assist.task)) pageSpec(running.data, assist.task);
-      await rpc("check", identity(running.entry));
-      await assist?.check();
-      focus();
+      if (!activation) focus();
+      // A compatible update may leave the older package running with unsaved work.
+      // Check that exact run before a shortcut brings the window to the foreground.
+      const status = await rpc<{ epoch: number }>("check", {
+        ...identity(running.entry),
+        epoch: running.epoch,
+      });
+      if (assist) await assist.check();
+      if (shortcut) {
+        if (
+          !shortcut() ||
+          !owners.current.has(id) ||
+          !latest.current.tabs.some(
+            (t) => t.entry.id === id && t.local.session === running.local.session,
+          )
+        )
+          return;
+        if (status.epoch !== running.epoch) throw Error("DATA_GENERATION_CHANGED");
+      }
+      if (activation) focus();
       return;
     }
-    if (!desk.current) throw Error("SDK_INCOMPATIBLE");
-    const env = environment(desk.current).current().effectiveEnvironment;
-    const fit = assess(entry, env, percent);
-    if (fit.blocked || (forced && fit.available && !fit.available.includes(env.mode)))
-      throw Error("SDK_INCOMPATIBLE");
-    const r = requirements(entry);
+    const { env, fit, r } = preflight(entry);
     if (assist) ensure(fit.mode !== "window" && !grants);
     const popup =
       !forced && fit.mode === "window" && r
@@ -866,31 +724,35 @@ export function Workspace({
     let adopted = false;
     try {
       const lease = await reserve(scopeOf(me), id, () => {
-        void rpc("check", identity(entry))
-          .then(focus)
-          .catch(() => {});
+        const current = latest.current.tabs.find((tab) => tab.entry.id === id);
+        if (current) void latest.current.open(current.entry).catch(() => {});
+        else focus();
       });
       if (!lease) throw Error("ALREADY_RUNNING");
       try {
         if (!live.current) return;
+        if (shortcut && !shortcut()) throw Error("CLOSED");
         owners.current.set(id, lease);
-        if (grants) {
-          if (entry.manifest.sdk === 5) {
-            if (!authorized(entry, grants))
-              await rpc("allowProgram", {
-                dream: id,
-                digest: entry.digest,
-                ...reviewProgram(features(entry), grants),
-              });
-          } else
-            for (const cap of ["open", "read", "write"]) {
-              const want = cap === "open" || notes;
-              if (want !== grants.includes(cap))
-                await rpc(want ? "grant" : "revoke", { dream: id, cap });
-            }
+        const current = () =>
+          live.current && owners.current.get(id) === lease && (!shortcut || shortcut());
+        await verifyConditions(entry);
+        if (!current()) throw Error("CLOSED");
+        if (grants && !authorized(entry, grants)) {
+          await rpc("allowProgram", {
+            dream: id,
+            digest: entry.digest,
+            ...reviewProgram(features(entry), grants, temporary),
+          });
         }
         await assist?.check();
-        const ready = await start(entry, notes);
+        if (!current()) throw Error("CLOSED");
+        const ready = await start(entry);
+        const release = () =>
+          rpc("close", { dream: id, session: ready.local.session }).catch(() => {});
+        if (!current()) {
+          await release();
+          throw Error("CLOSED");
+        }
         if (assist) {
           try {
             ensure(
@@ -899,7 +761,7 @@ export function Workspace({
             if (namedPage(assist.task)) pageSpec(ready.data, assist.task);
             await assist.check();
           } catch (e) {
-            await rpc("close", { dream: id }).catch(() => {});
+            await release();
             throw e;
           }
         }
@@ -913,7 +775,7 @@ export function Workspace({
             !forced &&
             !fit.available?.some((m) => m !== "window")
           ) {
-            await rpc("close", { dream: id }).catch(() => {});
+            await release();
             throw Error("WINDOW_REQUIRED");
           }
           show(id, ready);
@@ -933,15 +795,27 @@ export function Workspace({
   latest.current = { open, me, launch, tabs };
   useEffect(() => {
     let cancelled = false;
-    if (latest.current.me.product !== "traveler") return;
+    if (me.product !== "traveler") return;
+    const current = () => {
+      const next = latest.current;
+      return (
+        live.current &&
+        !cancelled &&
+        next.launch === launch &&
+        next.me.product === "traveler" &&
+        next.me.id === me.id &&
+        next.me.instance === me.instance &&
+        next.me.context === me.context
+      );
+    };
     let poller: VisiblePollHandle | undefined;
     async function poll(signal: AbortSignal) {
       try {
         const result: { focus: string[]; shortcut?: string } = await post("focus", {}, signal);
-        if (result.shortcut && !cancelled && desktopShortcut(result.shortcut)) await consume();
+        if (result.shortcut && current() && desktopShortcut(result.shortcut)) await consume();
         for (const id of result.focus) {
           const target = latest.current.tabs.find((t) => t.entry.id === id);
-          if (target && !signal.aborted) await latest.current.open(target.entry, target.notes);
+          if (target && !signal.aborted) await latest.current.open(target.entry);
         }
       } catch {
         // The SDK heartbeat handles authorization loss. Never start a new
@@ -949,8 +823,9 @@ export function Workspace({
       }
     }
     async function visit() {
+      const startingTabs = latest.current.tabs;
       const target = await requested(latest.current.me);
-      if (cancelled || !target || latest.current.launch !== launch) return;
+      if (!current() || !target) return;
       report("");
       mismatch(!!target.mismatch);
       if (target.mismatch) {
@@ -968,41 +843,53 @@ export function Workspace({
         if (item.id) await rpc("pushInbox", { op: "ack", id: item.id });
         return;
       }
-      const items = await rpc<Listing[]>("catalog");
-      const item = items.find((x) => x.id === target.id);
+      if (!target.id) return;
+      const previous = startingTabs.find((tab) => tab.entry.id === target.id);
+      const item = await client(rpc).listing(target.id);
+      if (!current()) return;
+      const running = latest.current.tabs.find((tab) => tab.entry.id === target.id);
+      // Closing or replacing the previous run also retires its pending shortcut.
+      if (previous && previous.local.session !== running?.local.session) return;
       if (!item || !supported(item)) {
-        if (!cancelled) report("梦境已下架或当前环境不兼容，请在梦境大厅查看。");
+        report("梦境已下架或当前环境不兼容，请在梦境大厅查看。");
         return;
       }
-      const grants = await rpc<string[]>("permissions", { dream: item.id });
-      if (cancelled) return;
-      if (!authorized(item, grants)) {
-        report("快捷方式不能代替授权，请先在梦境详情页确认。");
-        return;
+      if (!running) {
+        const grants = await rpc<string[]>("permissions", { dream: item.id });
+        if (!current()) return;
+        if (!authorized(item, grants)) {
+          report("快捷方式不能代替授权，请先在梦境详情页确认。");
+          return;
+        }
+        if (!(await confirmTerms(item, rpc, me.instance))) throw Error("DREAM_TERMS_REQUIRED");
       }
-      await latest.current.open(item, grants.includes("read") && grants.includes("write"));
+      if (current()) await latest.current.open(item, undefined, undefined, { shortcut: current });
     }
     async function consume() {
       try {
         await visit();
       } catch (error) {
         const message = error instanceof Error ? error.message : "";
-        if (!cancelled)
+        if (current())
           report(
-            message === "ALREADY_RUNNING"
-              ? "梦境已在其他窗口打开，请查看原窗口。"
-              : message === "WINDOW_REQUIRED"
-                ? "此梦境需要独立窗口，请在详情页中打开并允许弹窗。"
-                : message === "SDK_INCOMPATIBLE"
-                  ? "此梦境与当前设备或窗口不兼容，请在详情页核对运行要求。"
-                  : "快捷方式未能打开，请核对账号、权限和最新版本。",
+            error instanceof LaunchError
+              ? error.message
+              : message === "DREAM_TERMS_REQUIRED"
+                ? "请先在梦境详情页阅读隐私规则并确认本版协议。"
+                : message === "ALREADY_RUNNING"
+                  ? "梦境已在其他窗口打开，请查看原窗口。"
+                  : message === "WINDOW_REQUIRED"
+                    ? "此梦境需要独立窗口，请在详情页中打开并允许弹窗。"
+                    : message === "SDK_INCOMPATIBLE"
+                      ? "此梦境与当前设备或窗口不兼容，请在详情页核对运行要求。"
+                      : "快捷方式未能打开，请核对账号、权限和最新版本。",
           );
       }
     }
     // Finish validating the current activation, including the cold-start
     // target, before asking the native listener for another shortcut.
     void consume().then(() => {
-      if (windowsClient && !cancelled) {
+      if (windowsClient && current()) {
         poller = startVisiblePoll(poll, { intervalMs: 900, immediate: true });
       }
     });
@@ -1010,27 +897,26 @@ export function Workspace({
       cancelled = true;
       poller?.stop();
     };
-  }, [launch]);
+  }, [launch, me.id, me.instance, me.context, me.product]);
   async function assistOpen(task: Task, check: () => Promise<void>) {
-    const catalog = await rpc<Listing[]>("catalog");
-    const target = catalog.find((e) => e.id === task.dream && e.digest === task.digest);
-    ensure(target && supported(target) && target.manifest.sdk === 5);
+    const target = await client(rpc).listing(task.dream);
+    ensure(target && supported(target) && target.digest === task.digest);
     const permissions = await rpc<string[]>("permissions", { dream: target.id });
     ensure(authorized(target, permissions));
     await check();
-    await latest.current.open(target, false, undefined, { task, check });
+    await latest.current.open(target, undefined, undefined, { task, check });
   }
   async function openNotice(item: Pick<PushItem, "dream" | "digest" | "epoch">) {
-    const catalog = await rpc<Listing[]>("catalog");
-    const entry = catalog.find((x) => x.id === item.dream && x.digest === item.digest);
-    if (!entry || !supported(entry)) throw Error("VERSION_REVOKED");
+    const entry = await client(rpc).listing(item.dream);
+    if (!entry || !supported(entry) || entry.digest !== item.digest) throw Error("VERSION_REVOKED");
     const granted = await rpc<string[]>("permissions", { dream: item.dream });
     if (!authorized(entry, granted)) throw Error("CONSENT_REQUIRED");
     const result = await rpc<{ epoch: number }>("check", identity(entry));
     if (result.epoch !== item.epoch) throw Error("DATA_GENERATION_CHANGED");
-    await latest.current.open(entry, false);
+    await latest.current.open(entry);
   }
   function requestClose(id: string) {
+    if (review.cancel(id)) return;
     const reviewDraft = noteClosers.get(id);
     if (reviewDraft) reviewDraft();
     else show(id, null);
@@ -1045,7 +931,7 @@ export function Workspace({
         }
       : undefined,
   );
-  const launcher = { open, close: (id: string) => show(id, null) };
+  const launcher: Launcher = { open, close: (id) => show(id, null), retainLocalData };
   const resize = (n: number) => ratio(Math.min(68, Math.max(35, Math.round(n))));
   const paneWidth = active && !full ? Math.round((percent * width) / 100) : width;
   const content = (
@@ -1104,7 +990,7 @@ export function Workspace({
                   >
                     {entry.title}
                   </Button>
-                  {(permits(entry, "split") || permits(entry, "fullscreen")) && (
+                  {(available(entry, "split") || available(entry, "fullscreen")) && (
                     <Button
                       size="small"
                       appearance="subtle"
@@ -1124,8 +1010,8 @@ export function Workspace({
           type="range"
           className="splitGrip"
           aria-label="酒店宽度"
-          min={35}
-          max={68}
+          min={split?.lower ?? 35}
+          max={split?.upper ?? 68}
           value={percent}
           onPointerDown={(e) => {
             e.preventDefault();
@@ -1212,35 +1098,98 @@ export function Workspace({
             const owner = JSON.stringify([me.instance, me.id, me.context, id, t.epoch]);
             const renew = async (text?: string) => {
               const lease = owners.current.get(id);
-              const current = () => !!lease && live.current && lease === owners.current.get(id);
-              if (!current()) throw Error("CLOSED");
-              const entry = (await rpc<Listing[]>("catalog")).find((a) => a.id === id);
+              const current = () =>
+                !!lease &&
+                live.current &&
+                lease === owners.current.get(id) &&
+                latest.current.tabs.some((tab) => tab.local.session === t.local.session);
+              const guard = () => {
+                if (!current()) throw Error("CLOSED");
+              };
+              guard();
+              const entry = await client(rpc).listing(id);
+              guard();
               if (!entry) throw Error("UNAVAILABLE");
-              if (entry.digest === t.entry.digest) throw Error("UNAVAILABLE");
-              if (entry.manifest.sdk === 5 && supported(entry)) {
-                const granted = await rpc<string[]>("permissions", { dream: id });
-                if (!current() || !granted.includes("open")) throw Error("DENIED");
-                const allow = features(entry);
-                const missing = allow.filter((cap) => !granted.includes(cap));
-                if (missing.length) {
-                  if (!(await review.request(entry, missing)) || !current()) throw Error("DENIED");
-                  await rpc("allowProgram", {
-                    dream: id,
-                    digest: entry.digest,
-                    allow,
-                    review: missing,
+              await verifyConditions(entry, surfaceMode);
+              guard();
+              if (!(await confirmTerms(entry, rpc, me.instance))) {
+                guard();
+                if (!(await review.terms(entry))) throw Error("DREAM_TERMS_REQUIRED");
+              }
+              guard();
+              const granted = await rpc<string[]>("permissions", { dream: id, detail: true });
+              guard();
+              if (!granted.includes("open")) throw Error("DENIED");
+              const allow = features(entry);
+              const missing = allow.filter((cap) => !granted.includes(cap));
+              if (missing.length) {
+                const modules = granted
+                  .filter((cap) => cap.startsWith("reviewModule:"))
+                  .map((cap) => cap.slice("reviewModule:".length));
+                if (!(await review.request(entry, missing, modules)))
+                  throw Error("CONSENT_REQUIRED");
+                guard();
+                const once = missing.filter(
+                  (cap) => cap === "localCompute" || cap === "localState",
+                );
+                await rpc("allowProgram", {
+                  dream: id,
+                  digest: entry.digest,
+                  ...reviewProgram(allow, granted, once),
+                });
+                refreshPermissions(id);
+              }
+              guard();
+              // Reading terms or considering permissions may take minutes.
+              // Do not substitute a newer target or rely on stale geometry.
+              const latestEntry = await client(rpc).listing(id);
+              guard();
+              if (latestEntry?.digest !== entry.digest) throw Error("UNAVAILABLE");
+              const { fit, r, env } = await verifyConditions(latestEntry, surfaceMode);
+              guard();
+              const detached = outside.current.get(id);
+              const needsWindow = !forced && fit.available?.every((mode) => mode === "window");
+              const popup: { handle?: Detached } = {};
+              let adopted = false;
+              try {
+                if (needsWindow && !detached) {
+                  const approved = await review.openWindow(entry, () => {
+                    if (!current()) return false;
+                    popup.handle =
+                      detach(entry.title, () => merge(id), spaces(env, r, percent).window) ??
+                      undefined;
+                    return !!popup.handle;
                   });
+                  guard();
+                  if (!approved || !popup.handle || popup.handle.win.closed)
+                    throw Error("WINDOW_REQUIRED");
                 }
+                const next = await start(latestEntry, t);
+                if (!current()) {
+                  void rpc("close", { dream: id, session: next.local.session }).catch(() => {});
+                  throw Error("CLOSED");
+                }
+                if (popup.handle) {
+                  outside.current.set(id, popup.handle);
+                  adopted = true;
+                  update((n) => n + 1);
+                } else if (detached && !fit.available?.includes("window")) merge(id);
+                if (fit.mode === "fullscreen") pair("");
+                // After restore, old text remains outside the new data generation.
+                const recovered =
+                  next.epoch !== t.epoch
+                    ? undefined
+                    : text !== undefined
+                      ? { owner, text }
+                      : t.recovered;
+                set((prev) =>
+                  prev.map((item) =>
+                    item.local.session === t.local.session ? { ...next, recovered } : item,
+                  ),
+                );
+              } finally {
+                if (!adopted) popup.handle?.dispose();
               }
-              if (!current()) throw Error("CLOSED");
-              const next = await start(entry, t.notes);
-              if (!current()) throw Error("CLOSED");
-              if (next.epoch !== t.epoch) {
-                set((prev) => prev.map((item) => (item === t ? next : item)));
-                return;
-              }
-              const recovered = text !== undefined ? { owner, text } : t.recovered;
-              set((prev) => prev.map((item) => (item === t ? { ...next, recovered } : item)));
             };
             return (
               <Surface
@@ -1257,7 +1206,7 @@ export function Workspace({
                   aria-label={`${t.entry.title} 窗口操作`}
                 >
                   {out
-                    ? (permits(t.entry, "split") || permits(t.entry, "fullscreen")) && (
+                    ? (available(t.entry, "split") || available(t.entry, "fullscreen")) && (
                         <Button
                           icon={<ArrowEnterLeftRegular />}
                           appearance="subtle"
@@ -1268,7 +1217,7 @@ export function Workspace({
                       )
                     : !forced &&
                       desktop &&
-                      permits(t.entry, "window") && (
+                      available(t.entry, "window") && (
                         <Button
                           appearance="subtle"
                           icon={<OpenRegular />}
@@ -1279,8 +1228,8 @@ export function Workspace({
                       )}
                   {!out &&
                     !forced &&
-                    canSplit &&
-                    permits(t.entry, full ? "split" : "fullscreen") && (
+                    (canSplit || (!full && layout !== "phone")) &&
+                    available(t.entry, full ? "split" : "fullscreen") && (
                       <Button
                         appearance="subtle"
                         icon={full ? <ArrowMinimizeRegular /> : <ArrowMaximizeRegular />}
@@ -1321,30 +1270,19 @@ export function Workspace({
                     </Button>
                   </aside>
                 )}
-                {t.data.format === "daydream.dream/1" ? (
-                  <ProgramView
-                    backHandlers={programBack}
-                    account={me}
-                    closers={noteClosers}
-                    key={`${t.entry.digest}/${t.epoch}`}
-                    entry={t.entry}
-                    program={t.data}
-                    peerOpen={openNotice}
-                    local={t.local}
-                    identity={{ ...identity(t.entry), epoch: t.epoch }}
-                    quit={() => show(id, null)}
-                    renew={renew}
-                  />
-                ) : (
-                  <LibraryView
-                    key={`${t.entry.digest}/${t.epoch}`}
-                    account={me}
-                    value={t}
-                    closers={noteClosers}
-                    quit={() => show(id, null)}
-                    renew={renew}
-                  />
-                )}
+                <ProgramView
+                  backHandlers={programBack}
+                  account={me}
+                  closers={noteClosers}
+                  key={t.local.session}
+                  entry={t.entry}
+                  program={t.data}
+                  peerOpen={openNotice}
+                  local={t.local}
+                  identity={{ ...identity(t.entry), epoch: t.epoch }}
+                  quit={() => show(id, null)}
+                  renew={renew}
+                />
               </Surface>
             );
           })}

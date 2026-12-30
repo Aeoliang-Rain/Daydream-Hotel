@@ -29,6 +29,14 @@ const generic = new Set([
   "用户信息",
   "私人数据",
   "用于优化体验",
+  "提高用户体验",
+  "优化用户体验",
+  "业务需要",
+  "功能需要",
+  "提供服务",
+  "用于测试",
+  "improveuserexperience",
+  "providebetterservice",
   "优化体验",
   "personaldata",
   "private",
@@ -68,7 +76,9 @@ export function validResourcePrivacy(r: Resource) {
     r.classification === "private" &&
     !!p &&
     Object.keys(p).every((k) => ["contents", "revision", "purpose"].includes(k)) &&
-    label(p.purpose) &&
+    concrete(p.purpose) &&
+    p.purpose !== r.label &&
+    p.purpose !== r.id &&
     Number.isInteger(p.revision) &&
     p.revision > 0 &&
     p.revision <= 4294967295 &&

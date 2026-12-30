@@ -1,21 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import {
-  cpSync,
-  existsSync,
-  linkSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { inspectPackage, safeBox } from "./box-policy.mjs";
 import { sync } from "./branch-sync.mjs";
 import { checkWorkflow, gate, oid, repository, workflows } from "./check-isolation-gate.mjs";
 import { testDesktopSteps, testSteps } from "./test-ci.mjs";
@@ -704,99 +692,6 @@ try {
   assert.deepEqual(recovery, ["pulls/7", "git/ref/heads/main"]);
   assert.equal(sent, 1);
   testSteps(yaml, pull, pr);
-  cpSync(join(cwd, "templates"), "templates", { recursive: true });
-  execFileSync(process.execPath, [join(cwd, "scripts/miniapp-cli.mjs"), "new", "example"]);
-  safeBox("example");
-  const box = "miniapps/example/";
-  assert.equal(JSON.parse(readFileSync(`${box}package.json`)).license, "MIT");
-  assert.deepEqual(
-    readFileSync(`${box}LICENSE`),
-    readFileSync("templates/miniapp-starter/LICENSE"),
-  );
-  const reject = (script, ...args) => {
-    const r = spawnSync(process.execPath, [join(cwd, "scripts", script), ...args], {
-      encoding: "utf8",
-    });
-    assert.equal(r.status, 1, r.stdout + r.stderr);
-  };
-  const invalidBox = () => {
-    reject("miniapp-cli.mjs", "check", "example");
-    reject("check-guards.mjs", "--miniapp", "example");
-  };
-  for (const file of ["index.tsx", "package.json", "tsconfig.json", "manifest.json", "LICENSE"]) {
-    linkSync(box + file, "alias");
-    invalidBox();
-    unlinkSync("alias");
-    linkSync(join("templates/miniapp-starter", file), "alias");
-    reject("miniapp-cli.mjs", "new", "unmade");
-    assert(!existsSync("miniapps/unmade"));
-    unlinkSync("alias");
-  }
-  const pkgBytes = readFileSync(`${box}package.json`);
-  const incomplete = JSON.parse(pkgBytes);
-  incomplete.license = undefined;
-  writeFileSync(`${box}package.json`, JSON.stringify(incomplete));
-  invalidBox();
-  writeFileSync(`${box}package.json`, pkgBytes);
-  const licenseBytes = readFileSync(`${box}LICENSE`);
-  unlinkSync(`${box}LICENSE`);
-  invalidBox();
-  writeFileSync(`${box}LICENSE`, "MIT License\n");
-  invalidBox();
-  writeFileSync(`${box}LICENSE`, licenseBytes);
-  safeBox("example");
-  console.log(
-    "Rejected five project and five starter hard links, missing license field, missing and truncated LICENSE",
-  );
-  mkdirSync(`${box}sub`);
-  writeFileSync(`${box}sub/LICENSE`, "text");
-  assert.throws(() => safeBox("example"));
-  rmSync(`${box}sub/LICENSE`);
-  mkdirSync(join(temp, "outside"));
-  symlinkSync(join(temp, "outside"), `${box}sub/link`, "junction");
-  assert.throws(() => safeBox("example"));
-  unlinkSync(`${box}sub/link`);
-  writeFileSync(`${box}LICENSE`, Buffer.of(0));
-  assert.throws(() => safeBox("example"));
-  for (const pkg of [
-    { license: "MIT " },
-    { dependencies: { react: "1.0.0" } },
-    { scripts: { preinstall: "exit" } },
-  ])
-    assert.throws(() =>
-      inspectPackage({ private: true, license: "MIT", ...pkg }, "lockfileVersion: '9.0'"),
-    );
-  assert(!repository("invalid/../repo") && !repository("x/.") && repository(repo));
-  for (const pkg of [
-    { scripts: { install: "exit" } },
-    { dependencies: { x: "link:../x" } },
-    { dependencies: { x: "1.0.0" } },
-  ])
-    assert.throws(() => inspectPackage({ private: true, license: "MIT", ...pkg }));
-  assert.throws(() =>
-    inspectPackage(
-      { private: true, license: "MIT" },
-      "lockfileVersion: '9.0'\n  tarball: https://invalid",
-    ),
-  );
-  const validLock =
-    "lockfileVersion: '9.0'\nsettings:\n  excludeLinksFromLockfile: false\npackages:\n  example@1.0.0:\n    resolution: {integrity: sha512-abcd==}";
-  assert.deepEqual(
-    inspectPackage(
-      { private: true, license: "MIT", dependencies: { example: "1.0.0" } },
-      validLock,
-    ),
-    ["example"],
-  );
-  for (const invalid of [
-    "'tarball': /private",
-    "resolution: {directory: ./private}",
-    "specifier: file:local",
-    "version: git+ssh://invalid",
-  ])
-    assert.throws(() =>
-      inspectPackage({ private: true, license: "MIT" }, `${validLock}\n    ${invalid}`),
-    );
   for (const scenario of [
     "first",
     "query",
@@ -855,5 +750,5 @@ try {
   rmSync(temp, { recursive: true, force: true });
 }
 console.log(
-  "SHA-256 bootstrap, S/M checkout, squash proof, independent evidence, lease, package and lock checks passed",
+  "SHA-256 bootstrap, S/M checkout, squash proof, independent evidence, lease and lock checks passed",
 );

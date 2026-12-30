@@ -14,7 +14,7 @@
 - 旅者可分别授权本版本公开昵称和梦境头像。默认均关闭。头像是 `whale`、`moon`、`train` 或 `star`，没有外部图片地址。不得假定字段总存在。撤回后新读取和最终选人都会重新核对。已复制的资料无法远程收回，梦境应避免持久缓存。取消打开授权后旅者退出名录，重新进入不会恢复原有资料授权。
 - 管理员可分别限制 `memberDirectory`、`memberSelect` 和 `memberProfile`。角色和用户组不能扩大名录范围。首次上架与升级均遵循真实签名和权限检查。
 
-在独立的本机测试集群按 [回档测试准备](../src/recovery/README.md) 配置，再设置 `TRANSFER_MEMBERS=1`，运行 `node platform/transfer/check-recovery.mjs <酒店服务程序>`。本测试使用一次性账号和签名密钥，执行服务重启与同梦境升级。
+下述检查需使用酒店主仓源码。在主仓根目录按 `platform/src/recovery/README.md` 准备独立的本机测试集群，再设置 `TRANSFER_MEMBERS=1`，运行 `node platform/transfer/check-recovery.mjs <酒店服务程序>`。本测试使用一次性账号和签名密钥，执行服务重启与同梦境升级。
 
 ## 共享云端加密对象
 

@@ -11,6 +11,7 @@ import {
   manage,
 } from "../../../platform/sdk/src/policy";
 import { NetworkPanel } from "./NetworkPanel";
+import { NumberStepper } from "./NumberStepper";
 import { Audit, Budget, Directory, Preview, subjectName } from "./PolicyScope";
 import { RecordPolicyPanel } from "./RecordPolicyPanel";
 import { VaultPolicyPanel } from "./VaultPolicyPanel";
@@ -24,7 +25,6 @@ const names: Record<Action, string> = {
   fileRead: "读取有权访问的附件",
   fileUpload: "上传附件",
   fileDelete: "移除附件",
-  e2eeView: "受保护展示",
   e2eeRead: "授权读取加密正文",
   automationAction: "工具调用已声明动作",
   automationOpen: "工具打开梦境与传参",
@@ -109,7 +109,6 @@ const groups: { scope: "dream" | "traveler" | "studio"; name: string; actions: A
       "fileRead",
       "fileUpload",
       "fileDelete",
-      "e2eeView",
       "e2eeSend",
       "e2eeRead",
       "e2eeExport",
@@ -532,11 +531,12 @@ function Limits({
 }: { api: Api; execute: Execute; data: Settings; admin: boolean }) {
   const [scope, change] = useState<Level>(admin ? "person" : "member");
   const [key, pick] = useState("");
-  const target = key || null;
+  const shared = scope === "instance";
+  const target = shared ? null : key || null;
   const items = (scope === "dream" ? data.dreams : data.people) ?? [];
   const record = data.quotas?.find((q) => q.scope === scope && q.target === target);
   const base = data.quotas?.find((q) => q.scope === scope && !q.target);
-  const current = items.find((x) => x.id === target);
+  const current = shared ? data.instanceUsage : items.find((x) => x.id === target);
   const used = current?.used ?? 0;
   const reserved = current?.reserved ?? 0;
   const quota = record ?? base;
@@ -564,17 +564,24 @@ function Limits({
                   pick("");
                 }}
               >
+                <option value="instance">全酒店合计</option>
                 <option value="person">旅者总额</option>
                 <option value="dream">梦境总额</option>
               </Select>
             </Field>
           )}
-          <Field label={admin ? "额度对象" : levels.member}>
-            <Select value={key} onChange={(e) => pick(e.target.value)}>
-              <option value="">{admin ? "默认额度" : "选择本梦境成员"}</option>
-              <Choices items={items} />
-            </Select>
-          </Field>
+          {shared ? (
+            <p>
+              所有旅者和梦境共同使用这份额度。旅者总额和梦境总额分别限制每一位旅者和每一个梦境。
+            </p>
+          ) : (
+            <Field label={admin ? "额度对象" : levels.member}>
+              <Select value={key} onChange={(e) => pick(e.target.value)}>
+                <option value="">{admin ? "默认额度" : "选择本梦境成员"}</option>
+                <Choices items={items} />
+              </Select>
+            </Field>
+          )}
         </div>
         {(admin || key) && (
           <form
@@ -603,7 +610,7 @@ function Limits({
                   {quota && <> · 本层剩余 {Math.max(0, quota.bytes - used).toLocaleString()} B</>}
                 </>
               )}
-              。记录和附件按逻辑大小合计，历史另计。收紧后保留已有内容，可能取消在途上传。可新增量取各层剩余额度的最小值。
+              。记录、附件和密文投递按逻辑大小合计，历史另计。收紧后保留已有内容，可能取消在途上传。可新增量取各层剩余额度的最小值。
             </p>
             <div className="row">
               <Field label="存储总量（字节）">
@@ -624,13 +631,13 @@ function Limits({
                 />
               </Field>
               <Field label="单条记录上限（字节）">
-                <Input
+                <NumberStepper
+                  key={data.revision}
                   name="item"
-                  type="number"
+                  ariaLabel="单条记录上限（字节）"
                   min={0}
                   max={65536}
-                  required
-                  defaultValue={String(record?.item ?? base?.item ?? 65536)}
+                  value={record?.item ?? base?.item ?? 65536}
                 />
               </Field>
               {current && after !== undefined && Number.isSafeInteger(after) && after >= 0 && (
@@ -647,7 +654,7 @@ function Limits({
                     execute(() => api.quota(data.revision, { scope, target, inherit: true }))
                   }
                 >
-                  {key ? "恢复继承" : "移除默认额度"}
+                  {shared ? "移除全酒店存储额度" : key ? "恢复继承" : "移除默认额度"}
                 </Button>
               )}
             </div>
@@ -774,7 +781,9 @@ export function PolicyPanel({
           {product !== "traveler" && <VaultPolicyPanel product={admin ? "admin" : "studio"} />}
           {(admin || dream) && (
             <>
-              {data.management?.policy && <Directory api={api} execute={execute} data={data} />}
+              {data.management?.policy && (
+                <Directory api={api} execute={execute} data={data} dream={dream} />
+              )}
               {data.management?.quota && (
                 <Limits api={api} execute={execute} data={data} admin={admin} />
               )}

@@ -49,7 +49,8 @@ def run(b):
            const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:JSON.stringify({legal})});
           if(!r.ok)throw Error("login");
           const u=new URL((await r.json()).authorize);
-          if(u.origin!=='http://127.0.0.1:48542')throw Error("issuer");
+          if(u.origin!=='https://identity.example.test'||!/^[/]_ddh[/]start[/][A-Za-z0-9_-]{43}$/.test(u.pathname)||u.search||u.hash)throw Error("issuer");
+              u.href="http://127.0.0.1:48542"+u.pathname;
           location.href=u.href;
         }""")
         btn("梦境大厅").click()
@@ -190,7 +191,8 @@ def run(b):
            const r=await fetch('/client/login?mode=external',{method:'POST',headers:{'X-Daydream':'4','Content-Type':'application/json'},body:JSON.stringify({legal})});
               if(!r.ok)throw Error("login");
               const u=new URL((await r.json()).authorize);
-              if(u.origin!=='http://127.0.0.1:48542')throw Error("issuer");
+              if(u.origin!=='https://identity.example.test'||!/^[/]_ddh[/]start[/][A-Za-z0-9_-]{43}$/.test(u.pathname)||u.search||u.hash)throw Error("issuer");
+              u.href="http://127.0.0.1:48542"+u.pathname;
               location.href=u.href;
             }""")
             second_btn("梦境大厅").click()

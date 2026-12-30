@@ -27,6 +27,9 @@ class Site:
             "publicOrigin": config["origin"],
             "publicPath": config["path"],
             "native": False,
+            "modes": ["external"],
+            "architecture": config["runtime"],
+            "site": "hotel",
             "approvalOrigin": "https://identity.example.test",
         }
         self.fetched = {}
@@ -44,7 +47,7 @@ class Site:
             self.fetched[self.name] = hashlib.sha256(self.body).hexdigest()
         return self
 
-    def getheader(self, name, default):
+    def getheader(self, name, default=None):
         return "text/javascript" if name == "Content-Type" else default
 
     def read(self, limit):
@@ -67,7 +70,9 @@ def check(web, device, product, version):
         if p.is_file()
     }
     assert "device/program.worker.js" in files
-    if product == "studio":
+    assert "device/browser.worker.js" in files
+    assert (web/"browser-shell.js").is_file()
+    if product in ("traveler", "studio"):
         assert "device/StudioWorker.js" in files
     imports = routes.device_imports((web / "device/device.js").read_text("utf8"))
     assert set(imports) == {name for name in files if name.startswith("device/snippets/")}
@@ -92,6 +97,9 @@ def check(web, device, product, version):
             fixture.request("GET", "/" + upstream)
             response = fixture.getresponse()
             assert hashlib.sha256(response.body).hexdigest() == expected, name
+        assert bool(edge.fullmatch(prefix + "browser-shell.js")) == (site["runtime"] == "browser")
+        assert bool(edge.fullmatch(prefix + "index.html-runtime/browser-worker.js")) == (site["runtime"] == "browser")
+        assert not edge.fullmatch(prefix + "client/browser-worker.js")
         for name in ["device/snippets/other/unused.js", "device/snippets/other/data.json"]:
             assert not edge.fullmatch(prefix + name), name
         for name in imports:

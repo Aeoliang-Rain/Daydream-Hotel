@@ -6,6 +6,8 @@ import {
 } from "../../../platform/sdk/src/location";
 import type { Invocation, Program } from "../../../platform/sdk/src/program";
 
+import { type DeviceAuth, deviceGrant, revokedDevice } from "./DeviceGrant";
+
 export type LocationRequest = {
   mode: LocationMode;
   precision: LocationPrecision;
@@ -28,7 +30,12 @@ export type LocationDriver = {
   policy: (
     probe: { source: string; mode: LocationMode; precision: LocationPrecision },
     signal: AbortSignal,
+    auth: DeviceAuth,
   ) => Promise<Policy | undefined>;
+  release?: (
+    probe: { source: string; mode: LocationMode; precision: LocationPrecision },
+    auth: DeviceAuth,
+  ) => Promise<void>;
 
   prompt: (task: LocationRequest, signal: AbortSignal) => Promise<void>;
   foreground: () => boolean;
@@ -89,7 +96,7 @@ export function locationBridge(
   function stop(reason = "LOCATION_STOPPED") {
     running?.cancel(reason);
   }
-  async function invoke(call: Invocation, gesture: boolean) {
+  async function invoke(call: Invocation, gesture: boolean, dreamCall?: string) {
     if (call.name === "location.stop") {
       stop();
       return { stopped: true };
@@ -122,6 +129,7 @@ export function locationBridge(
       requested > maximumInterval
     )
       throw Error("INVALID_LOCATION");
+    const grant = deviceGrant(dreamCall);
     const controller = new AbortController();
     const signal = controller.signal;
     let revision: string | undefined;
@@ -138,7 +146,7 @@ export function locationBridge(
     };
     async function check() {
       guard();
-      const policy = await driver.policy({ source, mode, precision }, signal);
+      const policy = await driver.policy({ source, mode, precision }, signal, grant.next(status));
       guard();
       if (
         !policy?.allowed ||
@@ -150,7 +158,7 @@ export function locationBridge(
         throw Error("LOCATION_DENIED");
       if (revision !== undefined && policy.revision !== revision)
         throw Error("LOCATION_POLICY_CHANGED");
-      preapproved = policy.automaticDevice === true;
+      preapproved = precision === "coarse" && policy.automaticDevice === true;
       if (auto && !preapproved) throw Error("LOCATION_DENIED");
       guard();
       revision = policy.revision;
@@ -189,6 +197,8 @@ export function locationBridge(
     function cancel(reason: string) {
       if (signal.aborted) return;
       controller.abort();
+      const end = grant.finish();
+      if (end) void driver.release?.({ source, mode, precision }, end).catch(() => {});
       clearInterval(lease);
       clearTimeout(timer);
       if (sensor !== undefined) {
@@ -240,8 +250,9 @@ export function locationBridge(
       });
       window.addEventListener(
         "hotel-device-revoked",
-        () => {
-          if (auto) cancel("LOCATION_DENIED");
+        (event) => {
+          const permission = once ? "singleLocation" : "continuousLocation";
+          if (auto && revokedDevice(event, permission)) cancel("LOCATION_DENIED");
         },
         { signal },
       );

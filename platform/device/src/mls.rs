@@ -96,7 +96,6 @@ fn key_package_json_bytes(id_len: usize, pkg: &KeyPackageData) -> usize {
 }
 
 const MAX_RETAINED_EPOCHS: usize = 2;
-const MAX_LEGACY_RESTORE_EPOCHS: usize = 8;
 const MAX_GROUPS: usize = 256;
 const MAX_PACKAGES: usize = 1024;
 const MAX_BATCH_PACKAGES: usize = 64;
@@ -321,7 +320,7 @@ impl SnapshotGroupStore {
         for (encoded_gid, rec) in map {
             let gid = decode_bounded(&encoded_gid, 128)?;
             valid_gid(&gid)?;
-            require(rec.epochs.len() <= MAX_LEGACY_RESTORE_EPOCHS, Error::Invalid)?;
+            require(rec.epochs.len() <= MAX_RETAINED_EPOCHS, Error::Invalid)?;
 
             let state_data = Zeroizing::new(decode_bounded(
                 &rec.state_b64.0,
@@ -340,14 +339,6 @@ impl SnapshotGroupStore {
                 previous = Some(ep.id);
                 let data = Zeroizing::new(decode_bounded(&ep.data_b64.0, MAX_SNAPSHOT_BYTES)?);
                 epochs.push_back(EpochRecord::new(ep.id, data));
-            }
-
-            // Retain only the newest MAX_RETAINED_EPOCHS prior epochs so legacy
-            // snapshots with a wider retention window upgrade cleanly.
-            while epochs.len() > MAX_RETAINED_EPOCHS {
-                if let Some(mut evicted) = epochs.pop_front() {
-                    evicted.data.zeroize();
-                }
             }
 
             let mem = GroupMemory { state_data, epochs };
@@ -704,6 +695,15 @@ where
     deserializer.deserialize_map(Unique(std::marker::PhantomData))
 }
 
+// Assigned when the group is created or joined, and stored with its MLS state.
+// A hosted room cannot be reopened through the developer-managed group API.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupScope {
+    dream: String,
+    managed: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DeviceSnapshot {
@@ -719,16 +719,11 @@ struct DeviceSnapshot {
     #[serde(deserialize_with = "unique_map")]
     groups: BTreeMap<String, StoredGroupRecord>,
 
-    #[serde(default, deserialize_with = "unique_map")]
+    #[serde(deserialize_with = "unique_map")]
     pending_commits: BTreeMap<String, MlsCommitBundle>,
-    #[serde(
-        default,
-        deserialize_with = "unique_map",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    dream_by_group: BTreeMap<String, String>,
+    #[serde(deserialize_with = "unique_map")]
+    dream_by_group: BTreeMap<String, GroupScope>,
 
-    #[serde(default)]
     used_packages: Vec<String>,
 }
 
@@ -876,7 +871,7 @@ pub struct MlsDevice {
     // The actual pending secrets remain in mls-rs GroupState.
     // This map contains the corresponding public delivery artifacts.
     pending_commits: BTreeMap<String, MlsCommitBundle>,
-    dream_by_group: BTreeMap<String, String>,
+    dream_by_group: BTreeMap<String, GroupScope>,
 
     // RFC 9420 KeyPackage references, including discarded Add attempts.
     used_packages: BTreeSet<String>,
@@ -957,7 +952,7 @@ impl MlsDevice {
         Ok(header
             .saturating_add(self.kp_store.estimated_json_bytes()?)
             .saturating_add(self.group_store.estimated_json_bytes()?)
-            .saturating_add(self.dream_by_group.len().saturating_mul(232))
+            .saturating_add(self.dream_by_group.len().saturating_mul(272))
             .saturating_add(pending_bytes)
             .saturating_add(used_bytes))
     }
@@ -1260,7 +1255,8 @@ impl MlsDevice {
                 encode(&gid) == *encoded_gid && device.group_store.contains(&gid)?,
                 Error::Integrity,
             )?;
-            Self::validate_dream(dream)?;
+            Self::validate_dream(&dream.dream)?;
+            require(!dream.managed || gid.len() == 16, Error::Integrity)?;
         }
         for encoded_gid in device.pending_commits.keys() {
             let gid = decode_bounded(encoded_gid, 128)?;
@@ -1322,7 +1318,7 @@ impl MlsDevice {
     }
 
     // Scope metadata belongs to the local device snapshot. The wire group id
-    // remains unchanged. A legacy unscoped group can never be claimed on first use.
+    // remains unchanged. An unscoped group cannot be claimed on first use.
     fn validate_dream(dream: &str) -> Result<()> {
         require(
             dream.len() == 36
@@ -1342,34 +1338,18 @@ impl MlsDevice {
         require(
             self.dream_by_group
                 .get(&encode(gid))
-                .is_some_and(|d| d == dream),
+                .is_some_and(|d| d.dream == dream),
             Error::Untrusted,
         )
     }
 
-    // The trusted host obtains this exact state via the authenticated, dream-scoped
-    // group status call. A stale or already bound snapshot cannot be relabelled.
-    pub(crate) fn recover_scope(
-        &mut self,
-        gid: &[u8],
-        dream: &str,
-        epoch: u64,
-        tree: &str,
-    ) -> Result<MlsGroupSummary> {
-        Self::validate_dream(dream)?;
-        self.transaction(|next| {
-            require(
-                !next.dream_by_group.contains_key(&encode(gid)),
-                Error::Untrusted,
-            )?;
-            let summary = next.group_summary(gid)?;
-            require(
-                summary.epoch == epoch && summary.tree_hash_hex.eq_ignore_ascii_case(tree),
-                Error::Untrusted,
-            )?;
-            next.dream_by_group.insert(encode(gid), dream.to_owned());
-            Ok(summary)
-        })
+    pub(crate) fn require_mode(&self, gid: &[u8], managed: bool) -> Result<()> {
+        require(
+            self.dream_by_group
+                .get(&encode(gid))
+                .is_some_and(|scope| scope.managed == managed),
+            Error::Untrusted,
+        )
     }
 
     pub fn create_group(&mut self, gid: &[u8]) -> Result<MlsGroupSummary> {
@@ -1379,10 +1359,10 @@ impl MlsDevice {
     pub(crate) fn create_scoped(
         &mut self,
         gid: &[u8],
-        dream: Option<&str>,
+        scope: Option<(&str, bool)>,
     ) -> Result<MlsGroupSummary> {
         valid_gid(gid)?;
-        if let Some(d) = dream {
+        if let Some((d, _)) = scope {
             Self::validate_dream(d)?;
         }
 
@@ -1401,8 +1381,9 @@ impl MlsDevice {
 
             let summary = next.check_group(gid, &group)?;
             require(summary.epoch == 0, Error::Integrity)?;
-            if let Some(d) = dream {
-                next.dream_by_group.insert(encode(gid), d.to_owned());
+            if let Some((dream, managed)) = scope {
+                require(!managed || gid.len() == 16, Error::Invalid)?;
+                next.dream_by_group.insert(encode(gid), GroupScope { dream: dream.to_owned(), managed });
             }
 
             group.write_to_storage().map_err(|_| Error::Integrity)?;
@@ -1592,6 +1573,46 @@ impl MlsDevice {
             .ok_or(Error::MissingKey)
     }
 
+    /// Preview only the roster change from our own stored proposal. The live
+    /// group still waits for the authenticated, accepted commit.
+    pub(crate) fn pending_membership(
+        &self,
+        gid: &[u8],
+        epoch: u64,
+        tree: &str,
+    ) -> Result<serde_json::Value> {
+        self.require_mode(gid, true)?;
+        let before = self.group_summary(gid)?;
+        require(
+            before.epoch == epoch && before.tree_hash_hex.eq_ignore_ascii_case(tree),
+            Error::Untrusted,
+        )?;
+        let Some(bundle) = self.pending_commits.get(&encode(gid)) else {
+            return Ok(serde_json::Value::Null);
+        };
+        let after = self.fork()?.confirm_pending_commit(gid)?;
+        let added: Vec<_> = after.members.iter()
+            .filter(|d| !before.members.contains(d))
+            .map(|d| serde_json::json!({
+                "travelerId": d.user_id,
+                "deviceId": d.device_id,
+                "historyMode": "after_join",
+            }))
+            .collect();
+        let removed: Vec<_> = before.members.iter()
+            .filter(|d| !after.members.contains(d))
+            .map(|d| &d.device_id)
+            .collect();
+        require(
+            added.len() + removed.len() == 1
+                && bundle.welcome_b64.is_some() == (added.len() == 1),
+            Error::Integrity,
+        )?;
+        Ok(serde_json::json!({
+            "bundle":bundle, "addedDevices":added, "removedDevices":removed,
+        }))
+    }
+
     pub fn confirm_pending_commit(&mut self, gid: &[u8]) -> Result<MlsGroupSummary> {
         use mls_rs::group::{CommitEffect, proposal::Proposal};
 
@@ -1699,9 +1720,9 @@ impl MlsDevice {
         &mut self,
         welcome: &str,
         expected: Option<(&[u8], u64)>,
-        dream: Option<&str>,
+        scope: Option<(&str, bool)>,
     ) -> Result<MlsGroupSummary> {
-        if let Some(d) = dream {
+        if let Some((d, _)) = scope {
             Self::validate_dream(d)?;
         }
         self.transaction(|next| {
@@ -1712,6 +1733,18 @@ impl MlsDevice {
                 msg.cipher_suite() == Some(MLS_CIPHERSUITE) && refs.len() == 1,
                 Error::Invalid,
             )?;
+
+            // A device may have been removed and invited back while offline.
+            // Only the scoped entry points carry an approved replacement. Drop
+            // the stale copy on this transaction's fork, never on the live vault.
+            if let (Some((gid, epoch)), Some((dream, managed))) = (expected, scope)
+                && next.group_store.contains(gid)?
+            {
+                next.require_dream(gid, dream)?;
+                next.require_mode(gid, managed)?;
+                require(epoch > next.load(gid, true)?.context().epoch, Error::Replay)?;
+                next.forget_membership(gid)?;
+            }
 
             let reference = refs[0].to_vec();
             let encoded_ref = encode(&reference);
@@ -1752,8 +1785,9 @@ impl MlsDevice {
                 .map_err(|_| Error::Integrity)?;
 
             next.remember_package(encoded_ref)?;
-            if let Some(d) = dream {
-                next.dream_by_group.insert(encode(&gid), d.to_owned());
+            if let Some((dream, managed)) = scope {
+                require(!managed || gid.len() == 16, Error::Invalid)?;
+                next.dream_by_group.insert(encode(&gid), GroupScope { dream: dream.to_owned(), managed });
             }
             Ok(summary)
         })
@@ -1792,9 +1826,7 @@ impl MlsDevice {
 
             match commit.effect {
                 CommitEffect::Removed { .. } => {
-                    next.group_store.delete_group(gid)?;
-                    next.dream_by_group.remove(&encode(gid));
-                    next.pending_commits.remove(&encode(gid));
+                    next.forget_membership(gid)?;
                     Ok(None)
                 }
 
@@ -1987,18 +2019,22 @@ impl MlsDevice {
         self.check_group(gid, &group)
     }
 
+    // Retain spent KeyPackage references across leave/rejoin.
+    fn forget_membership(&mut self, gid: &[u8]) -> Result<()> {
+        self.group_store.delete_group(gid)?;
+        let key = encode(gid);
+        self.pending_commits.remove(&key);
+        self.dream_by_group.remove(&key);
+        Ok(())
+    }
+
     pub fn leave_local(&mut self, gid: &[u8]) -> Result<()> {
         valid_gid(gid)?;
 
         self.transaction(|next| {
             require(next.group_store.contains(gid)?, Error::MissingKey)?;
 
-            next.pending_commits.remove(&encode(gid));
-            next.group_store.delete_group(gid)?;
-            next.dream_by_group.remove(&encode(gid));
-
-            // Retain spent KeyPackage references across leave/rejoin.
-            Ok(())
+            next.forget_membership(gid)
         })
     }
 }
@@ -2309,35 +2345,12 @@ mod tests {
             MAX_RETAINED_EPOCHS
         );
 
-        // Legacy snapshot with >MAX_RETAINED_EPOCHS and <=MAX_LEGACY_RESTORE_EPOCHS (8)
-        // restores cleanly and trims down to the newest MAX_RETAINED_EPOCHS on re-export;
-        // >8 epochs is still rejected.
-        let mut legacy_snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
-        legacy_snap["groups"][&gid_key]["epochs"] = serde_json::json!([
-            { "id": 0, "data_b64": encode(b"legacy-epoch-0") },
-            { "id": 1, "data_b64": encode(b"legacy-epoch-1") },
-            { "id": 2, "data_b64": encode(b"legacy-epoch-2") },
-            { "id": 3, "data_b64": encode(b"legacy-epoch-3") },
-            { "id": 4, "data_b64": encode(b"legacy-epoch-4") }
-        ]);
-        let upgraded = MlsDevice::import_snapshot(&legacy_snap.to_string()).unwrap();
-        assert_eq!(upgraded.group_summary(b"epoch-test").unwrap().epoch, 5);
-        let upgraded_snap: serde_json::Value =
-            serde_json::from_str(&upgraded.export_snapshot().unwrap()).unwrap();
-        let upgraded_epochs = upgraded_snap["groups"][&gid_key]["epochs"]
-            .as_array()
-            .unwrap();
-        assert_eq!(upgraded_epochs.len(), MAX_RETAINED_EPOCHS);
-        assert_eq!(upgraded_epochs[0]["id"].as_u64(), Some(3));
-        assert_eq!(upgraded_epochs[1]["id"].as_u64(), Some(4));
-
-        let mut too_many_epochs = legacy_snap.clone();
-        too_many_epochs["groups"][&gid_key]["epochs"] = serde_json::Value::Array(
-            (0..9u64)
-                .map(|id| serde_json::json!({ "id": id, "data_b64": encode(b"legacy") }))
-                .collect(),
+        // A snapshot must already satisfy the same bound as a running group.
+        let mut over_limit = snap.clone();
+        over_limit["groups"][&gid_key]["epochs"].as_array_mut().unwrap().insert(
+            0, serde_json::json!({ "id": 2, "data_b64": encode(b"extra") }),
         );
-        assert!(MlsDevice::import_snapshot(&too_many_epochs.to_string()).is_err());
+        assert!(MlsDevice::import_snapshot(&over_limit.to_string()).is_err());
     }
 
     #[test]

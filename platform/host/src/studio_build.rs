@@ -7,6 +7,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 mod container;
+mod candidate;
+pub(super) fn report_host(value: &mut Value) {
+    if value["host"].is_object() {
+        value["host"]["compileLocal"] = json!(installed().is_ok());
+        value["host"]["tools"] = json!(true);
+    }
+}
 const INVALID: &str = "RUST_SOURCE";
 const PACKAGE: usize = 768 * 1024;
 fn hex(b: &[u8]) -> String {
@@ -431,7 +438,29 @@ pub(super) async fn agent(
     Json(d): Json<Value>,
 ) -> Outcome<Json<Value>> {
     automation::studio::transport(&s, &h)?;
+    validate_tool_input(&d)?;
     task(s, None, Some(h), d).await
+}
+fn validate_tool_input(d: &Value) -> Outcome<()> {
+    let fields = d.as_object().ok_or_else(bad)?;
+    let exact = |keys: &[&str]| fields.len() == keys.len() && keys.iter().all(|k| fields.contains_key(*k));
+    let valid = match d["op"].as_str() {
+        Some("pair") => exact(&["op","caller"]),
+        Some("revoke") => exact(&["op"]),
+        Some("capabilities") => exact(&["op","dream","digest"]),
+        Some("publish") => exact(&["op","dream","digest","base","policy"]),
+        Some("compile") => {
+            exact(&["op","source"]) || (exact(&["op","source","trial"])
+                && d["trial"].as_object().is_some_and(|input| {
+                    input.keys().all(|k| matches!(k.as_str(),"name"|"input"|"state"))
+                        && d["trial"]["name"].as_str().is_some_and(|name| !name.is_empty())
+                        && d["trial"]["input"].is_object()
+                }))
+        }
+        _ => false,
+    };
+    if !valid { return Err(bad()); }
+    Ok(())
 }
 async fn task(
     s: Shared,
@@ -443,13 +472,35 @@ async fn task(
         return Err(bad());
     }
     let op = d["op"].as_str().ok_or_else(bad)?;
+    if let Some(h) = &agent && matches!(op, "capabilities" | "publish") {
+        return candidate::run(&s, h, &d).await;
+    }
     let mut lock = s.connection.lock().await;
     let c = studio(&mut lock)?;
+    let session = c.session_gen;
     if let Some(h) = &native {
         check(&s, h)?;
         c.binding.verify(h)?;
+        if matches!(op, "allow" | "allowCandidate") {
+            let prompt = c.automation.studio_prompt(op, &d, session)?;
+            let context = c.binding.generation.clone();
+            let details = format!("酒店 {}\n账号 {}\n{prompt}", c.entry, c.binding.owner.as_deref().ok_or_else(signed_out)?);
+            drop(lock);
+            if !crate::choices::confirm_action("造梦空间 · 授权开发工具", &details).await {
+                return Err(fail(StatusCode::FORBIDDEN, "TOOL_REFUSED"));
+            }
+            let mut lock = s.connection.lock().await;
+            check(&s, h)?;
+            let c = studio(&mut lock)?;
+            c.binding.verify(h)?;
+            if c.binding.generation != context || c.session_gen != session ||
+                c.automation.studio_prompt(op, &d, session)? != prompt {
+                return Err(signed_out());
+            }
+            return c.automation.studio_console(op, &d, session).map(Json);
+        }
         if op != "compile" {
-            return c.automation.studio_console(op, &d).map(Json);
+            return c.automation.studio_console(op, &d, session).map(Json);
         }
     } else if let Some(h) = &agent {
         if op != "compile" {
@@ -472,7 +523,7 @@ async fn task(
         .try_acquire_owned()
         .map_err(|_| fail(StatusCode::TOO_MANY_REQUESTS, "RUST_BUSY"))?;
     let (key, live) = if let Some(h) = &agent {
-        let (key, live) = c.automation.studio_start(h, &hash(raw.as_bytes()))?;
+        let (key, live) = c.automation.studio_start(h, &hash(raw.as_bytes()), session)?;
         (Some(key), live)
     } else {
         (None, Arc::new(AtomicBool::new(true)))
@@ -487,7 +538,7 @@ async fn task(
     .map_err(|_| upstream())?;
     let mut lock = s.connection.lock().await;
     let c = studio(&mut lock)?;
-    if c.binding.generation != context {
+    if c.binding.generation != context || c.session_gen != session {
         return Err(signed_out());
     }
     if let Some(h) = &native {
@@ -506,13 +557,21 @@ mod tests {
     use super::*;
     fn input(lib: &str, bindings: Option<&str>) -> String {
         let mut m: Value =
-            serde_json::from_slice(include_bytes!("../../examples/notes/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("../../fixtures/programs/notes/dream.json")).unwrap();
         let src=json!({"format":"daydream.rust/1","sdk":"0.5.1","toolchain":"1.100.1","lock":"6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c","lib":lib,"bindings":bindings}).to_string();
         let layer = &mut m["layers"]["notebook"];
         layer["kind"] = json!("rust");
         layer["body"] = json!(URL_SAFE_NO_PAD.encode(src.as_bytes()));
         layer["sha256"] = json!(hash(src.as_bytes()));
         m.to_string()
+    }
+    #[test]
+    fn tools_cannot_pick_a_login_command_or_supply_approvals() {
+        assert!(validate_tool_input(&json!({"op":"pair","caller":"Test"})).is_ok());
+        assert!(validate_tool_input(&json!({"op":"pair","caller":"Test","login":true})).is_err());
+        assert!(validate_tool_input(&json!({"op":"allowCandidate"})).is_err());
+        assert!(validate_tool_input(&json!({"op":"compile","source":"{}", "trial":{"name":"notes.list","input":{}}})).is_ok());
+        assert!(validate_tool_input(&json!({"op":"compile","source":"{}", "trial":{"name":"notes.list","input":{},"command":"publish"}})).is_err());
     }
     #[test]
     fn restricted_sources() {
@@ -570,7 +629,7 @@ mod tests {
         let source = input(
             &format!(
                 "mod bindings;\n{}",
-                include_str!("../../examples/notes/local/src/lib.rs")
+                include_str!("../../fixtures/programs/notes/local/src/lib.rs")
             ),
             Some("pub const V:u32=1;"),
         );

@@ -35,10 +35,10 @@ function access(resourceBound: boolean) {
       kind: "folder",
       classification: id === "notes" && !resourceBound ? "private" : "ordinary",
     })),
-    layers: { main: { role: "frontend" } },
+    layers: { main: { role: "frontend" }, bridge: { role: "local", sha256: "digest" } },
   } as unknown as Args[1];
   const api = resourceAccess(
-    {} as Args[0],
+    { issuingModule: "bridge" } as Args[0],
     program,
     "main",
     {} as Args[3],
@@ -103,9 +103,14 @@ it("discards a delayed read after a run is closed", async () => {
     if (command === "privacyRead") return delayed;
     return {};
   });
-  const session = await startCloudSession(call as typeof rpc, {} as Args[0], "main", async () => {
-    throw Error("UNEXPECTED_PROMPT");
-  });
+  const session = await startCloudSession(
+    call as typeof rpc,
+    { ...({} as Args[0]), issuingModule: "bridge" },
+    "main",
+    async () => {
+      throw Error("UNEXPECTED_PROMPT");
+    },
+  );
   const pending = session.request("images", { command: "fileList" });
   await session.close();
   finish({ state: "approved", value: [] });

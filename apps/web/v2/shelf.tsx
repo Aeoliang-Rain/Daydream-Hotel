@@ -30,8 +30,16 @@ import { type Account, client } from "../../../platform/sdk/src/client";
 import type { Environment } from "../../../platform/sdk/src/index";
 import { useHotelBack } from "./HotelBack";
 import { type Dream, Icon, Landscape, motif } from "./ShelfArtwork";
+import {
+  type ShelfQuery,
+  type ShelfResult,
+  type ShelfSource,
+  emptyShelf,
+  readShelf,
+} from "./ShelfCatalog";
 import { assess } from "./ShelfCompatibility";
 import { Details, dayText } from "./ShelfDetails";
+import { useShelfPolicies } from "./ShelfPolicies";
 import { native, rpc } from "./connection";
 import { environment } from "./environment";
 import { type Launcher, canSave, saveShortcut } from "./launch";
@@ -48,39 +56,28 @@ type Props = {
   lobbySearch?: { current: string | undefined };
 };
 const rankings = ["使用榜", "在线榜", "评分榜"];
-const pageSize = 24;
 type View = {
   type: "main" | "directory" | "category" | "detail" | "chart";
   query: string;
   only: boolean;
   rank: string;
   index: number;
-  limit: number;
   category?: string;
   group?: string;
   id?: string;
 };
-type Place = { view: View; top: number; focus: string };
+type Place = { view: View; top: number; focus: string; shelf: ShelfResult; key: string };
 const first: View = {
   type: "main",
   query: "",
   only: false,
   rank: "使用榜",
   index: 0,
-  limit: pageSize,
 };
-function score(x: Dream, key: string) {
-  return key === "使用榜" ? x.uses : key === "在线榜" ? x.online : (x.rating ?? 0);
-}
 function value(x: Dream, key: string) {
   if (key === "使用榜") return `${x.uses.toLocaleString("zh-CN")} 人使用`;
   if (key === "在线榜") return `${x.online.toLocaleString("zh-CN")} 人在线`;
   return x.rating ? `${x.rating} 分` : "暂无评分";
-}
-function recent(a: Dream, b: Dream) {
-  return (
-    (Date.parse(b.published) || 0) - (Date.parse(a.published) || 0) || a.id.localeCompare(b.id)
-  );
 }
 const normalize = (v: string) => v.normalize("NFKC").trim().toLocaleLowerCase();
 const keyOf = (type: string, id: string) => `${type}/${id}`;
@@ -95,8 +92,24 @@ function jump(container: HTMLElement, key: string, scroll = false) {
 }
 
 export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbySearch }: Props) {
-  const [items, set] = useState<Dream[]>([]);
+  const [shelf, setShelf] = useState<ShelfResult>(emptyShelf);
+  const [more, loadingMore] = useState<ShelfSource>();
+  const [completedSearch, completeSearch] = useState("");
+  const [composing, setComposing] = useState(false);
+  const [filter, setFilter] = useState("");
+  const request = useRef<AbortController | undefined>(undefined);
+  const restore = useRef<Place | undefined>(undefined);
   const [view, go] = useState<View>(first);
+  useEffect(() => {
+    if (composing) return;
+    const q = normalize(view.query);
+    if (!q) {
+      setFilter("");
+      return;
+    }
+    const timer = window.setTimeout(() => setFilter(q), 180);
+    return () => window.clearTimeout(timer);
+  }, [view.query, composing]);
   // A handoff lasts only until the newly mounted lobby consumes it.
   const followLink = useRef(true);
   useLayoutEffect(() => {
@@ -105,6 +118,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
     lobbySearch.current = undefined;
     if (term && !account.disconnected) {
       followLink.current = false;
+      setFilter(normalize(term));
       go({ ...first, query: term });
     }
   }, [lobby, lobbySearch, account.disconnected]);
@@ -117,7 +131,6 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
   const root = useRef<HTMLDivElement>(null);
   const live = useRef(false);
   const writing = useRef(false);
-  const request = useRef(0);
   const drag = useRef<{ id: string; pointer: number; over: string } | undefined>(undefined);
   const trail = useRef<Place[]>([]);
   const nextFocus = useRef<{ top: number; focus: string } | undefined>(undefined);
@@ -131,37 +144,129 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
   const main = lobby && !back;
   const query = normalize(view.query);
   const favorites = useMemo(() => new Set(ids), [ids]);
-  const all = useMemo(() => new Map(items.map((x) => [x.id, x])), [items]);
+  const all = useMemo(
+    () =>
+      new Map(
+        [...shelf.list.items, ...shelf.featured.items, ...shelf.rank.items].map((x) => [x.id, x]),
+      ),
+    [shelf],
+  );
+  const items = useMemo(() => Array.from(all.values()), [all]);
   const current = view.id ? all.get(view.id) : undefined;
-
-  const refresh = useCallback(async (initial = false) => {
-    const seq = ++request.current;
-    if (initial) mark("loading");
-    try {
-      const result = await api.catalog();
-      if (!live.current || seq !== request.current) return;
-      set(result.slice().sort(recent));
-      mark("ready");
-      if (initial && followLink.current) {
-        followLink.current = false;
-        const path = new URLSearchParams(location.search).get("dream");
-        if (path) go({ ...first, type: "detail", id: path });
+  const saved = (!lobby || offline) && !detail ? ids : undefined;
+  const onlyTypes = directory && view.only;
+  const search = saved ? "" : filter;
+  const selected = useMemo<ShelfQuery>(() => {
+    if (detail) return { kind: "detail", id: view.id! };
+    if (saved) return { kind: "saved", ids: saved, offline };
+    if (directory) return { kind: "directory", q: search, compatible: onlyTypes };
+    if (chart) return { kind: "chart", rank: view.rank, q: search };
+    if (search || view.category)
+      return { kind: "search", q: search, category: view.category, group: view.group };
+    return { kind: "lobby", rank: view.rank };
+  }, [
+    chart,
+    detail,
+    directory,
+    offline,
+    onlyTypes,
+    saved,
+    search,
+    view.category,
+    view.group,
+    view.id,
+    view.rank,
+  ]);
+  const requestKey = JSON.stringify([account.instance, account.id, selected]);
+  const lobbyKey = JSON.stringify([account.instance, account.id]);
+  const lastLobby = useRef<{ key: string; rank: string } | undefined>(undefined);
+  const last = useRef(shelf);
+  last.current = shelf;
+  const refresh = useCallback(
+    async (initial = false, source?: ShelfSource) => {
+      request.current?.abort();
+      const task = new AbortController();
+      request.current = task;
+      const previous = last.current;
+      loadingMore(source);
+      if (
+        initial &&
+        selected.kind !== "chart" &&
+        selected.kind !== "lobby" &&
+        (selected.kind !== "detail" || !previous.list.items.some((row) => row.id === selected.id))
+      )
+        mark("loading");
+      try {
+        // Switching charts must leave an expanded new or featured list intact.
+        const chartOnly =
+          initial &&
+          selected.kind === "lobby" &&
+          lastLobby.current?.key === lobbyKey &&
+          lastLobby.current.rank !== selected.rank;
+        const result = await readShelf(
+          selected,
+          task.signal,
+          source
+            ? { source, previous }
+            : chartOnly
+              ? { source: "rank", previous: { ...previous, rank: { items: [], next: 0 } } }
+              : undefined,
+        );
+        if (task.signal.aborted) return;
+        lastLobby.current =
+          selected.kind === "lobby" ? { key: lobbyKey, rank: selected.rank } : undefined;
+        if (selected.kind === "detail") {
+          const fresh = result.list.items[0];
+          for (const place of trail.current) {
+            for (const section of ["list", "rank", "featured"] as const) {
+              const feed = place.shelf[section];
+              if (!feed.items.some((row) => row.id === selected.id)) continue;
+              // A round trip through details rechecks the exact ID. Never restore
+              // a withdrawn card from the saved scroll position.
+              place.shelf = {
+                ...place.shelf,
+                [section]: {
+                  ...feed,
+                  items: feed.items.flatMap((row) =>
+                    row.id !== selected.id ? [row] : fresh ? [fresh] : [],
+                  ),
+                },
+              };
+            }
+          }
+        }
+        setShelf(result);
+        completeSearch(search);
+        mark("ready");
+        if (initial && followLink.current) {
+          followLink.current = false;
+          const path = new URLSearchParams(location.search).get("dream");
+          if (path) go({ ...first, type: "detail", id: path });
+        }
+      } catch (e) {
+        if (!task.signal.aborted) {
+          if (initial) mark("error");
+          throw e;
+        }
+      } finally {
+        if (!task.signal.aborted) loadingMore(undefined);
       }
-    } catch (e) {
-      if (live.current && seq === request.current) {
-        if (initial) mark("error");
-        throw e;
-      }
-    }
-  }, []);
+    },
+    [lobbyKey, selected, search],
+  );
   useEffect(() => {
     live.current = true;
-    run(() => refresh(true));
+    const restored = restore.current;
+    restore.current = undefined;
+    if (restored?.key !== requestKey) run(() => refresh(true));
+    else
+      lastLobby.current =
+        selected.kind === "lobby" ? { key: lobbyKey, rank: selected.rank } : undefined;
     return () => {
       live.current = false;
-      request.current++;
+      request.current?.abort();
     };
-  }, [run, refresh]);
+  }, [run, refresh, requestKey, selected, lobbyKey]);
 
   useLayoutEffect(() => {
     const pane = root.current?.closest<HTMLElement>(".desk");
@@ -173,7 +278,9 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
   // the exact source card (a dream can also occur on a chart and in the new list).
   function forward(type: View["type"], focus: string, fields: Partial<View> = {}) {
     const content = root.current?.closest("main");
-    trail.current.push({ view, top: content?.scrollTop ?? 0, focus });
+    followLink.current = false;
+    trail.current.push({ view, top: content?.scrollTop ?? 0, focus, shelf, key: requestKey });
+    setFilter("");
     nextFocus.current = { top: 0, focus: type === "detail" ? "nav" : "search" };
     tell("");
     go({ ...first, rank: view.rank, only: view.only, type, ...fields });
@@ -182,6 +289,14 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
   function returnToList() {
     const last = trail.current.pop();
     nextFocus.current = last ?? { top: 0, focus: "search" };
+    restore.current = last;
+    setFilter(normalize(last?.view.query ?? ""));
+    if (last) {
+      setShelf(last.shelf);
+      completeSearch(normalize(last.view.query));
+      mark("ready");
+      loadingMore(undefined);
+    }
     tell("");
     go(last?.view ?? first);
   }
@@ -202,45 +317,56 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
     tell("");
   }
   function updateQuery(q: string) {
-    patch({ query: q, index: 0, limit: pageSize });
+    patch({ query: q, index: 0 });
   }
+  const policies = useShelfPolicies(items, env);
   const fits = useMemo(
-    () => new Map(items.map((item) => [item.id, env ? assess(item, env) : {}])),
-    [items, env],
+    () =>
+      new Map(
+        items.map((item) => [
+          item.id,
+          env
+            ? assess(
+                item,
+                env,
+                undefined,
+                undefined,
+                policies.get(item.id),
+                account.webCapabilities,
+              )
+            : {},
+        ]),
+      ),
+    [items, env, policies, account.webCapabilities],
   );
   const match = (v: string) => normalize(v).includes(query);
-  const eligible = items.filter((x) => !view.only || !fits.get(x.id)?.blocked);
-  const visible = eligible.filter(
-    (x) =>
-      (!view.category ||
-        (x.category === view.category && (x.group?.trim() || "") === view.group)) &&
-      match(`${x.title} ${x.summary} ${x.category}`),
+  const eligible = (x: Dream) => !view.only || !fits.get(x.id)?.blocked;
+  const visible = shelf.list.items.filter(
+    (x) => eligible(x) && (!offline || match([x.title, x.summary, x.category].join(" "))),
   );
   const pinned = ids.flatMap((id) => {
     const x = all.get(id);
     return x && match(`${x.title} ${x.summary} ${x.category}`) ? [x] : [];
   });
   const mineItems = offline ? [...pinned, ...visible.filter((x) => !favorites.has(x.id))] : pinned;
-  const ranked = visible
-    .filter((x) => score(x, view.rank) > 0)
-    .sort((a, b) => score(b, view.rank) - score(a, view.rank) || recent(a, b));
-  const curated = visible.filter((v) => v.recommended);
-  const groups = new Map<string, Map<string, { entry: Dream; count: number }>>();
+  const ranked = shelf.rank.items.filter(eligible);
+  const curated = shelf.featured.items.filter(eligible);
+  const groups = new Map<string, Map<string, number>>();
   if (directory) {
-    for (const item of eligible) {
-      const group = item.group?.trim() || "";
-      if (!match(item.category) && !match(group)) continue;
-      let types = groups.get(group);
-      if (!types) {
-        types = new Map();
-        groups.set(group, types);
-      }
-      const current = types.get(item.category);
-      if (current) current.count++;
-      else types.set(item.category, { entry: item, count: 1 });
+    const list = view.only
+      ? visible.map((item) => ({
+          group: item.group?.trim() ?? "",
+          category: item.category,
+          count: 1,
+        }))
+      : shelf.directory.items;
+    for (const item of list) {
+      const types = groups.get(item.group) ?? new Map<string, number>();
+      types.set(item.category, (types.get(item.category) ?? 0) + item.count);
+      groups.set(item.group, types);
     }
   }
-  const categories = Array.from(groups).sort(([a], [b]) => a.localeCompare(b, "zh-CN"));
+  const categories = Array.from(groups);
   const count = categories.reduce((n, [, types]) => n + types.size, 0);
   async function syncOrder() {
     const fresh = await api.account();
@@ -325,7 +451,15 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
         title={native ? "在桌面创建快捷方式" : "下载 Windows 网址快捷方式"}
         onClick={() =>
           run(async () => {
-            const msg = await saveShortcut(x, account);
+            // Native shortcut creation performs this exact lookup in its own backend.
+            // A browser download must also use the live title and refuse a withdrawn ID.
+            const listing = native ? x : await api.listing(x.id);
+            if (!listing) {
+              if (live.current) tell("这个梦境已下架或不可用，无法创建快捷方式。");
+              return;
+            }
+            if (!live.current) return;
+            const msg = await saveShortcut(listing, account);
             if (live.current) tell(msg);
           })
         }
@@ -486,17 +620,23 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
     );
   }
 
+  function nextPage(source: ShelfSource, label = "显示更多") {
+    if (shelf[source].next === undefined) return null;
+    return (
+      <Button
+        appearance="subtle"
+        disabled={!!more}
+        onClick={() => run(() => refresh(false, source))}
+      >
+        {more === source ? "正在读取…" : label}
+      </Button>
+    );
+  }
   function grid(list: Dream[], source: "listing" | "rank" | "new") {
     return (
       <>
-        <div className="shelfGrid">
-          {list.slice(0, view.limit).map((x, i) => card(x, i, source))}
-        </div>
-        {list.length > view.limit && (
-          <Button appearance="subtle" onClick={() => patch({ limit: view.limit + pageSize })}>
-            显示更多（还有 {list.length - view.limit} 个）
-          </Button>
-        )}
+        <div className="shelfGrid">{list.map((x, i) => card(x, i, source))}</div>
+        {source === "rank" ? chart && nextPage("rank") : nextPage("list")}
       </>
     );
   }
@@ -514,6 +654,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
                   : "大厅中没有符合条件的梦境"}
           </h2>
           {lobby && filterOnly}
+          {nextPage(chart ? "rank" : "list", "继续查找")}
         </div>
         {!lobby && !offline && query && (
           <Button appearance="primary" onClick={() => visit(view.query)}>
@@ -521,9 +662,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
           </Button>
         )}
         {(query || view.only) && (
-          <Button onClick={() => patch({ only: false, query: "", limit: pageSize })}>
-            清除筛选
-          </Button>
+          <Button onClick={() => patch({ only: false, query: "" })}>清除筛选</Button>
         )}
       </div>
     );
@@ -573,6 +712,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             </div>
           </>
         )}
+        {offline && nextPage("list", "更多已下载的梦境")}
       </section>
     );
   }
@@ -581,7 +721,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
       <section className="shelfSection">
         <div className="shelfHeading">
           <h2>
-            类型目录 <span className="shelfCount">{count} 个类型</span>
+            类型目录 <span className="shelfCount">已读取 {count} 个类型</span>
           </h2>
           {filterOnly}
         </div>
@@ -591,7 +731,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             <div className="shelfTypeGrid">
               {Array.from(types)
                 .sort(([a], [b]) => a.localeCompare(b, "zh-CN"))
-                .map(([name, { entry, count }]) => {
+                .map(([name, count]) => {
                   const key = keyOf(group, name);
                   return (
                     <button
@@ -600,10 +740,13 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
                       data-shelf-key={key}
                       onClick={() => forward("category", key, { category: name, group })}
                     >
-                      <Icon item={{ ...entry, title: name, icon: undefined }} />
+                      <Icon item={{ title: name, category: name }} />
                       <span>
                         <strong dir="auto">{name}</strong>
-                        <small>{count} 个梦境</small>
+                        <small>
+                          {view.only && shelf.list.next !== undefined ? "已发现 " : ""}
+                          {count} 个梦境
+                        </small>
                       </span>
                       <ChevronRightRegular aria-hidden="true" />
                     </button>
@@ -612,9 +755,16 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             </div>
           </div>
         ))}
+        {nextPage(view.only ? "list" : "directory", view.only ? "继续查找可用类型" : "更多类型")}
         {!count && (
           <div className="shelfEmpty">
-            <p aria-live="polite">{query ? "没有匹配的类型或分组。" : "暂无可选类型。"}</p>
+            <p aria-live="polite">
+              {view.only && shelf.list.next !== undefined
+                ? "已读取的类型中没有可用项，可以继续查找。"
+                : query
+                  ? "没有匹配的类型或分组。"
+                  : "暂无可选类型。"}
+            </p>
             {(query || view.only) && (
               <Button onClick={() => patch({ query: "", only: false })}>清除筛选</Button>
             )}
@@ -637,7 +787,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             aria-label="梦境榜单"
             selectedValue={view.rank}
             selectTabOnFocus
-            onTabSelect={(_, v) => patch({ rank: String(v.value), limit: pageSize })}
+            onTabSelect={(_, v) => patch({ rank: String(v.value) })}
           >
             {rankings.map((name, i) => (
               <Tab
@@ -675,15 +825,18 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
                 grid(chart ? ranked : ranked.slice(0, 3), "rank")
               ) : (
                 <p>
-                  {name === "在线榜"
-                    ? "最近 90 秒暂无在线旅者。"
-                    : name === "使用榜"
-                      ? "还没有使用记录。"
-                      : "还没有旅者评分。"}
+                  {query || view.only
+                    ? "已读取的榜单中没有符合条件的梦境。"
+                    : name === "在线榜"
+                      ? "最近 90 秒暂无在线旅者。"
+                      : name === "使用榜"
+                        ? "还没有使用记录。"
+                        : "还没有旅者评分。"}
                 </p>
               ))}
           </div>
         ))}
+        {chart && !ranked.length && nextPage("rank", "继续查找")}
         {chart && (
           <details className="shelfInfo">
             <summary>榜单说明</summary>
@@ -704,12 +857,12 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
       <Checkbox
         label="仅看可用"
         checked={view.only}
-        onChange={(_, v) => patch({ only: v.checked === true, index: 0, limit: pageSize })}
+        onChange={(_, v) => patch({ only: v.checked === true, index: 0 })}
       />
     </div>
   );
   function hall() {
-    if (!items.length)
+    if (!items.length && !query && !view.category && !chart && shelf.list.next === undefined)
       return (
         <div className="shelfEmpty stack">
           <h2>还没有上架的梦境</h2>
@@ -721,8 +874,8 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
           </div>
         </div>
       );
-    if (!visible.length) return noResults();
     if (chart) return charts();
+    if (!visible.length && (query || view.category || offline)) return noResults();
     if (offline || query || view.category) {
       return (
         <section className="shelfSection">
@@ -766,8 +919,9 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
               {curated.length > 1 && feature(curated[(selected + 1) % curated.length]!, true)}
             </div>
           ) : (
-            <p>酒店还没有推荐梦境。</p>
+            <p>{view.only ? "已读取的精选梦境中没有可用项。" : "酒店还没有推荐梦境。"}</p>
           )}
+          {nextPage("featured", "更多精选")}
         </section>
         {charts()}
         <section className="shelfSection">
@@ -775,6 +929,7 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             <h2>新梦境</h2>
             <small>最新上架优先</small>
           </div>
+          {!visible.length && <p>已读取的梦境中暂时没有可用项。</p>}
           {grid(visible, "new")}
         </section>
       </>
@@ -795,6 +950,9 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
         {!detail && (
           <SearchBox
             value={view.query}
+            maxLength={256}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
             appearance="filled-lighter"
             onChange={(_, v) => updateQuery(v.value)}
             placeholder={placeholder}
@@ -803,6 +961,21 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
             aria-label={placeholder}
           />
         )}
+        {!detail &&
+          !offline &&
+          !organize &&
+          read === "ready" &&
+          (items.length > 0 || directory || chart) && (
+            <Button
+              appearance="subtle"
+              className="shelfRefresh"
+              icon={<ArrowClockwiseRegular />}
+              aria-label={lobby ? "刷新大厅" : "刷新收藏"}
+              title={lobby ? "刷新大厅" : "刷新收藏"}
+              disabled={!!more || saving}
+              onClick={() => run(() => refresh())}
+            />
+          )}
         {back || main ? (
           <Button
             className="shelfAction"
@@ -830,7 +1003,12 @@ export function Dreams({ launcher, account, onAccount, run, lobby, visit, lobbyS
         )}
       </div>
       <output className="shelfNotice">{notice}</output>
-      {read === "loading" ? (
+      {read === "loading" ||
+      (read !== "error" &&
+        lobby &&
+        !offline &&
+        !detail &&
+        (query !== search || search !== completedSearch)) ? (
         <output>正在读取梦境…</output>
       ) : read === "error" ? (
         <div className="shelfEmpty">

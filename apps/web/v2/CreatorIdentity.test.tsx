@@ -6,17 +6,18 @@ import { CreatorIdentity, ReceiptField, parseReceipt } from "./CreatorIdentity";
 const receipt: OriginReceipt = {
   instanceId: "8bf618d7-150c-478a-951d-5d965cc9625f",
   immutableUpstreamAppId: "17ce65d2-9c43-4dc2-b3da-cd784beeff37",
-  source: "https://github.com/example/library",
+  source: "https://github.com/example/journey",
   revision: "a".repeat(40),
   packageManifestDigest: "c".repeat(64),
   signature: "d".repeat(86),
-  format: "daydream.library/1",
+  format: "daydream.dream/1",
 };
 
 test("import form accepts only the signed source shape", () => {
   expect(parseReceipt(JSON.stringify(receipt))).toEqual(receipt);
   for (const value of [
     { ...receipt, token: "no" },
+    { ...receipt, format: "unknown" },
     { ...receipt, revision: "HEAD" },
     { ...receipt, packageManifestDigest: "1.0.0" },
     [],
@@ -46,7 +47,7 @@ test("studio displays both identifiers independently without exporting or publis
   const project = {
     id: "local-app-id",
     slug: "local",
-    title: "书库",
+    title: "旅途手记",
     current_digest: "b".repeat(64),
     source: receipt.source,
     origin: receipt,

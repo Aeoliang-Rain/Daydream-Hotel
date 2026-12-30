@@ -625,7 +625,7 @@ mod tests {
         create(&work, &sid, true).unwrap();
         fs::write(
             stage.0.join("lib.rs"),
-            include_bytes!("../../../examples/notes/local/src/lib.rs"),
+            include_bytes!("../../../fixtures/programs/notes/local/src/lib.rs"),
         )
         .unwrap();
         directory_kit(Path::new(&path), &tools.0.join("kit"), &live).unwrap();

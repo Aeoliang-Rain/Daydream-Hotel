@@ -2,7 +2,7 @@ use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 fn sample() -> Value {
-    crate::program::compile(include_bytes!("../../examples/points/dream.json")).unwrap()
+    crate::program::compile(include_bytes!("../../fixtures/programs/points/dream.json")).unwrap()
 }
 
 #[test]

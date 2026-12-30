@@ -1,4 +1,4 @@
-import { Button, Checkbox, Field, Input, Switch } from "@fluentui/react-components";
+import { Button, Field, Input, Select, Switch } from "@fluentui/react-components";
 import { useEffect, useState } from "react";
 import type { Account } from "../../../platform/sdk/src/client";
 import {
@@ -10,7 +10,7 @@ import {
   pushDelivery,
 } from "../../../platform/sdk/src/push";
 import type { RecordContext } from "../../../platform/sdk/src/records";
-import { changed, systemPermission } from "./PushBridge";
+import { changed, preferenceChanged, signalOwner, systemPermission } from "./PushBridge";
 import { native, post, rpc } from "./connection";
 
 const kinds = { instant: "运行中通知", scheduled: "本地定时提醒", remote: "远程推送" };
@@ -23,7 +23,11 @@ function minutes(s: string) {
   const [h = 0, m = 0] = s.split(":").map(Number);
   return h * 60 + m;
 }
-function Category({ item, ctx }: { item: NotificationSettings; ctx: RecordContext }) {
+function Category({
+  item,
+  ctx,
+  owner,
+}: { item: NotificationSettings; ctx: RecordContext; owner: string }) {
   const [p, set] = useState<NotificationPreference>(
     item.preference ?? {
       kinds: [],
@@ -38,18 +42,29 @@ function Category({ item, ctx }: { item: NotificationSettings; ctx: RecordContex
   const [target, targets] = useState(p.senders.join(", "));
   const [message, report] = useState("");
   const [saving, wait] = useState(false);
-  const select = (k: NotificationKind, yes: boolean) =>
-    set({ ...p, kinds: yes ? [...p.kinds, k] : p.kinds.filter((i) => i !== k) });
+  function select(k: NotificationKind, state: string) {
+    const kinds = p.kinds.filter((i) => i !== k);
+    const denied = (p.denied ?? []).filter((i) => i !== k);
+    if (state === "allow") kinds.push(k);
+    if (state === "deny") denied.push(k);
+    set({ ...p, kinds, denied });
+  }
   async function save() {
     wait(true);
     report("");
     try {
       const senders = target.split(/[,，\s]+/).filter(Boolean);
       const pref = { ...p, senders, utcOffset: -new Date().getTimezoneOffset() };
-      await notificationPreferences(rpc, ctx).save(item.category.id, pref);
-      if (native) await post("reminders", { op: "clear", ...ctx, category: item.category.id });
-      report("已保存，原有提醒已清除。");
-      update();
+      const saved = await notificationPreferences(rpc, ctx).save(item.category.id, pref);
+      if (!saved.cleared || !saved.preference) throw Error("PUSH_CHANGED");
+      set(saved.preference);
+      report("已保存，已清理本类别中受影响的提醒。");
+      preferenceChanged({
+        owner,
+        dream: ctx.dream,
+        category: item.category.id,
+        kinds: saved.cleared,
+      });
     } catch {
       report("未能完成保存或清理，请检查会员标识、酒店权限与系统提醒。");
     } finally {
@@ -60,20 +75,31 @@ function Category({ item, ctx }: { item: NotificationSettings; ctx: RecordContex
     <fieldset disabled={saving} className="stack">
       <legend>{item.category.label}</legend>
       {item.category.kinds.map((k) => {
-        const enabled = ["AUTHORIZED", "MUTED", "CONSENT_REQUIRED"].includes(item.state[k] ?? "");
+        const enabled = ["AUTHORIZED", "MUTED", "DENIED", "CONSENT_REQUIRED"].includes(
+          item.state[k] ?? "",
+        );
         return (
-          <Checkbox
+          <Field
             key={k}
-            disabled={!enabled && !p.kinds.includes(k)}
-            checked={p.kinds.includes(k)}
-            onChange={(_, d) => select(k, d.checked === true)}
             label={
               kinds[k] +
               (!enabled ? "（酒店已限制）" : k === "scheduled" && !native ? "（需原生客户端）" : "")
             }
-          />
+          >
+            <Select
+              value={p.kinds.includes(k) ? "allow" : p.denied?.includes(k) ? "deny" : "ask"}
+              onChange={(_, d) => select(k, d.value)}
+            >
+              <option value="ask">按需申请</option>
+              <option value="allow" disabled={!enabled}>
+                长期允许此类
+              </option>
+              <option value="deny">拒绝此类</option>
+            </Select>
+          </Field>
         );
       })}
+      <small>按需申请时，已确认的本次登录预允许仍有效。拒绝优先于预允许。</small>
       <Switch checked={p.muted} onChange={(_, d) => set({ ...p, muted: d.checked })} label="静音" />
       <div className="row">
         {(["from", "to"] as const).map((k) => (
@@ -107,29 +133,54 @@ function Category({ item, ctx }: { item: NotificationSettings; ctx: RecordContex
         </Field>
       )}
       <div>
-        <Button onClick={save}>保存并清除旧提醒</Button>
+        <Button onClick={save}>保存并清理本类提醒</Button>
       </div>
       <output>{message}</output>
     </fieldset>
   );
 }
-export function PushCategories({ ctx }: { ctx: RecordContext }) {
+export function PushCategories({ ctx, account }: { ctx: RecordContext; account: Account }) {
   const [items, list] = useState<NotificationSettings[]>();
   const [failed, fail] = useState(false);
+  const [open, expand] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    let sequence = 0;
+    const refresh = () => {
+      const current = ++sequence;
+      void notificationPreferences(rpc, ctx)
+        .list()
+        .then(
+          (x) => {
+            if (live && current === sequence) {
+              list(x.items);
+              fail(false);
+            }
+          },
+          () => {
+            if (live && current === sequence) fail(true);
+          },
+        );
+    };
+    refresh();
+    window.addEventListener(changed, refresh);
+    return () => {
+      live = false;
+      window.removeEventListener(changed, refresh);
+    };
+  }, [open, ctx]);
   return (
-    <details
-      onToggle={(e) => {
-        if (e.currentTarget.open)
-          void notificationPreferences(rpc, ctx)
-            .list()
-            .then((x) => list(x.items))
-            .catch(() => fail(true));
-      }}
-    >
+    <details onToggle={(e) => expand(e.currentTarget.open)}>
       <summary>通知偏好</summary>
       {failed && <p>未能读取通知权限。</p>}
       {items?.map((i) => (
-        <Category key={i.category.id} ctx={ctx} item={i} />
+        <Category
+          owner={signalOwner(account)}
+          key={JSON.stringify([ctx.dream, ctx.digest, i.category.id, i.preference])}
+          ctx={ctx}
+          item={i}
+        />
       ))}
     </details>
   );

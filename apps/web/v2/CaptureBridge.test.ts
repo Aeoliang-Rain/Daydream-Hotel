@@ -15,6 +15,7 @@ function setup(automatic = true) {
     allowed: true,
     available: true,
     denied: false,
+    revision: "1",
   };
   const model = {
     capture: devices.map((device) => ({
@@ -24,7 +25,11 @@ function setup(automatic = true) {
     })),
   } as Program;
   const deliver = vi.fn(async () => {});
-  const verify = vi.fn(async () => ({ allowed: state.allowed, automaticDevice: state.device }));
+  const verify = vi.fn(async () => ({
+    allowed: state.allowed,
+    automaticDevice: state.device,
+    revision: state.revision,
+  }));
   const driver: CaptureDriver = {
     active: () => state.alive,
     visible: () => state.visible,
@@ -333,5 +338,41 @@ test("revocation while the module is busy discards the final result", async () =
     expect.any(Function),
   );
   expect(JSON.stringify(deliver.mock.calls)).not.toContain("energy");
+  bridge.dispose();
+});
+
+test("revoking one automatic permission leaves independent devices running", async () => {
+  const { bridge, streams, indicators } = setup();
+  await bridge.invoke(capture.start("microphone"), true);
+  await bridge.invoke(capture.start("camera"), true);
+  const revoke = (permission: string) =>
+    bridge.revokeDevice(
+      new CustomEvent("hotel-device-revoked", { detail: { revoked: [permission] } }),
+    );
+  revoke("notifications");
+  expect(indicators.size).toBe(2);
+  revoke("foregroundCamera");
+  expect([...indicators]).toEqual(["microphone"]);
+  expect(streams[1]?.stop).toHaveBeenCalledOnce();
+  revoke("foregroundMicrophone");
+  expect(indicators.size).toBe(0);
+  bridge.dispose();
+});
+
+test("an intervening policy revoke discards buffered packets before delivery", async () => {
+  const { bridge, state, driver, indicators, deliver } = setup(false);
+  const recorder = driver.record("microphone", {} as MediaStream);
+  driver.record = () => recorder;
+  await bridge.invoke(capture.start("microphone"), true, "from-module");
+  state.revision = "2";
+  recorder.ondataavailable?.({
+    data: { size: 1, arrayBuffer: async () => new ArrayBuffer(1) },
+  } as BlobEvent);
+  await vi.advanceTimersByTimeAsync(5);
+  expect(indicators.size).toBe(0);
+  expect(deliver).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ name: "capture.ended" }),
+    expect.any(Function),
+  );
   bridge.dispose();
 });

@@ -2,11 +2,12 @@ import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { verifyBulletin } from "./checks/verify-bulletin.mjs";
+import { fixtureSource } from "./checks/verify-source.mjs";
+import { verifyTandem } from "./checks/verify-tandem.mjs";
 // Exercise the real authenticated hotel route with a short-lived test signer.
 import { cloudRecords } from "./sdk/dist/records.js";
 import { agreement } from "./verify-legal.mjs";
-import { fixtureSource } from "./checks/verify-source.mjs";
-import { verifyTandem } from "./checks/verify-tandem.mjs";
 
 function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);
@@ -27,10 +28,10 @@ function digest(pkg) {
 }
 function fixture() {
   const pkg = JSON.parse(
-    readFileSync(new URL("./examples/manual/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/manual/dream.json", import.meta.url), "utf8"),
   );
   const bridge = JSON.parse(
-    readFileSync(new URL("./examples/reminder/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/reminder/dream.json", import.meta.url), "utf8"),
   ).layers.bridge;
   pkg.layers.bridge = bridge;
   pkg.layers.main.requires = { bridge: 1 };
@@ -40,20 +41,29 @@ function fixture() {
     kv: true,
     tables: {
       tasks: {
-        share: "write",
+        permission: "members",
         overwrite: true,
         columns: {
           title,
           done: { type: "boolean", required: true },
-          notes: { type: "text", ownerOnly: true },
           parent: { type: "uuid" },
         },
       },
-      tags: { share: "read", mode: "mixed", columns: { title, extra: { type: "json" } } },
+      tags: { mode: "mixed", columns: { title, extra: { type: "json" } } },
+      notes: { columns: { taskId: { type: "uuid", required: true }, text: title } },
+      ownRows: { columns: { title } },
+      memberRows: { permission: "members", columns: { title } },
+      publishedRows: { permission: "readOnly", columns: { title } },
+      staffRows: { permission: "admin", columns: { title } },
       ideas: { mode: "free" },
     },
     queries: {
       pending: { version: 1, sql: "SELECT title FROM tasks WHERE done=:flag" },
+      staffCount: { version: 1, sql: "SELECT COUNT(*) FROM staffRows" },
+      staffLink: {
+        version: 1,
+        sql: "SELECT COUNT(*) FROM tasks JOIN staffRows ON parent=staffRows.id",
+      },
       linked: {
         version: 1,
         sql: "SELECT COUNT(*) FROM tasks JOIN tags ON parent=tags.id WHERE done=:flag",
@@ -84,6 +94,18 @@ function fixture() {
         revision: 1,
       },
       schema: { version: 1, kv: true },
+    },
+    {
+      ...real,
+      id: "diary",
+      label: "私密随笔",
+      classification: "private",
+      privacy: {
+        purpose: "按标题查找个人随笔",
+        contents: ["个人随笔标题"],
+        revision: 1,
+      },
+      schema: { version: 1, tables: { entries: { columns: { title } } } },
     },
   ];
   return pkg;
@@ -118,6 +140,20 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   );
   await db.query("update build_job set status='verified',digest=$1 where dream_id=$2", [h, dream]);
   await rpc("publish", { dream, digest: h, policy: "compatible" }, "studio");
+  const previewDetails = await rpc("releaseDetails", { dream, digest: h }, "studio");
+  const tableModes = previewDetails.recordTables.workspace;
+  for (const [id, permission] of Object.entries({
+    ownRows: "own",
+    memberRows: "members",
+    publishedRows: "readOnly",
+    staffRows: "admin",
+  })) {
+    assert.deepEqual(tableModes[id], { mode: "strict", permission });
+  }
+  assert.deepEqual(previewDetails.recordTables.personal, {});
+  assert.deepEqual(previewDetails.recordTables.diary, {
+    entries: { mode: "strict", permission: "own" },
+  });
   const ctx = {
     dream,
     digest: h,
@@ -129,7 +165,13 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   };
   assert.equal((await rpc("catalog")).find((x) => x.id === dream).manifest.managedRecords, true);
   for (const u of ["alice", "bob"]) {
-    await rpc("allowProgram", { dream, digest: h, allow: ["localCompute", "read", "write"] }, "traveler", 200, u);
+    await rpc(
+      "allowProgram",
+      { dream, digest: h, allow: ["localCompute", "read", "write"] },
+      "traveler",
+      200,
+      u,
+    );
     ctx.epoch = (await rpc("open", ctx, "traveler", 200, u)).epoch;
   }
   const request = (operation, subject = "alice", status = 200, extras = {}) =>
@@ -202,6 +244,10 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   assert.equal(limits.subscriptions, 3);
   const hidden = await request(list(), "alice", 403, { resource: "personal" });
   assert.equal(hidden.error, "PRIVACY_REQUIRED");
+  assert.equal(
+    (await request(list("entries"), "alice", 403, { resource: "diary" })).error,
+    "PRIVACY_REQUIRED",
+  );
   await request(list(), "alice", 403, { resource: "another" });
   await request({ ...named("pending"), sql: "SELECT * FROM tasks" }, "alice", 400);
   await request(named("other"), "alice", 403);
@@ -259,23 +305,58 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   await batch([create("ideas", { owner: uuid() })], "alice", 400);
   await write(create("ideas", { other: true }));
   const tag = await write(create("tags", { title: "学习", extra: { other: true } }));
-  const values = { title: "读书", done: false, notes: "内部记录", parent: tag.id };
-  const task = await write(create("tasks", values));
-  const secondTask = await write(create("tasks", { title: "未共享", done: false }));
-  assert.equal((await request(count)).count, 2);
-  assert.equal((await request(count, "bob")).count, 0);
-  assert.equal((await request(named("linked"))).count, 1);
-  assert.equal((await request(named("linked"), "bob")).count, 0);
-  const update = { kind: "update", table: "tasks", ...task, values: { title: "第二版" } };
-  await batch([update], "bob", 403);
-  const mine = await request(list());
-  const member = (
-    await db.query(
-      "SELECT m.member FROM app_member m JOIN traveler p ON p.id=m.account WHERE m.dream=$1 AND p.subject='bob'",
-      [dream],
-    )
-  ).rows[0].member;
-  assert.equal(mine.rows.find((x) => x.id === task.id).values.notes, values.notes);
+  for (const table of ["ownRows", "memberRows"]) {
+    const a = await write(create(table, { title: "甲" }));
+    const b = await write(create(table, { title: "乙" }), "bob");
+    const selection = { table };
+    const expected = table === "ownRows" ? 1 : 2;
+    for (const [subject, own, other] of [
+      ["alice", a, b],
+      ["bob", b, a],
+    ]) {
+      assert.equal((await request({ kind: "count", selection }, subject)).count, expected);
+      assert.equal((await request(list(table), subject)).rows.length, expected);
+      await batch([{ kind: "update", table, ...other, values: { title: "不可写" } }], subject, 403);
+      await batch([{ kind: "delete", table, ...other }], subject, 403);
+      const edited = await write(
+        { kind: "update", table, ...own, values: { title: "本人修改" } },
+        subject,
+      );
+      assert.equal(
+        (await request({ kind: "list", selection: { table, id: own.id } }, subject)).rows[0].values
+          .title,
+        "本人修改",
+      );
+      await batch(
+        [{ kind: "update", table, ...edited, owner: uuid(), values: { title: "换归属" } }],
+        subject,
+        400,
+      );
+      await batch([{ kind: "share", table, ...edited, readers: [], writers: [] }], subject, 400);
+    }
+    for (const [subject, own] of [
+      ["alice", a],
+      ["bob", b],
+    ]) {
+      const row = (await request({ kind: "list", selection: { table, id: own.id } }, subject))
+        .rows[0];
+      await write({ kind: "delete", table, id: row.id, revision: row.revision }, subject);
+    }
+  }
+  const deniedCreate = create("publishedRows", { title: "越权公告" });
+  await batch([{ kind: "kvSet", key: "rollback", value: true }, deniedCreate], "alice", 403);
+  assert.equal((await request({ kind: "kvGet", key: "rollback" })).value, null);
+  await batch([create("staffRows", { title: "越权写" })], "bob", 403);
+  assert.deepEqual((await request(list("publishedRows"), "bob")).rows, []);
+  for (const denied of [
+    list("staffRows"),
+    { kind: "count", selection: { table: "staffRows" } },
+    { kind: "subscribe", selection: { table: "staffRows" } },
+    named("staffCount", {}),
+    named("staffLink", {}),
+  ])
+    await request(denied, "bob", 403);
+
   const selection = { table: "tasks", filter: { done: false } };
   const start = await request({ kind: "subscribe", selection }, "bob");
   assert.deepEqual(start.rows, []);
@@ -284,83 +365,80 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     return request({ kind: "poll", selection, cursor }, "bob");
   };
   await request({ kind: "poll", selection, cursor: start.cursor }, "alice", 409);
-  const grant = { kind: "share", table: "tasks", ...task, readers: [member], writers: [member] };
-  const shared = await write(grant);
+  const values = { title: "读书", done: false, parent: tag.id };
+  const task = await write(create("tasks", values));
+  const memo = await write(create("notes", { taskId: task.id, text: "内部记录" }));
   const add = await poll(start.cursor);
   assert.equal(add.rows.length, 1);
-  assert.equal(add.rows[0].values.notes, undefined);
-  assert.equal(add.rows[0].revision, shared.revision);
+  assert.deepEqual(add.rows[0].values, values);
+  assert.equal(add.rows[0].revision, task.revision);
+  assert.deepEqual((await request(list("notes"), "bob")).rows, []);
+  assert.equal((await request(list("notes"))).rows[0].id, memo.id);
   await request({ kind: "poll", selection, cursor: start.cursor }, "bob", 409);
   await request({ kind: "poll", selection: { table: "tasks" }, cursor: add.cursor }, "bob", 409);
+  assert.equal((await request(named("linked"))).count, 1);
   assert.equal((await request(named("linked"), "bob")).count, 0);
-  await write({ kind: "share", table: "tags", ...tag, readers: [member], writers: [] });
-  assert.equal((await request(named("linked"), "bob")).count, 1);
   assert.deepEqual((await request(named("pending"), "bob")).rows[0].values, { title: "读书" });
-  await batch([{ ...update, ...shared, values: { notes: "覆盖" } }], "bob", 403);
-  await batch([{ ...update, ...shared }, create("tasks", { invalid: true })], "bob", 400);
-  assert.equal((await request(list(), "bob")).rows[0].values.title, values.title);
-  const readOnly = await write({ ...grant, ...secondTask, writers: [] });
+  const update = { kind: "update", table: "tasks", ...task, values: { title: "第二版" } };
+  await batch([update], "bob", 403);
+  await batch([update, create("tasks", { invalid: true })], "alice", 400);
   const byId = (id) => request({ kind: "list", selection: { table: "tasks", id } }, "bob");
-  assert.equal((await byId(secondTask.id)).rows[0].values.title, "未共享");
-  assert.equal((await request(named("pending"), "bob")).rows.length, 2);
-  await batch(
-    [
-      { ...update, ...shared },
-      { ...update, ...readOnly },
-    ],
-    "bob",
-    403,
-  );
   assert.equal((await byId(task.id)).rows[0].values.title, values.title);
-  await batch([{ ...update, ...readOnly }], "bob", 403);
-  await write({ ...grant, ...readOnly, readers: [], writers: [] });
-  assert.deepEqual((await byId(secondTask.id)).rows, []);
-  assert.equal((await request(named("pending"), "bob")).rows.length, 1);
-  assert.equal((await request(count, "bob")).count, 1);
+  const secondTag = await write(create("tags", { title: "其它" }), "bob");
+  const secondTask = await write(
+    create("tasks", { title: "听书", done: false, parent: secondTag.id }),
+    "bob",
+  );
+  const second = await poll(add.cursor);
+  assert.equal(second.rows.length, 1);
+  assert.equal(second.rows[0].id, secondTask.id);
+  assert.equal((await request(count, "bob")).count, 2);
+  assert.equal((await request(count)).count, 2);
+  assert.equal((await request(named("pending"), "bob")).rows.length, 2);
   assert.equal((await request(named("linked"), "bob")).count, 1);
+  assert.equal((await request(named("linked"))).count, 1);
+  await batch([{ ...update, ...secondTask }, update], "bob", 403);
+  assert.equal((await byId(secondTask.id)).rows[0].values.title, "听书");
   const clash = await Promise.all(
-    ["甲", "乙"].map((title) =>
-      batch([{ ...update, ...shared, values: { title } }], "bob", [200, 409]),
-    ),
+    ["甲", "乙"].map((title) => batch([{ ...update, values: { title } }], "alice", [200, 409])),
   );
   assert.equal(clash.filter((x) => x.error === "WRITE_CONFLICT").length, 1);
-  const latest = await write(
-    { kind: "update", table: "tasks", id: task.id, overwrite: true, values: { done: true } },
-    "bob",
-  );
-  const gone = await poll(add.cursor);
+  const finish = {
+    kind: "update",
+    table: "tasks",
+    id: task.id,
+    overwrite: true,
+    values: { done: true },
+  };
+  await batch([finish], "bob", 403);
+  const latest = await write(finish);
+  const gone = await poll(second.cursor);
   assert.deepEqual(gone.removed, [task.id]);
   assert.deepEqual(gone.rows, []);
   const reopened = await write({ ...update, ...latest, values: { done: false } });
   const back = await poll(gone.cursor);
   assert.equal(back.rows.length, 1);
   const point = (await rpc("checkpoint", {}, "admin")).point;
-  await write({ ...grant, ...reopened, readers: [], writers: [] });
-  const denied = await poll(back.cursor);
-  assert.deepEqual(denied.removed, [task.id]);
-  assert.deepEqual(denied.rows, []);
   await batch([{ ...update, ...reopened }], "bob", 403);
-  assert.equal((await request(count, "bob")).count, 0);
-  const overwrite = {
-    kind: "update",
-    table: "tasks",
-    id: task.id,
-    overwrite: true,
-    values: { title: "回档前" },
-  };
+  const overwrite = { ...finish, values: { title: "回档前" } };
   await write(overwrite);
   const restore = { dream, point, scope: "dream", confirmScope: "dream" };
   const plan = await rpc("inspect", restore, "admin");
   assert.equal(plan.changes, 1);
-  await rpc("restore", { ...restore, confirm: plan.plan }, "admin");
+  assert.equal(plan.conflicts.length, 1);
+  const decisions = plan.conflicts.map(({ id }) => ({
+    id,
+    choice: "restore",
+    reason: "确认共享行程回档",
+  }));
+  await rpc("restore", { ...restore, confirm: plan.plan, decisions }, "admin");
   assert.equal((await batch([overwrite], "alice", 409)).error, "DATA_GENERATION_CHANGED");
   ctx.epoch = (await rpc("check", ctx)).epoch;
-  await request({ kind: "poll", selection, cursor: denied.cursor }, "bob", 409);
-  assert.equal((await request(count, "bob")).count, 0);
-  assert.equal(
-    (await request(list())).rows.find((row) => row.id === task.id).values.notes,
-    "内部记录",
-  );
+  await request({ kind: "poll", selection, cursor: back.cursor }, "bob", 409);
+  assert.equal((await request(count, "bob")).count, 2);
+  assert.notEqual((await byId(task.id)).rows[0].values.title, "回档前");
+  assert.equal((await request(list("notes"))).rows[0].values.text, "内部记录");
+  assert.deepEqual((await request(list("notes"), "bob")).rows, []);
   const draft = async (table, status = 200, privateData = false) =>
     rpc(
       "recordPolicy",
@@ -372,12 +450,32 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
       status,
     );
   const strict = { columns: { title: { type: "text" } } };
-  assert.equal((await draft(strict)).tables.travel, "strict");
-  assert.equal((await draft({ mode: "free" })).tables.travel, "free");
-  assert.equal(
+  assert.deepEqual((await draft(strict)).tables.travel, { mode: "strict", permission: "own" });
+  assert.deepEqual((await draft({ mode: "free" })).tables.travel, {
+    mode: "free",
+    permission: "own",
+  });
+  assert.deepEqual(
     (await draft({ mode: "mixed", columns: { extra: { type: "json" } } })).tables.travel,
-    "mixed",
+    { mode: "mixed", permission: "own" },
   );
+  for (const permission of ["own", "members", "readOnly", "admin"]) {
+    for (const privateData of [false, true]) {
+      assert.deepEqual((await draft({ ...strict, permission }, 200, privateData)).tables.travel, {
+        mode: "strict",
+        permission,
+      });
+    }
+  }
+  for (const shape of [strict, { ...strict, permission: "own" }]) {
+    assert.deepEqual((await draft(shape, 200, true)).tables.travel, {
+      mode: "strict",
+      permission: "own",
+    });
+  }
+  await draft({ ...strict, permission: "write" }, 400);
+  await draft({ ...strict, policy: { row: "custom" } }, 400);
+  await draft({ columns: { title: { type: "text", ownerOnly: true } } }, 400);
   await draft({ mode: "strict", columns: { id: { type: "text" } } }, 400);
   await draft({ ...strict, share: "read" }, 400, true);
   await draft({ mode: "strict", columns: { extra: { type: "json" } } }, 400);
@@ -385,7 +483,10 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   await rpc("setRecordPolicy", proposed, "admin", 409);
   const preview = await rpc("recordPolicy", { modes: proposed.modes }, "admin");
   assert.ok(preview.affected > 0);
-  assert.equal(preview.databases.find((d) => d.dream === dream).tables.tags, "mixed");
+  assert.deepEqual(preview.databases.find((d) => d.dream === dream).tables.tags, {
+    mode: "mixed",
+    permission: "own",
+  });
   active = await rpc(
     "setRecordPolicy",
     { ...proposed, confirmAffected: preview.affected },
@@ -393,7 +494,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   );
   await request(list("ideas"), "alice", 403);
   assert.equal((await draft({ mode: "free" }, 409)).error, "TABLE_MODE_DISABLED");
-  assert.equal((await draft(strict)).tables.travel, "strict");
+  assert.deepEqual((await draft(strict)).tables.travel, { mode: "strict", permission: "own" });
   await request(named("linked"), "alice", 403);
   active = await rpc("setRecordPolicy", { ...active, modes: policy.modes, perMinute: 0 }, "admin");
   await request(list(), "alice", 429);
@@ -405,11 +506,14 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
   );
   assert.ok((await request(named("pending"))).rows.length);
   console.log(
-    "Records: default strict and mixed/free drafts, tightened modes, persisted data, metered named queries, two records with distinct ACLs, atomic denied batch and revocation OK",
+    "Records: default strict and mixed/free drafts, tightened modes, persisted data, metered named queries, four table permissions, private notes and atomic denied batch OK",
   );
   const old = await request({ kind: "subscribe", selection });
   await rpc("revoke", { dream, cap: "read" });
-  await rpc("grant", { dream, cap: "read" });
+  for (const cap of ["read", "write"]) {
+    const denied = await rpc("grant", { dream, cap }, "traveler", 403);
+    assert.equal(denied.error, "CAPABILITY_UNAVAILABLE");
+  }
   assert.equal((await rpc("permissions", { dream })).includes("read"), false);
   assert.equal((await rpc("capabilities", { dream })).available.includes("read"), false);
   await request(count, "alice", 403);
@@ -428,10 +532,11 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     403,
   );
   console.log(
-    "Records: schema modes, private denial, KV, named projections and joins, row ACL, CAS, snapshot deltas, policy, restore and generation OK",
+    "Records: schema modes, private denial, KV, named projections and joins, creator-only writes, CAS, snapshot deltas, policy, restore and generation OK",
   );
   await verifySharingLifecycle({ rpc, db, ctx, request, write, batch });
   await verifyTandem({ rpc, db, builder, instance });
+  await verifyBulletin({ rpc, db, builder, instance }, digest);
 }
 
 async function verifySharingLifecycle({ rpc, db, ctx, request, write, batch }) {
@@ -440,72 +545,81 @@ async function verifySharingLifecycle({ rpc, db, ctx, request, write, batch }) {
   const reader = "records-reader";
   const peer = "records-peer";
   const join = async (subject) => {
-    await rpc("allowProgram", { dream, digest, allow: ["localCompute", "read", "write"] },
-      "traveler", 200, subject);
+    await rpc(
+      "allowProgram",
+      { dream, digest, allow: ["localCompute", "read", "write"] },
+      "traveler",
+      200,
+      subject,
+    );
     assert.equal((await rpc("open", ctx, "traveler", 200, subject)).epoch, ctx.epoch);
   };
-  for (const subject of [owner, reader, peer]) {
+  for (const subject of [owner, peer]) {
     await db.query("INSERT INTO traveler(subject,name) VALUES ($1,$1)", [subject]);
     await join(subject);
   }
-  const member = (await db.query(
-    "SELECT member FROM app_member m JOIN traveler t ON t.id=m.account WHERE dream=$1 AND t.subject=$2",
-    [dream, reader],
-  )).rows[0].member;
   const table = "tasks";
-  const create = (subject) => write({ kind: "create", table, values: { title: subject, done: false } }, subject);
+  const create = (subject) =>
+    write({ kind: "create", table, values: { title: subject, done: false } }, subject);
   const target = await create(owner);
   const other = await create(peer);
+  await db.query("INSERT INTO traveler(subject,name) VALUES ($1,$1)", [reader]);
+  await join(reader);
   const rows = async (subject, id) =>
     (await request({ kind: "list", selection: { table, id } }, subject)).rows;
-  const share = async (subject, id, allow = true) => {
-    const [{ revision }] = await rows(subject, id);
-    const members = allow ? [member] : [];
-    await write({ kind: "share", table, id, revision, readers: members, writers: members }, subject);
+  const update = {
+    kind: "update",
+    table,
+    id: target.id,
+    overwrite: true,
+    values: { title: "a longer title saved by the creator" },
   };
-  const update = { kind: "update", table, id: target.id, overwrite: true,
-    values: { title: "a longer title saved by the shared writer" } };
   // Keep storage billing separate from request metering. An authorized list
   // costs a read even when empty, a rejected mutation must leave both intact.
-  const usage = async () => (await db.query(
-    "SELECT t.subject, (SELECT coalesce(sum(bytes),0)::int FROM billed_size " +
-      "WHERE traveler_id=t.id AND dream_id=$1) AS bytes, m.minute, m.units, " +
-      "(SELECT count(*) FROM managed_receipt WHERE dream=$1 AND actor=t.id) AS receipts, " +
-      "(SELECT count(*) FROM journal WHERE traveler_id=t.id AND dream_id=$1) AS changes " +
-      "FROM traveler t LEFT JOIN managed_meter m ON m.actor=t.id AND m.dream=$1 " +
-      "WHERE t.subject IN ($2,$3) ORDER BY t.subject",
-    [dream, owner, reader],
-  )).rows;
+  const usage = async () =>
+    (
+      await db.query(
+        "SELECT t.subject, (SELECT coalesce(sum(bytes),0)::int FROM billed_size " +
+          "WHERE traveler_id=t.id AND dream_id=$1) AS bytes, m.minute, m.units, " +
+          "(SELECT count(*) FROM managed_receipt WHERE dream=$1 AND actor=t.id) AS receipts, " +
+          "(SELECT count(*) FROM journal WHERE traveler_id=t.id AND dream_id=$1) AS changes " +
+          "FROM traveler t LEFT JOIN managed_meter m ON m.actor=t.id AND m.dream=$1 " +
+          "WHERE t.subject IN ($2,$3) ORDER BY t.subject",
+        [dream, owner, reader],
+      )
+    ).rows;
   const hidden = async () => {
-    assert.deepEqual((await rows(reader)).map((row) => row.id), [other.id]);
+    assert.equal(
+      (await rows(reader)).some((row) => row.id === target.id),
+      false,
+    );
     assert.deepEqual(await rows(reader, target.id), []);
     assert.equal((await rows(reader, other.id))[0].values.title, peer);
     const before = await usage();
     await batch([update], reader, 403);
     assert.deepEqual(await usage(), before);
   };
-  const restoreShare = async () => {
-    await share(owner, target.id);
+  const visible = async () => {
     assert.equal((await rows(reader, target.id))[0].values.title, update.values.title);
+    assert.equal((await rows(reader, other.id))[0].values.title, peer);
+    const before = await usage();
+    await batch([update], reader, 403);
+    assert.deepEqual(await usage(), before);
   };
-  await share(owner, target.id);
-  await share(peer, other.id);
-  assert.equal((await rows(reader)).length, 2);
+  assert.equal((await rows(reader, target.id))[0].values.title, owner);
+  assert.equal((await rows(reader, other.id))[0].values.title, peer);
   const prior = await usage();
-  await write(update, reader);
+  await write(update, owner);
   const after = await usage();
   assert.ok(after[0].bytes > prior[0].bytes);
   assert.equal(after[1].bytes, prior[1].bytes);
   assert.equal((await rows(owner, target.id))[0].values.title, update.values.title);
-  await share(owner, target.id, false);
-  await hidden();
-  await restoreShare();
+  await visible();
 
   await rpc("revoke", { dream, cap: "open" }, "traveler", 200, owner);
   await hidden();
   await join(owner);
-  await hidden();
-  await restoreShare();
+  await visible();
 
   const { snapshot } = await rpc("legalRead", { dream, digest }, "traveler", 200, owner);
   const terms = { dream, digest, ...agreement(snapshot) };
@@ -513,17 +627,38 @@ async function verifySharingLifecycle({ rpc, db, ctx, request, write, batch }) {
   await hidden();
   await rpc("legalAccept", terms, "traveler", 200, owner);
   await join(owner);
-  await hidden();
-  await restoreShare();
+  await visible();
 
-  const { id } = await rpc("legalRights", {
-    op: "request", kind: "restrict", confirm: "restrict", reason: "Synthetic records lifecycle",
-  }, "traveler", 200, owner);
+  const { id } = await rpc(
+    "legalRights",
+    {
+      op: "request",
+      kind: "restrict",
+      confirm: "restrict",
+      reason: "Synthetic records lifecycle",
+    },
+    "traveler",
+    200,
+    owner,
+  );
   await rpc("legalRights", { op: "verify", id, revision: 1, response: "Checked" }, "admin");
-  await rpc("legalRights", {
-    op: "complete", id, revision: 2, confirm: "restrict", response: "Limited",
-  }, "admin");
+  await rpc(
+    "legalRights",
+    {
+      op: "complete",
+      id,
+      revision: 2,
+      confirm: "restrict",
+      response: "Limited",
+    },
+    "admin",
+  );
   await hidden();
-  assert.equal((await request({ kind: "list", selection: { table } }, owner, 403)).error, "PROCESSING_LIMITED");
-  console.log("PASS shared records, owner billing, revoke, leave/rejoin, withdrawal, restriction and unaffected peer");
+  assert.equal(
+    (await request({ kind: "list", selection: { table } }, owner, 403)).error,
+    "PROCESSING_LIMITED",
+  );
+  console.log(
+    "PASS shared records, owner billing, revoke, leave/rejoin, withdrawal, restriction and unaffected peer",
+  );
 }

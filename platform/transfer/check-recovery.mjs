@@ -1,22 +1,25 @@
 // Only disposable loopback databases. All secrets and actor identities are generated here.
 import { strict as assert } from "node:assert";
 import { fork, spawn } from "node:child_process";
-import {
-  createHash,
-  generateKeyPairSync,
-  randomBytes,
-  sign,
-  randomUUID as uuid,
-} from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID as uuid } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import pg from "../../apps/api/node_modules/pg/esm/index.mjs";
-import { exerciseFiles, verifyRecoveryPoint } from "../checks/check-files.mjs";
+import pg from "pg";
+import {
+  exerciseFiles,
+  folderSession,
+  recoveryProgram,
+  verifyRecoveryPoint,
+} from "../checks/check-files.mjs";
+import { stageProgram } from "../checks/program-fixture.mjs";
+import { fixtureSource, sourceFixture } from "../checks/verify-source.mjs";
 import { readyAccounts } from "../verify-legal.mjs";
-import { sourceFixture } from "../checks/verify-source.mjs";
+import { retimePoint } from "./check-points.mjs";
+import { checkTableRecovery, missingTable } from "./check-table-recovery.mjs";
+import { checkManagedRoom, seedManagedRoom } from "./managed-room.mjs";
 import { testPort } from "./test-port.mjs";
 const url = new URL(process.env.TRANSFER_TEST_URL);
 assert.equal(url.hostname, "127.0.0.1");
@@ -33,7 +36,7 @@ await db.connect();
 const instance = uuid();
 const memberTest = process.env.TRANSFER_MEMBERS === "1";
 const dataTest = memberTest || process.env.TRANSFER_STUDIO_DATA === "1";
-const registry = dataTest ? await sourceFixture(db) : undefined;
+const registry = await sourceFixture(db);
 const dataKey = randomBytes(32).toString("base64url");
 const keys = Object.fromEntries(
   ["admin", "traveler", "studio"].map((k) => [k, randomBytes(32).toString("hex")]),
@@ -93,7 +96,7 @@ async function start(reserve = "0") {
       TMP: root,
       PATH: process.env.PATH,
       HOTEL_ID: instance,
-      PUBLIC_GIT_ORIGIN: registry?.origin,
+      PUBLIC_GIT_ORIGIN: registry.origin,
       HOTEL_BIND: bind,
       KEY_ADMIN: keys.admin,
       KEY_STUDIO: keys.studio,
@@ -125,6 +128,7 @@ async function rpc(
   authenticated = now(),
   pushSession = undefined,
   signal = undefined,
+  extra = {},
 ) {
   const legalSequence = pushSession
     ? Number(
@@ -141,6 +145,7 @@ async function rpc(
     method: "POST",
     headers: { "content-type": "application/json", "x-hotel-key": keys[product] },
     body: JSON.stringify({
+      ...extra,
       command,
       data,
       product,
@@ -157,7 +162,13 @@ async function rpc(
     try {
       out = JSON.parse(outText);
     } catch {
-      out = { error: r.ok ? "INVALID_RESPONSE" : r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
+      out = {
+        error: r.ok
+          ? "INVALID_RESPONSE"
+          : r.status === 408
+            ? "REQUEST_TIMEOUT"
+            : "UPSTREAM_UNAVAILABLE",
+      };
     }
   } else if (!r.ok) {
     out = { error: r.status === 408 ? "REQUEST_TIMEOUT" : "UPSTREAM_UNAVAILABLE" };
@@ -187,8 +198,8 @@ async function run() {
   const alice = (await rpc("me")).id;
   const bob = (await rpc("me", {}, "traveler", 200, "bob")).id;
   const carol = (await rpc("me", {}, "studio", 200, "carol")).id;
+  await registry.setup();
   if (dataTest) {
-    await registry.setup();
     if (memberTest) {
       const { verifyMembers } = await import("./check-members.mjs");
       await verifyMembers({
@@ -223,12 +234,12 @@ async function run() {
     });
     return;
   }
-  const source = "https://github.com/example/book";
+  const source = fixtureSource(db, "archive");
   const { id: dream } = await studio("create", {
-    slug: "book",
-    summary: "阅读",
-    category: "书籍",
-    title: "书库",
+    slug: "archive",
+    summary: "整理记录和附件",
+    category: "工具",
+    title: "旅行手记",
     source,
   });
   if (process.env.TRANSFER_RIGHTS === "1") {
@@ -236,33 +247,40 @@ async function run() {
     await verifyRightsRollback({ db, rpc, dream });
     return;
   }
-  const manifest = {
-    books: [{ author: "作者", title: "书" }],
-    format: "daydream.library/1",
-    sdk: 4,
-    version: "1.0.0",
+  const publish = async (dream, source) => {
+    const pkg = recoveryProgram();
+    const tables = pkg.resources.find((r) => r.id === "notebook").schema.tables;
+    for (const [name, permission] of Object.entries({
+      personal: "own",
+      bulletin: "readOnly",
+      staff: "admin",
+    })) {
+      tables[name] = { permission, columns: { title: { type: "text", required: true } } };
+    }
+    const ctx = await stageProgram(
+      { rpc, db, builder, instance },
+      { dream, source, revision: randomBytes(20).toString("hex"), pkg },
+    );
+    await studio("publish", { dream, digest: ctx.digest, policy: "compatible" });
+    return ctx;
   };
-  const digest = hash(JSON.stringify(manifest));
-  const revision = "a".repeat(40);
-  const signature = sign(
-    null,
-    Buffer.from(["ddh-library-v1", instance, dream, revision, source, digest].join("\n")),
-    builder.privateKey,
-  );
-  await db.query(
-    "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,'1.0.0',$3,4,$4,$5)",
-    [dream, digest, revision, manifest, signature],
-  );
-  await db.query(
-    "INSERT INTO build_job(dream_id,digest,revision,status,published) VALUES($1,$2,$3,'verified',true)",
-    [dream, digest, revision],
-  );
-  await db.query("UPDATE dream SET current_digest=$2,published=now() WHERE id=$1", [dream, digest]);
-  for (const subject of ["alice", "bob"])
-    for (const cap of ["open", "read", "write"])
-      await rpc("grant", { dream, cap }, "traveler", 200, subject);
-  const data = { dream, digest, version: "1.0.0", sdk: 4, epoch: 1 };
-  for (const u of ["alice", "bob"]) await rpc("open", data, "traveler", 200, u);
+  const allow = async (ctx, subject) => {
+    const { digest, dream } = ctx;
+    await rpc(
+      "allowProgram",
+      { dream, digest, allow: ["localCompute", "read", "write"] },
+      "traveler",
+      200,
+      subject,
+    );
+    ctx.epoch = (await rpc("open", ctx, "traveler", 200, subject)).epoch;
+  };
+  const data = await publish(dream, source);
+  for (const subject of ["alice", "bob"]) await allow(data, subject);
+  const request = (ctx, operation, subject = "alice", status = 200) =>
+    rpc("records", { ...ctx, resource: "notebook", operation }, "traveler", status, subject);
+  const commit = (ctx, action, requestId = uuid()) =>
+    request(ctx, { kind: "commit", request: requestId, actions: [action] });
   await exerciseFiles({ rpc, data, root, instance, db, backend: backend ? "s3" : "local" });
   if (process.env.TRANSFER_PRESSURE === "1") {
     const { pressure } = await import("./check-pressure.mjs");
@@ -290,15 +308,9 @@ async function run() {
 
   const project = { scope: "dream", dream, point: await checkpoint() };
   const currentEpoch = async () => Number((await one("SELECT epoch FROM hotel_instance")).epoch);
-  const request = {
-    ...data,
-    epoch: await currentEpoch(),
-    key: "independent",
-    request: uuid(),
-    revision: 0,
-    value: "after",
-  };
-  await rpc("write", request);
+  data.epoch = await currentEpoch();
+  const action = { kind: "kvSet", key: "independent", value: "after" };
+  await commit(data, action);
   const delegation = { dream, maintainer: carol, hours: 1 };
   await studio("setRecoveryDelegate", delegation, 403, "carol");
   await rpc("setRecoveryDelegate", delegation, "studio", 403, "alice", now() - 300);
@@ -309,25 +321,28 @@ async function run() {
   await studio("inspect", person, 403, "carol");
   const all = { scope: "hotel", point: project.point };
   await studio("inspect", all, 403, "carol");
+  const otherSource = fixtureSource(db, "elsewhere");
   const unrelated = await studio("create", {
     slug: "elsewhere",
     summary: "独立",
-    category: "书籍",
-    title: "另一本书",
-    source,
+    category: "工具",
+    title: "另一个手记",
+    source: otherSource,
   });
+  const otherData = await publish(unrelated.id, otherSource);
+  await allow(otherData, "alice");
   const latest = (id) =>
     one(
-      "SELECT digest FROM journal WHERE traveler_id=$1 AND dream_id=$2 AND k=$3 ORDER BY change_id DESC LIMIT 1",
-      [alice, id, request.key],
+      "SELECT j.digest FROM journal j JOIN managed_item m ON m.ledger=j.k AND m.dream=j.dream_id " +
+        "WHERE m.owner=$1 AND m.dream=$2 AND m.resource='notebook' AND m.alias=$3 " +
+        "ORDER BY j.change_id DESC LIMIT 1",
+      [alice, id, action.key],
     );
   const originalHash = (await latest(dream)).digest;
   assert.match(originalHash, /^[a-f0-9]{64}$/);
-  // A second project references the same content, with its own ownership.
-  await db.query(
-    "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) VALUES($1,$2,$3,$4,gen_random_uuid())",
-    [alice, unrelated.id, request.key, originalHash],
-  );
+  // Two real applications reference the same value through distinct managed IDs.
+  const otherValue = (await commit(otherData, action)).changes[0];
+  assert.equal((await latest(unrelated.id)).digest, originalHash);
   const delegated = await studio("inspect", project, 200, "carol");
   await studio("setRecoveryDelegate", { ...delegation, hours: 0 });
   await studio("restore", confirm(project, delegated), 403, "carol");
@@ -341,10 +356,8 @@ async function run() {
   console.log("Scoped delegate, reauthentication, revocation, reissue and single-use check OK");
   // Leave only historical references to this blob. Restore it through the
   // actual guard with scoped authority, without reviving the unrelated record.
-  await db.query(
-    "INSERT INTO journal(traveler_id,dream_id,k,request_id) VALUES($1,$2,$3,gen_random_uuid())",
-    [alice, unrelated.id, request.key],
-  );
+  otherData.epoch = await currentEpoch();
+  await commit(otherData, { kind: "kvDelete", key: action.key, revision: otherValue.revision });
   assert.equal((await latest(unrelated.id)).digest, null);
   const rollback = { ...project, point: restoredProject.guard };
   const guardPlan = await studio("inspect", rollback, 200, "carol");
@@ -371,19 +384,86 @@ async function run() {
       )
     ).change_id;
   };
-  const item = uuid();
-  const ledger = `@record/${item}`;
+  await checkTableRecovery({
+    db, data, alice, bob, rpc, admin, studio, allow, currentEpoch,
+    inspect, confirm, checkpoint, request, commit, put,
+  });
+  data.epoch = await currentEpoch();
+  const item = (await commit(data, { kind: "create", table: "docs", values: { title: "before" } }))
+    .changes[0];
   const member = (
     await one("SELECT member FROM app_member WHERE dream=$1 AND account=$2", [dream, bob])
   ).member;
-  await db.query("INSERT INTO managed_contract VALUES($1,'test','sample','{}','{}')", [dream]);
-  await db.query(
-    "INSERT INTO managed_item(id,dream,resource,collection,owner,ledger,readers) VALUES($1,$2,'test','docs',$3,$4,ARRAY[$5::uuid])",
-    [item, dream, alice, ledger, member],
+  const photo = await one(
+    "SELECT id FROM visible_attachment WHERE traveler_id=$1 AND dream_id=$2 AND kind='image/png'",
+    [alice, dream],
   );
-  await put(ledger, { a: "before" });
+  const file = folderSession(rpc, data);
+  await file("fileShare", {
+    id: photo.id,
+    revision: 0,
+    linked: item.id,
+    ceiling: [member],
+    independent: [],
+  });
+  const photoBefore = await file("fileRead", { id: photo.id, variant: "thumbnail" }, 200, "bob");
+  const received = () =>
+    admin("fileStorage", { traveler: bob, dream, kind: "image/png", role: "recipient" });
+  assert.equal((await received()).files, 1);
+  {
+    // Deletion tears down a file link. Take a checkpoint before uploading
+    // this separate file so only its journal entry changes while the real
+    // association, record and recipient still exist at inspection time.
+    const attachmentOnly = { scope: "dream", dream, point: await checkpoint() };
+    const login = uuid();
+    const upload = folderSession(rpc, data, login);
+    const content = Buffer.from("linked recovery fixture");
+    const draft = {
+      request: uuid(),
+      name: "linked.bin",
+      bytes: content.length,
+      kind: "application/octet-stream",
+      checksum: hash(hash(content)),
+    };
+    await rpc(
+      "consentUpload",
+      { dream, folder: "archive", ...draft },
+      "traveler",
+      200,
+      "alice",
+      undefined,
+      login,
+    );
+    const { id } = await upload("fileBegin", draft);
+    const request = draft.request;
+    await upload("filePart", {
+      id, request, part: 0, sha256: hash(content), data: content.toString("base64"),
+    });
+    await upload("fileCommit", { id, request });
+    await upload("fileShare", {
+      id, revision: 0, linked: item.id, ceiling: [member], independent: [],
+    });
+    const readLinked = () => upload("fileRead", { id, part: 0 }, 200, "bob");
+    assert.equal((await readLinked()).data, content.toString("base64"));
+    const filePlan = await inspect(attachmentOnly);
+    assert.equal(filePlan.changes, 1);
+    assert.equal(filePlan.files, 1);
+    assert.equal(filePlan.conflicts.length, 1);
+    assert.equal(filePlan.conflicts[0].object, item.id);
+    assert.deepEqual(filePlan.conflicts[0].related, [bob]);
+    await missingTable({ db, admin, confirm }, attachmentOnly, filePlan, "docs");
+    assert.equal((await readLinked()).data, content.toString("base64"));
+    await upload("fileDelete", { id, request: uuid() });
+    await upload("fileRead", { id, part: 0 }, 404, "bob");
+    assert.equal((await inspect(attachmentOnly)).changes, 0);
+  }
   const checkpointShared = { scope: "dream", dream, point: await checkpoint() };
-  await put(ledger, { a: "after" });
+  const middle = (
+    await commit(data, { kind: "update", table: "docs", ...item, values: { title: "middle" } })
+  ).changes[0];
+  await commit(data, { kind: "update", table: "docs", ...middle, values: { title: "after" } });
+  const docs = () => request(data, { kind: "list", selection: { table: "docs" } });
+  assert.equal((await docs()).rows[0].values.title, "after");
   const limited = await studio("inspect", checkpointShared, 200, "carol");
   assert.equal(limited.requiresAdmin, true);
   assert.equal(limited.plan, undefined);
@@ -391,6 +471,9 @@ async function run() {
   const original = await inspect(checkpointShared);
   assert.equal(original.conflicts.length, 1);
   assert.equal(original.conflicts[0].kind, "document");
+  // Two edits to one ledger key still constitute one rollback decision.
+  assert.equal(original.conflicts[0].later, 2);
+  assert.equal(original.conflicts[0].affected, 1);
   assert.deepEqual(original.conflicts[0].related, [bob]);
   assert(!JSON.stringify(original).includes("before"));
   const outcome = { id: original.conflicts[0].id, choice: "restore", reason: "管理员逐项确认" };
@@ -405,8 +488,25 @@ async function run() {
     confirm(checkpointShared, original, { decisions: [{ ...outcome, reason: "  " }] }),
     409,
   );
-  await db.query("UPDATE managed_item SET grant_version=grant_version+1 WHERE id=$1", [item]);
-  await admin("restore", confirm(checkpointShared, original, { decisions: [outcome] }), 409);
+  // Compact just the intermediate revision on this disposable database. A
+  // preview showing two edits no longer describes the remaining revision.
+  const preCompact = await inspect(checkpointShared);
+  const compact = await db.query(
+    "WITH removed AS (DELETE FROM journal WHERE change_id=(" +
+      "SELECT j.change_id FROM journal j JOIN managed_item m ON m.ledger=j.k " +
+      "WHERE m.id=$1 ORDER BY j.change_id DESC OFFSET 1 LIMIT 1) RETURNING *) " +
+      "INSERT INTO recovery_receipt(traveler_id,dream_id,request_id,change_id,k,digest) " +
+      "SELECT traveler_id,dream_id,request_id,change_id,k,digest FROM removed",
+    [item.id],
+  );
+  assert.equal(compact.rowCount, 1);
+  await admin("restore", confirm(checkpointShared, preCompact, { decisions: [outcome] }), 409);
+  const afterCompact = await inspect(checkpointShared);
+  assert.equal(afterCompact.conflicts[0].later, 1);
+  assert.equal((await docs()).rows[0].values.title, "after");
+  await rpc("revoke", { dream, cap: "open" }, "traveler", 200, "bob");
+  assert.equal((await received()).files, 0);
+  await admin("restore", confirm(checkpointShared, afterCompact, { decisions: [outcome] }), 409);
   const keep = await inspect(checkpointShared);
   assert.equal(
     (
@@ -417,36 +517,48 @@ async function run() {
     ).count,
     0,
   );
+  const beforeDelete = { scope: "dream", dream, point: await checkpoint() };
+  await file("fileDelete", { id: photo.id, request: uuid() });
+  const detached = await inspect(beforeDelete);
+  assert.equal(detached.changes, 1);
+  assert.equal(detached.files, 1);
+  assert.deepEqual(detached.conflicts, []);
   const fresh = await inspect(checkpointShared);
+  assert.equal(fresh.changes, 2);
+  assert.equal(fresh.files, 1);
+  assert.equal(fresh.conflicts.length, 1);
+  assert.deepEqual(fresh.conflicts[0].related, []);
   await admin("restore", confirm(checkpointShared, fresh, { decisions: [outcome] }));
-  assert.equal(
-    (await one("SELECT grant_version FROM managed_item WHERE id=$1", [item])).grant_version,
-    "1",
-  );
+  await request(data, { kind: "kvGet", key: action.key }, "alice", 409);
+  data.epoch = await currentEpoch();
+  assert.equal((await docs()).rows[0].values.title, "before");
+  assert.deepEqual(await file("fileRead", { id: photo.id, variant: "thumbnail" }), photoBefore);
   assert.equal((await inspect(checkpointShared)).changes, 0);
+  await rpc("open", data, "traveler", 403, "bob");
+  await allow(data, "bob");
+  const reopened = folderSession(rpc, data);
+  await reopened("fileRead", { id: photo.id, variant: "thumbnail" }, 404, "bob");
+  assert.equal((await received()).files, 0);
   console.log(
-    "Shared document hidden from delegates, per-item choice, ACL change invalidation and retained ACL OK",
+    "Shared document and photo restored, administrator decisions, revocation invalidates review and no file access revival OK",
   );
 
-  const room = uuid();
+  // A message at epoch one is accessible to the sender and Bob's enrolled
+  // device, never to another trusted device admitted at epoch two.
   const sender = uuid();
-  const message = uuid();
-  const chat = `@sealed/${message}`;
-  await db.query(
-    "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'trusted')",
-    [sender, alice, randomBytes(32), randomBytes(32)],
-  );
-  await db.query("INSERT INTO secure_room(id,dream,owner) VALUES ($1,$2,$3)", [room, dream, alice]);
-  await db.query(
-    "INSERT INTO secure_member(room,account,admitted) VALUES ($1,$2,true),($1,$3,true)",
-    [room, alice, bob],
-  );
-  const n = (
-    await one(
-      "INSERT INTO secure_message(room,channel,context,sender,step,message_id,packet_hash,ledger_key) VALUES ($1,'test','{}',$2,1,$3,'fixture',$4) RETURNING n",
-      [room, sender, message, chat],
-    )
-  ).n;
+  const receiver = uuid();
+  const later = uuid();
+  for (const [device, account] of [[sender, alice], [receiver, bob], [later, bob]]) {
+    await db.query(
+      "INSERT INTO device_identity(id,traveler_id,signing,exchange,state) VALUES($1,$2,$3,$4,'trusted')",
+      [device, account, randomBytes(32), randomBytes(32)],
+    );
+  }
+  const managed = await seedManagedRoom(db, dream, alice, sender, [
+    [bob, receiver, 1],
+    [bob, later, 2],
+  ]);
+  const { room, seq: n, ledger: chat } = managed;
   const attachment = await one(
     "SELECT id,bytes,ledger_key FROM visible_attachment WHERE traveler_id=$1 AND kind='application/octet-stream' ORDER BY bytes DESC LIMIT 1",
     [alice],
@@ -470,23 +582,93 @@ async function run() {
   console.log(
     "Traveler × dream × conversation and recipient, two references, one object, no reclaim OK",
   );
-  await put(chat, { cipher: "synthetic" });
-  const chatScope = { scope: "hotel", point: await checkpoint() };
-  for (const k of [chat, attachment.ledger_key]) {
+  const beforeRoomEpoch = await currentEpoch();
+  const staleRoom = uuid();
+  await db.query(
+    "INSERT INTO secure_room(id,dream,owner,data_epoch) VALUES ($1,$2,$3,$4)",
+    [staleRoom, dream, alice, beforeRoomEpoch - 1],
+  );
+  await db.query(
+    "INSERT INTO mls_group(id,dream_id,owner_id,epoch,tree_hash,data_epoch) SELECT id,dream,owner,1,$2,data_epoch FROM secure_room WHERE id=$1",
+    [staleRoom, hash(staleRoom)],
+  );
+  const independent = uuid();
+  const expired = uuid();
+  for (const [group, generation] of [
+    [independent, beforeRoomEpoch],
+    [expired, beforeRoomEpoch - 1],
+  ]) {
     await db.query(
-      "INSERT INTO journal(traveler_id,dream_id,k,request_id) VALUES($1,$2,$3,gen_random_uuid())",
-      [alice, dream, k],
+      "INSERT INTO mls_group(id,dream_id,owner_id,epoch,tree_hash,data_epoch) VALUES ($1,$2,$3,7,$4,$5)",
+      [group, dream, alice, hash(group), generation],
     );
   }
+  const otherScope = { scope: "dream", dream: unrelated.id, point: await checkpoint() };
+  otherData.epoch = beforeRoomEpoch;
+  await commit(otherData, { ...action, key: "independent-rollback" });
+  await admin("restore", confirm(otherScope, await inspect(otherScope)));
+  assert.equal(await currentEpoch(), beforeRoomEpoch + 1);
+  // An unrelated rollback invalidates transient purpose tickets. It cannot
+  // hide live conversations, promote a new device or revive a stale group.
+  await checkManagedRoom(db, managed, [sender, receiver], true);
+  assert.equal(
+    (
+      await one(
+        "SELECT r.data_epoch=g.data_epoch AND r.data_epoch=$2 AS stale FROM secure_room r JOIN mls_group g ON g.id=r.id WHERE r.id=$1",
+        [staleRoom, beforeRoomEpoch - 1],
+      )
+    ).stale,
+    true,
+  );
+  // Independently routed groups keep their current MLS generation and tree.
+  // Only a formerly live group may follow the hotel's new data generation.
+  for (const [group, generation] of [
+    [independent, beforeRoomEpoch + 1],
+    [expired, beforeRoomEpoch - 1],
+  ]) {
+    const { valid } = await one(
+      "SELECT epoch=7 AND tree_hash=$2 AND data_epoch=$3 AS valid FROM mls_group WHERE id=$1",
+      [group, hash(group), generation],
+    );
+    assert.equal(valid, true);
+  }
+  console.log("Unrelated rollback retained live MLS groups without reviving expired ones");
+  const chatScope = { scope: "hotel", point: await checkpoint() };
+  const hideMessage = async () => {
+    for (const k of [chat, attachment.ledger_key]) {
+      await db.query(
+        "INSERT INTO journal(traveler_id,dream_id,k,request_id) VALUES($1,$2,$3,gen_random_uuid())",
+        [alice, dream, k],
+      );
+    }
+    await checkManagedRoom(db, managed, [], true);
+  };
+  await hideMessage();
   const chatPlan = await inspect(chatScope);
   assert.equal(chatPlan.conflicts.length, 1);
   assert.equal(chatPlan.conflicts[0].affected, 2);
+  assert.deepEqual(chatPlan.conflicts[0].related, [alice, bob].sort());
   const decide = { ...outcome, id: chatPlan.conflicts[0].id };
+  const applyChat = (plan, status = 200) =>
+    admin("restore", confirm(chatScope, plan, { decisions: [decide] }), status);
+  await db.query("UPDATE device_identity SET state='revoked' WHERE id=$1", [receiver]);
+  await applyChat(chatPlan, 409);
+  const restrictedChat = await inspect(chatScope);
+  assert.deepEqual(restrictedChat.conflicts[0].related, [alice]);
+  assert.equal((await applyChat(restrictedChat)).count, 2);
+  await checkManagedRoom(db, managed, [sender], true);
+  assert.equal(
+    (await admin("fileStorage", { ...query, traveler: bob, role: "recipient" })).files,
+    0,
+  );
+  await hideMessage();
+  const retractionPlan = await inspect(chatScope);
   await db.query("UPDATE secure_message SET retracted=true WHERE n=$1", [n]);
-  await admin("restore", confirm(chatScope, chatPlan, { decisions: [decide] }), 409);
+  await applyChat(retractionPlan, 409);
   const withdrawn = await inspect(chatScope);
   assert.equal(withdrawn.changes, 0);
   assert.equal(withdrawn.protected, 2);
+  console.log("Room rollback preserved current MLS epoch, membership limits and withdrawal OK");
   const sec = uuid();
   const object = uuid();
   const version = uuid();
@@ -515,16 +697,28 @@ async function run() {
     confirm(vaultScope, sharing, { decisions: [{ ...outcome, id: sharing.conflicts[0].id }] }),
     409,
   );
+  await db.query(
+    "INSERT INTO sync_object_key(actor,object_id,key_version,nonce_b64,wrapped_b64) VALUES($1,$2,1,$3,$4)",
+    [alice, object, randomBytes(12).toString("base64"), randomBytes(48).toString("base64")],
+  );
   const privateData = await inspect(vaultScope);
   assert.equal(privateData.conflicts.length, 0);
   await admin("restore", confirm(vaultScope, privateData));
   assert.equal((await one("SELECT count(*) FROM encrypted_recipient")).count, "0");
+  assert.equal(
+    (
+      await one(
+        "SELECT revoked_at IS NOT NULL retired FROM sync_object_key WHERE actor=$1 AND object_id=$2",
+        [alice, object],
+      )
+    ).retired,
+    true,
+  );
+  assert.equal((await one("SELECT count(*) FROM cloud_run WHERE dream=$1", [dream])).count, "0");
   console.log(
     "Message and media atomic decision, retraction, encrypted withdrawal and unchanged admission OK",
   );
 
-  // Re-date real verified point metadata inside this throwaway cluster. Each
-  // point keeps its own seal and an authentic computed journal/profile root.
   {
     const target = { scope: "dream", dream, point: await checkpoint() };
     const usage = () =>
@@ -537,7 +731,10 @@ async function run() {
     const value = Buffer.from(JSON.stringify({ test: "many" }));
     await db.query("INSERT INTO record_blob VALUES($1,$2,$2)", [hash(value), value]);
     await db.query(
-      "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) SELECT $1,$2,'multiple-'||n,$3,gen_random_uuid() FROM generate_series(1,10005)n",
+      "WITH ids AS (SELECT gen_random_uuid() id,n FROM generate_series(1,10005)n), " +
+        "items AS (INSERT INTO managed_item(id,dream,resource,collection,owner,ledger,alias) " +
+        "SELECT id,$2,'notebook','',$1,'@record/'||id,'multiple-'||n FROM ids RETURNING ledger) " +
+        "INSERT INTO journal(traveler_id,dream_id,k,digest,request_id) SELECT $1,$2,ledger,$3,gen_random_uuid() FROM items",
       [alice, dream, hash(value)],
     );
     assert.deepEqual(await usage(), {
@@ -549,7 +746,11 @@ async function run() {
     const applied = await admin("restore", confirm(target, review));
     assert.equal(applied.count, 10005);
     assert.equal(
-      (await one("SELECT count(*) FROM live_record_size WHERE k LIKE 'multiple-%'")).count,
+      (
+        await one(
+          "SELECT count(*) FROM live_record_size l JOIN managed_item i ON i.ledger=l.k WHERE i.alias LIKE 'multiple-%'",
+        )
+      ).count,
       "0",
     );
     assert.deepEqual(await usage(), before);
@@ -557,65 +758,48 @@ async function run() {
   }
   const { verifyInspection } = await import("./check-inspection.mjs");
   await verifyInspection({
-    db, rpc, admin, studio, checkpoint, confirm, alice, delegation,
+    db,
+    rpc,
+    admin,
+    studio,
+    checkpoint,
+    confirm,
+    alice,
+    delegation,
     data: { ...data, epoch: await currentEpoch() },
   });
   const snapshot = await checkpoint();
   assert.equal((await verifyRecoveryPoint(rpc, snapshot)).valid, true);
-  const { document } = await one("SELECT document FROM checkpoint_seal WHERE point=$1", [snapshot]);
   const hour = Math.floor(now() / 3600);
-  const rotate = async (id, slot, locked = false) => {
-    const at = new Date(slot * 3600000);
-    const captured = `${at.toISOString().slice(0, -1).replace("T", " ")}000`;
-    const seal = {
-      id,
-      boundary: document.boundary,
-      slot,
-      captured,
-      locked,
-      root: document.root,
-      profiles: { through: document.profiles.through, root: document.profiles.root },
-    };
-    await db.query(
-      "INSERT INTO checkpoint(id,boundary,captured,slot,locked) VALUES($1,$2,$3,$4,$5)",
-      [id, document.boundary, at, slot, locked],
-    );
-    for (const table of ["checkpoint_seal", "checkpoint_mirror"])
-      await db.query(`INSERT INTO ${table} VALUES($1,$2,$3)`, [
-        id,
-        seal,
-        hash(JSON.stringify(seal)),
-      ]);
+  const rotate = async (slot, locked = false) => {
+    const id = await retimePoint(db, await checkpoint(), slot, locked);
     assert.equal((await verifyRecoveryPoint(rpc, id)).valid, true);
     return id;
   };
-  const hours = [await rotate(uuid(), hour - 10), await rotate(uuid(), hour - 11)];
+  const hours = [await rotate(hour - 10), await rotate(hour - 11)];
   const pairs = [];
   const days = Math.floor(hour / 24);
   for (const age of [2, 18, 92, 540, 930]) {
     const slot = (days - age) * 24;
-    pairs.push([await rotate(uuid(), slot + 1), await rotate(uuid(), slot + 2)]);
+    pairs.push([await rotate(slot + 1), await rotate(slot + 2)]);
   }
-  const locked = await rotate(uuid(), (days - 18) * 24 + 3, true);
-  const duplicateScope = {
-    ...data,
-    epoch: await currentEpoch(),
-    key: "test-intermediate",
-    revision: 0,
-    request: uuid(),
-    value: uuid(),
-  };
+  const locked = await rotate((days - 18) * 24 + 3, true);
+  data.epoch = await currentEpoch();
+  const initialKey = "test-intermediate";
+  const initialValue = uuid();
+  const initialRequest = uuid();
+  const change = { kind: "kvSet", key: initialKey, value: initialValue };
   const beforeCompact = (await one("SELECT coalesce(max(n),0) n FROM event_log")).n;
-  const firstWrite = await rpc("write", duplicateScope);
-  let revisionBefore = firstWrite.result.revision;
+  const firstWrite = await commit(data, change, initialRequest);
+  const firstInternal = await one(
+    "SELECT j.k,j.request_id,j.change_id FROM journal j JOIN managed_item m ON m.ledger=j.k " +
+      "WHERE m.id=$1 AND j.dream_id=$2",
+    [firstWrite.changes[0].id, dream],
+  );
+  let revisionBefore = firstWrite.changes[0].revision;
   for (let i = 0; i < 25; i++) {
-    const result = await rpc("write", {
-      ...duplicateScope,
-      value: uuid(),
-      revision: revisionBefore,
-      request: uuid(),
-    });
-    revisionBefore = result.result.revision;
+    const result = await commit(data, { ...change, value: uuid(), revision: revisionBefore });
+    revisionBefore = result.changes[0].revision;
   }
   const missing = await one("SELECT id FROM checkpoint WHERE slot=$1", [hour]);
   if (missing)
@@ -627,16 +811,21 @@ async function run() {
     ]) {
       await db.query(`DELETE FROM ${table} WHERE ${field}=$1`, [missing.id]);
     }
-  const waitFor = async (statement, description) => {
+  const waitFor = async (statement, description, params = []) => {
     for (let i = 0; i < 120; i++) {
-      if ((await one(statement))?.ok) return;
+      if ((await one(statement, params))?.ok) return;
       await delay(80);
     }
     throw Error(description);
   };
   await stop();
   await start();
-  await waitFor("SELECT EXISTS(SELECT FROM recovery_receipt) ok", "hourly compaction failed");
+  // Other objects may have receipts from an earlier compaction.
+  await waitFor(
+    "SELECT count(*)=25 AS ok FROM recovery_receipt WHERE dream_id=$1 AND k=$2",
+    "hourly compaction failed",
+    [dream, firstInternal.k],
+  );
   const retained = new Map((await admin("points")).map((p) => [p.id, p]));
   for (const [older, newer] of pairs) {
     assert(!retained.has(older), "redundant prior point");
@@ -646,18 +835,34 @@ async function run() {
   assert.deepEqual([...new Set(pairs.map(([, p]) => retained.get(p).tier))], [1, 2, 3, 4]);
   for (const h of hours) assert.equal(retained.get(h).tier, 0);
   assert(retained.has(locked));
-  assert.equal((await one("SELECT count(*) FROM journal WHERE k='test-intermediate'")).count, "1");
-  assert.deepEqual(await rpc("write", duplicateScope), firstWrite);
+  assert.equal(
+    (await one("SELECT count(*) FROM journal WHERE k=$1", [firstInternal.k])).count,
+    "1",
+  );
+  assert.deepEqual(await commit(data, change, initialRequest), { ...firstWrite, replay: true });
+  assert.equal(
+    (await one("SELECT count(*) FROM journal WHERE k=$1", [firstInternal.k])).count,
+    "1",
+  );
+  assert.equal(
+    (
+      await one("SELECT count(*) FROM managed_receipt WHERE actor=$1 AND request=$2", [
+        alice,
+        initialRequest,
+      ])
+    ).count,
+    "1",
+  );
   const receiptCount = await one(
     `SELECT count(*)::int AS versions, count(*) FILTER (
        WHERE request_id=$3 AND change_id=$4 AND digest=$5)::int AS original
      FROM recovery_receipt WHERE dream_id=$1 AND k=$2`,
     [
       dream,
-      duplicateScope.key,
-      duplicateScope.request,
-      firstWrite.result.revision,
-      hash(JSON.stringify(duplicateScope.value)),
+      firstInternal.k,
+      firstInternal.request_id,
+      firstInternal.change_id,
+      hash(JSON.stringify(initialValue)),
     ],
   );
   assert.deepEqual(receiptCount, { versions: 25, original: 1 });
@@ -669,7 +874,7 @@ async function run() {
   assert.equal(
     (
       await one("SELECT count(*) FROM record_blob WHERE digest=$1", [
-        hash(JSON.stringify(duplicateScope.value)),
+        hash(JSON.stringify(initialValue)),
       ])
     ).count,
     "0",
@@ -683,9 +888,8 @@ async function run() {
   );
 
   const staged = randomBytes(8192);
+  data.epoch = await currentEpoch();
   const params = {
-    ...data,
-    epoch: await currentEpoch(),
     request: uuid(),
     name: "stage.bin",
     bytes: staged.length,
@@ -693,11 +897,17 @@ async function run() {
     checksum: hash(hash(staged)),
   };
   const uploadLogin = uuid();
-  const stage = (cmd, data) => rpc(cmd, data, "traveler", 200, "alice", undefined, uploadLogin);
-  await stage("consentUpload", params);
-  const {
-    result: { id },
-  } = await stage("fileBegin", params);
+  const stage = folderSession(rpc, data, uploadLogin);
+  await rpc(
+    "consentUpload",
+    { dream, folder: "archive", ...params },
+    "traveler",
+    200,
+    "alice",
+    undefined,
+    uploadLogin,
+  );
+  const { id } = await stage("fileBegin", params);
   await stage("filePart", {
     ...params,
     id,
@@ -777,7 +987,7 @@ try {
   await run();
 } finally {
   await stop();
-  registry?.close();
+  registry.close();
   backend?.kill();
   await db.end();
 }

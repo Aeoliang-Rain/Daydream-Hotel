@@ -25,6 +25,12 @@
 <input type="password" autocomplete="off" id="link" maxlength="2048" spellcheck="false">
 </div>
 <div id="set" hidden>
+<div id="newPasskey" hidden>
+<label for="newKeyName">新账号使用通行密钥</label>
+<input id="newKeyName" type="text" maxlength="32" autocomplete="off" placeholder="输入密钥名称">
+<button type="button" class="more" id="registerPasskey">使用系统通行密钥完成注册</button>
+</div>
+<button type="button" class="more" id="recoverPasskey">账号已绑定通行密钥，先验证再重置密码</button>
 <label for="new">新密码</label>
 <input id="new" type="password" autocomplete="new-password" maxlength="1024">
 <label for="again">确认新密码</label>
@@ -78,11 +84,21 @@
 <noscript>请启用 JavaScript，以便在独立窗口完成登录。</noscript>
 </form>
 <button type="button" id="passkeyLogin" class="link">使用无密码账号</button>
-<button type="button" id="more" class="more">其他验证方式</button>
+<button type="button" id="useProvider" class="more" hidden>使用其他身份提供者</button>
 <div id="join" class="register" hidden>初次来访？<button type="button" class="link" id="register">注册旅者账号</button></div>
 <button type="button" class="link" id="verify">已有验证邮件</button>
 <button type="button" class="link" id="back" hidden>返回登录</button>
 <button id="manage" type="button" class="link">账号与验证方式</button>
+</div>
+<div id="connectionAction" aria-labelledby="connectionTitle" hidden></div>
+<div id="identityTerms" hidden>
+<h2 id="termsTitle" tabindex="-1">身份服务条款</h2>
+<p id="termsVersion"></p>
+<pre id="termsContent"></pre>
+<p id="termsFeedback" role="status"></p>
+<button type="button" id="termsAccept" class="primary">同意并继续</button>
+<button type="button" id="termsLater" class="more">本次暂不接受</button>
+<button type="button" id="termsCancel" class="more">取消登录</button>
 </div>
 <div id="account" hidden>
 <div id="overview" hidden>
@@ -99,10 +115,31 @@
 <button type="button" id="keyTask" class="more">添加通行密钥</button>
 <button type="button" class="more" id="convert" hidden>改为仅用通行密钥</button>
 <button type="button" id="openGrants" class="more">应用授权与登录设备</button>
+<button type="button" id="openDevice" class="more">用设备码授权登录</button>
+<button type="button" id="linkProvider" class="more" hidden>绑定外部身份</button>
+<button type="button" class="more" id="openPersonal">资料、设备与个人身份设置</button>
 <div id="identityAdmin" hidden>
 <h2>白日梦酒店后台</h2>
 <button type="button" class="more" id="openAdmin">身份管理</button>
+<button type="button" class="more" id="openAdvanced" hidden>高级管理与接口说明</button>
 <p id="needFactor" hidden>身份管理需要在本次登录中完成二次验证。请先添加验证方式，再重新登录。</p>
+</div>
+</div>
+<div id="tools" hidden></div>
+<div id="deviceAuthorization" hidden>
+<h2 id="deviceTitle" tabindex="-1">允许另一台设备登录</h2>
+<p>仅输入你正在操作的设备上显示的代码。不要使用他人发来的代码。这里授予的是身份服务访问权限，不会登记酒店加密设备。</p>
+<div id="deviceEntry">
+<label for="deviceCode">设备显示的用户码</label>
+<input id="deviceCode" type="text" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+<button type="button" id="reviewDevice" class="primary">查看授权范围</button>
+</div>
+<div id="deviceReview" hidden>
+<p>请与设备核对用户码 <bdi id="deviceTarget"></bdi></p>
+<p>申请范围 <bdi id="deviceScopes"></bdi></p>
+<p>身份服务未返回应用名称。无法确认设备、应用或所需权限时，请拒绝。</p>
+<button type="button" id="acceptDevice" class="primary">允许这台设备登录</button>
+<button type="button" id="declineDevice" class="more">拒绝该请求</button>
 </div>
 </div>
 <div id="directory" hidden>

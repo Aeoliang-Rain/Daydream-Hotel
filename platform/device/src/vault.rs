@@ -1,4 +1,4 @@
-//! Only the trusted host loads this module. The SDK transports references, never this object.
+//! Only the device backend loads this module. The SDK transports references, never the vault.
 use super::*;
 use super::mls::{MlsDevice, MlsMemberIdentity, MAX_SNAPSHOT_BYTES};
 use super::password_wrap::{
@@ -12,14 +12,11 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use serde::de::DeserializeOwned;
-use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
 #[path = "mail.rs"]
 mod mail;
 const DOMAIN: &[u8] = b"daydream-device-store-v1\0";
-const MAX_KEYS: usize = 1024;
-const MAX_CHAINS: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MLS_TAG: &[u8; 8] = b"DDMLS001";
 const MLS_HEADER: usize = MLS_TAG.len() + 4;
@@ -36,47 +33,15 @@ impl From<Error> for JsValue {
     fn from(e: Error) -> Self {
         JsValue::from_str(match e {
             Error::Invalid => "INVALID_RECORD",
+            Error::OutboxFull => "OUTBOX_FULL",
             Error::ResourceLimit => "RECOVERY_RESOURCE_LIMIT",
             Error::Random => "RANDOM_UNAVAILABLE",
             Error::Untrusted => "UNTRUSTED_DEVICE",
-            Error::Expired => "PREKEY_EXPIRED",
+            Error::Expired => "EXPIRED",
             Error::MissingKey => "MISSING_KEY",
-            Error::Gap => "RATCHET_GAP_EXCEEDED",
             Error::Replay => "REPLAY",
             Error::Integrity => "INTEGRITY",
         })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Context {
-    app: String,
-    session: String,
-    epoch: String,
-    roster: String,
-}
-pub fn channel_identifier(context: &str) -> Result<String> {
-    parse::<Context>(context)?.identifier()
-}
-impl Context {
-    // The entire tuple is authenticated as channelEpochId, even when two
-    // local apps choose the same session and epoch labels.
-    fn identifier(&self) -> Result<String> {
-        for part in [&self.app, &self.session, &self.epoch, &self.roster] {
-            require(label(part), Error::Invalid)?;
-        }
-        Ok(hash(&input(
-            b"daydream-device-channel-v1\0",
-            &[&self.app, &self.session, &self.epoch, &self.roster],
-        )?))
-    }
-    fn index(&self, sender: &Device) -> Result<[u8; 32]> {
-        Ok(Sha256::digest(input(
-            b"daydream-device-sender-v1\0",
-            &(&self.identifier()?, sender),
-        )?)
-        .into())
     }
 }
 
@@ -95,10 +60,6 @@ pub struct DeviceVault {
     pub(super) identity: Identity,
     mls: MlsDevice,
     mail: mail::Mail,
-    keys: OneTimeKeys,
-    last_prekey: u32,
-    outgoing: BTreeMap<[u8; 32], Chain>,
-    incoming: BTreeMap<[u8; 32], Chain>,
 }
 
 #[wasm_bindgen]
@@ -148,94 +109,6 @@ impl DeviceVault {
         let proof: Consent = parse(challenge)?;
         proof.sign(&self.identity, &parse::<consent::Scope>(approved)?, now)
     }
-    pub fn issue(&mut self, now: i64) -> Result<String> {
-        let id = self.last_prekey.checked_add(1).ok_or(Error::Invalid)?;
-        let pk = self.keys.issue(&self.identity, id, now)?;
-        self.last_prekey = id;
-        wire(&pk)
-    }
-    pub fn grant(
-        &mut self,
-        context: &str,
-        recipient: &str,
-        prekey: &str,
-        now: i64,
-    ) -> Result<String> {
-        let ctx: Context = parse(context)?;
-        let idx = ctx.index(&self.identity.device)?;
-        let d: Device = parse(recipient)?;
-        let pk: PreKey = parse(prekey)?;
-        require(
-            d.device_id != self.identity.device.device_id,
-            Error::Untrusted,
-        )?;
-        pk.verify(&d, now)?;
-        require(
-            self.outgoing.contains_key(&idx) || self.outgoing.len() < MAX_CHAINS,
-            Error::Invalid,
-        )?;
-        if let std::collections::btree_map::Entry::Vacant(e) = self.outgoing.entry(idx) {
-            e.insert(Chain::fresh()?);
-        }
-        let chain = self.outgoing.get(&idx).ok_or(Error::MissingKey)?;
-        wire(&Envelope::seal(
-            &self.identity,
-            &d,
-            &pk,
-            &ctx.identifier()?,
-            &ctx.roster,
-            chain,
-            now,
-        )?)
-    }
-    pub fn accept(&mut self, context: &str, sender: &str, envelope: &str) -> Result<()> {
-        let ctx: Context = parse(context)?;
-        let sender: Device = parse(sender)?;
-        let idx = ctx.index(&sender)?;
-        require(!self.incoming.contains_key(&idx), Error::Replay)?;
-        require(self.incoming.len() < MAX_CHAINS, Error::Invalid)?;
-        let chain = self.keys.accept(
-            &parse(envelope)?,
-            &sender,
-            &self.identity.device,
-            &ctx.identifier()?,
-            &ctx.roster,
-        )?;
-        self.incoming.insert(idx, chain);
-        Ok(())
-    }
-    pub fn send(&mut self, context: &str, id: &str, text: String) -> Result<String> {
-        let ctx: Context = parse(context)?;
-        let chain = self
-            .outgoing
-            .get_mut(&ctx.index(&self.identity.device)?)
-            .ok_or(Error::MissingKey)?;
-        wire(&Message::seal(
-            &self.identity,
-            chain,
-            &ctx.identifier()?,
-            id,
-            text,
-        )?)
-    }
-    pub fn receive(&mut self, context: &str, sender: &str, message: &str) -> Result<String> {
-        let ctx: Context = parse(context)?;
-        let sender: Device = parse(sender)?;
-        let chain = self
-            .incoming
-            .get_mut(&ctx.index(&sender)?)
-            .ok_or(Error::MissingKey)?;
-        let packet: Message = parse(message)?;
-        let mut clear = packet.open(&sender, &ctx.identifier()?, chain)?;
-        Ok(std::mem::take(&mut clear))
-    }
-    pub fn retire(&mut self, context: &str, sender: &str) -> Result<()> {
-        let ctx: Context = parse(context)?;
-        let sender: Device = parse(sender)?;
-        self.outgoing.remove(&ctx.index(&self.identity.device)?);
-        self.incoming.remove(&ctx.index(&sender)?);
-        Ok(())
-    }
     // Store only locally under a separate device wrapping key. The host commits
     // each vault and its outbox together before it releases any ciphertext.
     pub fn protect(&self, mut wrapping: Vec<u8>) -> Result<Vec<u8>> {
@@ -245,25 +118,14 @@ impl DeviceVault {
             !snapshot.is_empty() && snapshot.len() <= MAX_SNAPSHOT_BYTES,
             Error::Invalid,
         )?;
-        let legacy = self.length()?;
-        let total = legacy
+        let base_len = self.length()?;
+        let total = base_len
             .checked_add(MLS_HEADER)
             .and_then(|n| n.checked_add(snapshot.len()))
             .ok_or(Error::Invalid)?;
         let mut buf = Zeroizing::new(Vec::with_capacity(total));
         buf.extend_from_slice(self.identity.sign.as_ref());
         buf.extend_from_slice(self.identity.dh.as_ref());
-        buf.extend(self.last_prekey.to_be_bytes());
-        put_map(&mut buf, &self.keys.0);
-        for chains in [&self.outgoing, &self.incoming] {
-            buf.extend((chains.len() as u32).to_be_bytes());
-            for (index, chain) in chains {
-                buf.extend(index);
-                buf.extend_from_slice(chain.key.as_ref());
-                buf.extend(chain.step.to_be_bytes());
-                put_map(&mut buf, &chain.skipped);
-            }
-        }
         self.mail.store(&mut buf);
         require(buf.len() <= MAX_BYTES, Error::Invalid)?;
         buf.extend_from_slice(MLS_TAG);
@@ -324,46 +186,26 @@ impl DeviceVault {
         )?;
         require(expected == identity.device, Error::Integrity)?;
         let mut vault = Self::init(identity)?;
-        vault.last_prekey = r.num()?;
-        vault.keys.0 = r.map(MAX_KEYS, 1..=vault.last_prekey)?;
-        for chains in [&mut vault.outgoing, &mut vault.incoming] {
-            let count = r.num()? as usize;
-            require(count <= MAX_CHAINS, Error::Invalid)?;
-            for _ in 0..count {
-                let idx = r.take()?;
-                let mut chain = Chain::new(r.key()?, r.num()?);
-                chain.skipped = r.map(256, chain.step.saturating_sub(257)..chain.step)?;
-                require(chains.insert(idx, chain).is_none(), Error::Invalid)?;
-            }
-        }
-        if !r.0.is_empty() {
-            vault.mail = mail::Mail::load(&mut r)?;
-        }
-        let legacy_len = bytes.len()
-            .checked_sub(r.0.len())
-            .ok_or(Error::Invalid)?;
-        require(legacy_len <= MAX_BYTES, Error::Invalid)?;
-        if !r.0.is_empty() {
-            require(r.take::<8>()? == *MLS_TAG, Error::Invalid)?;
-            let len = usize::try_from(r.num()?).map_err(|_| Error::Invalid)?;
-            require(
-                (1..=MAX_SNAPSHOT_BYTES).contains(&len) && r.0.len() == len,
-                Error::Invalid,
-            )?;
-            let snapshot = std::str::from_utf8(r.0).map_err(|_| Error::Invalid)?;
-            let mls = MlsDevice::import_snapshot(snapshot)?;
-            let owner = &vault.identity.device;
-            let identity = mls.identity();
-            require(
-                identity.instance_id == owner.instance_id
-                    && identity.user_id == owner.user_id
-                    && identity.device_id == owner.device_id,
-                Error::Integrity,
-            )?;
-            vault.mls = mls;
-            r.0 = &[];
-        }
-        require(r.0.is_empty(), Error::Invalid)?;
+        vault.mail = mail::Mail::load(&mut r)?;
+        let base_len = bytes.len().checked_sub(r.0.len()).ok_or(Error::Invalid)?;
+        require(base_len <= MAX_BYTES, Error::Invalid)?;
+        require(r.take::<8>()? == *MLS_TAG, Error::Invalid)?;
+        let len = usize::try_from(r.num()?).map_err(|_| Error::Invalid)?;
+        require(
+            (1..=MAX_SNAPSHOT_BYTES).contains(&len) && r.0.len() == len,
+            Error::Invalid,
+        )?;
+        let snapshot = std::str::from_utf8(r.0).map_err(|_| Error::Invalid)?;
+        let mls = MlsDevice::import_snapshot(snapshot)?;
+        let owner = &vault.identity.device;
+        let identity = mls.identity();
+        require(
+            identity.instance_id == owner.instance_id
+                && identity.user_id == owner.user_id
+                && identity.device_id == owner.device_id,
+            Error::Integrity,
+        )?;
+        vault.mls = mls;
         Ok(vault)
     }
 }
@@ -379,17 +221,10 @@ impl DeviceVault {
             identity,
             mls,
             mail: mail::Mail::default(),
-            keys: OneTimeKeys::default(),
-            last_prekey: 0,
-            outgoing: BTreeMap::new(),
-            incoming: BTreeMap::new(),
         })
     }
     fn length(&self) -> Result<usize> {
-        let mut n = 80 + 36 * self.keys.0.len() + self.mail.size();
-        for chain in self.incoming.values().chain(self.outgoing.values()) {
-            n += 72 + 36 * chain.skipped.len();
-        }
+        let n = 64 + self.mail.size();
         require(n <= MAX_BYTES, Error::Invalid)?;
         Ok(n)
     }
@@ -398,13 +233,6 @@ fn storage_cipher(wrapping: &mut [u8]) -> Result<Aes256Gcm> {
     let key = Aes256Gcm::new_from_slice(wrapping);
     wrapping.zeroize();
     key.map_err(|_| Error::Invalid)
-}
-fn put_map(out: &mut Vec<u8>, map: &BTreeMap<u32, Key>) {
-    out.extend((map.len() as u32).to_be_bytes());
-    for (id, key) in map {
-        out.extend(id.to_be_bytes());
-        out.extend_from_slice(key.as_ref());
-    }
 }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
@@ -418,23 +246,6 @@ impl Reader<'_> {
     }
     fn key(&mut self) -> Result<Key> {
         Ok(Zeroizing::new(self.take()?))
-    }
-    fn map(
-        &mut self,
-        max: usize,
-        range: impl std::ops::RangeBounds<u32>,
-    ) -> Result<BTreeMap<u32, Key>> {
-        let n = self.num()? as usize;
-        require(n <= max, Error::Invalid)?;
-        let mut out = BTreeMap::new();
-        for _ in 0..n {
-            let id = self.num()?;
-            require(
-                range.contains(&id) && out.insert(id, self.key()?).is_none(),
-                Error::Invalid,
-            )?;
-        }
-        Ok(out)
     }
 }
 
@@ -463,6 +274,26 @@ impl DeviceVault {
         )?;
 
         Ok(scope)
+    }
+
+    fn join_scoped(
+        &mut self,
+        welcome: &str,
+        group_id: &str,
+        epoch: u64,
+        dream: &str,
+        managed: bool,
+    ) -> Result<String> {
+        let gid = mls_gid(group_id)?;
+        let summary = self.mls.join_from_welcome_inner(
+            welcome,
+            Some((&gid, epoch)),
+            Some((dream, managed)),
+        )?;
+        // The membership transaction has committed. Cached deliveries and
+        // pending sends from an earlier membership cannot cross this boundary.
+        self.mail.forget_group(group_id);
+        wire(&summary)
     }
 
     fn check_pending_output(
@@ -497,20 +328,30 @@ impl DeviceVault {
         self.mls.require_dream(&mls_gid(gid)?, dream)
     }
 
-    #[wasm_bindgen(js_name = mlsRecoverScope)]
-    pub fn mls_recover_scope(
+    #[wasm_bindgen(js_name = mlsRequireMode)]
+    pub fn mls_require_mode(&self, gid: &str, managed: bool) -> Result<()> {
+        self.mls.require_mode(&mls_gid(gid)?, managed)
+    }
+
+    #[wasm_bindgen(js_name = mlsCreateRoom)]
+    pub fn mls_create_room(&mut self, gid: &str, dream: &str) -> Result<String> {
+        wire(&self.mls.create_scoped(&mls_gid(gid)?, Some((dream, true)))?)
+    }
+
+    #[wasm_bindgen(js_name = mlsJoinRoom)]
+    pub fn mls_join_room(
         &mut self,
+        welcome: &str,
         gid: &str,
-        dream: &str,
         epoch: u64,
-        tree: &str,
+        dream: &str,
     ) -> Result<String> {
-        wire(&self.mls.recover_scope(&mls_gid(gid)?, dream, epoch, tree)?)
+        self.join_scoped(welcome, gid, epoch, dream, true)
     }
 
     #[wasm_bindgen(js_name = mlsCreateScoped)]
     pub fn mls_create_scoped(&mut self, gid: &str, dream: &str) -> Result<String> {
-        wire(&self.mls.create_scoped(&mls_gid(gid)?, Some(dream))?)
+        wire(&self.mls.create_scoped(&mls_gid(gid)?, Some((dream, false)))?)
     }
 
     #[wasm_bindgen(js_name = mlsJoinScoped)]
@@ -521,12 +362,7 @@ impl DeviceVault {
         epoch: u64,
         dream: &str,
     ) -> Result<String> {
-        let gid = mls_gid(gid)?;
-        wire(
-            &self
-                .mls
-                .join_from_welcome_inner(welcome, Some((&gid, epoch)), Some(dream))?,
-        )
+        self.join_scoped(welcome, gid, epoch, dream, false)
     }
 
     #[wasm_bindgen(js_name = mlsCreateGroup)]
@@ -565,6 +401,16 @@ impl DeviceVault {
         group_id_b64: &str,
     ) -> Result<String> {
         wire(&self.mls.prepare_self_update(&mls_gid(group_id_b64)?)?)
+    }
+
+    #[wasm_bindgen(js_name = mlsPendingMembership)]
+    pub fn mls_pending_membership(
+        &self,
+        group_id_b64: &str,
+        epoch: u64,
+        tree_hash: &str,
+    ) -> Result<String> {
+        wire(&self.mls.pending_membership(&mls_gid(group_id_b64)?, epoch, tree_hash)?)
     }
 
     #[wasm_bindgen(js_name = mlsConfirmPendingCommit)]
@@ -627,11 +473,25 @@ impl DeviceVault {
             Error::Invalid,
         )?;
 
-        wire(&self.mls.process_commit_or_leave(
-            &mls_gid(group_id_b64)?,
+        let gid = mls_gid(group_id_b64)?;
+        if let Ok(bundle) = self.mls.pending_bundle(&gid)
+            && bundle.commit_b64 == commit_b64
+        {
+            // A lost submit response may be followed by the identical commit
+            // in the authenticated catch-up page after restarting the device.
+            return self.mls_confirm_pending_commit(
+                group_id_b64, commit_b64, bundle.next_epoch, tree_hash,
+            );
+        }
+        let group = self.mls.process_commit_or_leave(
+            &gid,
             commit_b64,
             Some(tree_hash),
-        )?)
+        )?;
+        if group.is_none() {
+            self.mail.forget_group(group_id_b64);
+        }
+        wire(&group)
     }
 
     #[wasm_bindgen(js_name = mlsEncryptApplication)]
@@ -694,7 +554,9 @@ impl DeviceVault {
 
     #[wasm_bindgen(js_name = mlsLeaveLocal)]
     pub fn mls_leave_local(&mut self, group_id_b64: &str) -> Result<()> {
-        self.mls.leave_local(&mls_gid(group_id_b64)?)
+        self.mls.leave_local(&mls_gid(group_id_b64)?)?;
+        self.mail.forget_group(group_id_b64);
+        Ok(())
     }
 
     #[wasm_bindgen(js_name = passwordWrapKey)]
@@ -822,24 +684,128 @@ impl DeviceVault {
         packet: &str,
         expected_scope: &str,
     ) -> Result<Vec<u8>> {
-        let key_bytes = Zeroizing::new(key_bytes);
-        require(key_bytes.len() == 32 && packet.len() <= 2_796_204, Error::Invalid)?;
-        let expected: SyncItemScope = parse(expected_scope)?;
         let owner = &self.identity.device;
-        require(
-            expected.instance_id == owner.instance_id && expected.user_id == owner.user_id,
-            Error::Untrusted,
-        )?;
-        let packet: SyncCiphertext = serde_json::from_str(packet).map_err(|_| Error::Invalid)?;
-        let sync_key = SyncObjectKey::from_raw(
-            &expected.object_id,
-            expected.key_version,
-            key_bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::Invalid)?,
-        )?;
-        let plain = sync_key.open_item(&packet, &expected)?;
-        Ok(plain.to_vec())
+        open_sync_cache_packet(&owner.instance_id, &owner.user_id, key_bytes, packet, expected_scope)
+    }
+}
+
+// The browser-local backend has its own authenticated account binding. It
+// does not need an MLS identity or a second copy of the device vault to read
+// cloud sync packets. The wire format and authentication stay in one library.
+#[wasm_bindgen(js_name = openSyncCachePacket)]
+pub fn open_sync_cache_packet(
+    instance: &str,
+    user: &str,
+    key_bytes: Vec<u8>,
+    packet: &str,
+    expected_scope: &str,
+) -> Result<Vec<u8>> {
+    let key_bytes = Zeroizing::new(key_bytes);
+    require(key_bytes.len() == 32 && packet.len() <= 2_796_204, Error::Invalid)?;
+    let expected: SyncItemScope = parse(expected_scope)?;
+    require(
+        expected.instance_id == instance && expected.user_id == user,
+        Error::Untrusted,
+    )?;
+    let packet: SyncCiphertext = serde_json::from_str(packet).map_err(|_| Error::Invalid)?;
+    let sync_key = SyncObjectKey::from_raw(
+        &expected.object_id,
+        expected.key_version,
+        key_bytes.as_slice().try_into().map_err(|_| Error::Invalid)?,
+    )?;
+    let plain = sync_key.open_item(&packet, &expected)?;
+    Ok(plain.to_vec())
+}
+
+#[test]
+fn scoped_reinvite_replaces_only_a_verified_membership_and_its_mail() {
+    const DREAM: &str = "aaaa1111-1111-4111-8111-111111111111";
+    const OTHER: &str = "bbbb2222-2222-4222-8222-222222222222";
+    const ID: &str = "cccc3333-3333-4333-8333-333333333333";
+    let gid = 1u128.to_be_bytes();
+    let group = encode(gid);
+    let other = encode(2u128.to_be_bytes());
+    let join = |v: &mut DeviceVault, w: &str, epoch: u64, dream: &str, room: bool| {
+        if room {
+            v.mls_join_room(w, &group, epoch, dream)
+        } else {
+            v.mls_join_scoped(w, &group, epoch, dream)
+        }
+    };
+
+    for room in [false, true] {
+        let mut owner = MlsDevice::generate("hotel", "alice", "pc").unwrap();
+        let mut member = DeviceVault::new("hotel", "bob", "phone").unwrap();
+        let mut stranger = DeviceVault::new("hotel", "bob", "tablet").unwrap();
+        owner.create_scoped(&gid, Some((DREAM, room))).unwrap();
+        let unrelated = member.mls_create_scoped(&other, OTHER).unwrap();
+        let invite = |owner: &mut MlsDevice, member: &mut DeviceVault| {
+            let package = member.mls.generate_key_package().unwrap();
+            let add = owner
+                .prepare_add_member(&gid, &package.package_b64)
+                .unwrap();
+            owner.confirm_pending_commit(&gid).unwrap();
+            add.welcome_b64.unwrap()
+        };
+        let initial = invite(&mut owner, &mut member);
+        let before = join(&mut member, &initial, 1, DREAM, room).unwrap();
+        let packet = if room {
+            let aad = serde_json::json!([
+                "daydream.delivery/1",
+                "00000000-0000-0000-0000-000000000001",
+                "room",
+                ID,
+                null,
+                null
+            ]);
+            member.mls_queue_delivery(&group, ID, vec![42], aad.to_string().as_bytes(), None)
+        } else {
+            member.mls_prepare_delivery(&group, vec![42], b"mail")
+        }
+        .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&packet).unwrap();
+        let ct = data["ciphertextB64"].as_str().unwrap();
+        let cached = member.mls_open_delivery(&group, ct).unwrap();
+        let pending = member.mls.prepare_self_update(&gid).unwrap();
+
+        // The phone missed its removal, and still has the previous membership.
+        owner
+            .prepare_remove_member(&gid, member.mls.identity())
+            .unwrap();
+        owner.confirm_pending_commit(&gid).unwrap();
+        let again = invite(&mut owner, &mut member);
+        assert!(join(&mut stranger, &again, 3, DREAM, room).is_err());
+        assert!(join(&mut member, &again, 3, OTHER, room).is_err());
+        assert!(join(&mut member, &again, 3, DREAM, !room).is_err());
+        assert!(join(&mut member, &again, 1, DREAM, room).is_err());
+        assert!(join(&mut member, &initial, 3, DREAM, room).is_err());
+        assert!(member.mls_join_from_welcome(&again, &group, 3).is_err());
+        assert!(member.join_scoped(&again, &other, 3, OTHER, false).is_err());
+        // An incorrect expected epoch fails after opening the fresh Welcome.
+        // The original membership, pending send and new package must all survive.
+        assert!(join(&mut member, &again, 4, DREAM, room).is_err());
+        assert_eq!(member.mls_group_summary(&group).unwrap(), before);
+        assert_eq!(
+            member.mls.pending_bundle(&gid).unwrap().commit_b64,
+            pending.commit_b64
+        );
+        assert_eq!(member.mls_open_delivery(&group, ct).unwrap(), cached);
+        if room {
+            assert_eq!(member.mls_pending_delivery(&group, ID).unwrap(), packet);
+        }
+
+        let joined = join(&mut member, &again, 3, DREAM, room).unwrap();
+        assert_eq!(joined, wire(&owner.group_summary(&gid).unwrap()).unwrap());
+        assert!(member.mls.pending_bundle(&gid).is_err());
+        assert!(member.mls_open_delivery(&group, ct).is_err());
+        if room {
+            assert_eq!(member.mls_pending_delivery(&group, ID).unwrap(), "null");
+        }
+        assert!(join(&mut member, &again, 3, DREAM, room).is_err());
+        assert!(join(&mut member, &again, 5, DREAM, room).is_err());
+        assert_eq!(member.mls_group_summary(&group).unwrap(), joined);
+        assert_eq!(member.mls_group_summary(&other).unwrap(), unrelated);
+        member.mls_require_mode(&group, room).unwrap();
+        member.mls_require_dream(&group, DREAM).unwrap();
     }
 }

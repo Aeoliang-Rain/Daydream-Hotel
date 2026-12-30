@@ -3,6 +3,7 @@
 use super::*;
 #[path = "offline.rs"]
 pub(super) mod offline;
+pub(crate) mod trust;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -92,6 +93,7 @@ struct Profile {
     user: String,
     name: String,
     route: Route,
+    services: trust::Snapshot,
     session: Option<String>,
     policy: Retention,
     #[cfg(windows)]
@@ -316,6 +318,7 @@ async fn store<T: Send + 'static>(
         .map_err(|_| unavailable())?
 }
 pub(super) struct Binding {
+    pub(crate) services: trust::Services,
     route: Route,
     pub(super) policy: Retention,
     expected: Option<Profile>,
@@ -336,6 +339,7 @@ impl Binding {
             None => Retention::default(),
         };
         Ok(Self {
+            services: trust::Services::initial(&route.entry),
             route,
             policy,
             expected: None,
@@ -347,6 +351,11 @@ impl Binding {
             #[cfg(windows)]
             community: None,
         })
+    }
+    pub(super) fn accepts_identity(&self, me: &Value) -> bool {
+        self.expected.as_ref().is_none_or(|p| {
+            me["id"] == p.user && me["instance"] == p.instance && p.route.entry == self.route.entry
+        }) && self.owner.as_ref().is_none_or(|owner| me["id"].as_str() == Some(owner.as_str()))
     }
     pub(super) fn verify(&self, h: &HeaderMap) -> Outcome<()> {
         if self.owner.is_none()
@@ -404,6 +413,7 @@ impl Binding {
                 instance: instance.into(),
                 user: user.clone(),
                 route: self.route.clone(),
+                services: self.services.snapshot(),
                 session: Some(cookie.into()),
                 policy: self.policy,
                 #[cfg(windows)]
@@ -525,6 +535,7 @@ impl Binding {
 }
 
 async fn revoke(c: &Connection, cookie: &str) -> Outcome<()> {
+    c.binding.services.require(Service::Business)?;
     crate::revoke_cloud_session(&c.http, &c.entry, &c.routing, cookie).await
 }
 pub(super) async fn release(c: &Connection, product: &str, explicit: bool) -> Outcome<bool> {
@@ -607,6 +618,14 @@ pub(super) async fn handle(
             }
             Ok(Json(json!({"ok":true})))
         }
+        "reviewConnection" if has_connection => {
+            let discovered = trust::refresh(&s, Some(&h), true).await?;
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock.as_ref().filter(|c| Some(c.session_gen) == prev_gen).ok_or_else(changed)?;
+            c.binding.verify(&h)?;
+            Ok(Json(json!({"discovered":discovered,"issues":c.binding.services.snapshot().problems()})))
+        }
         "list" => {
             let mut out = store(&s.product, false, |b| Ok(b.list())).await?;
             {
@@ -618,6 +637,7 @@ pub(super) async fn handle(
                     c.binding.verify(&h)?;
                     out["current"] = json!(c.binding.expected.as_ref().map(|r| &r.id));
                     out["policy"] = json!(c.binding.policy);
+                    out["issues"] = c.binding.services.snapshot().problems();
                 }
             }
             #[cfg(windows)]
@@ -657,7 +677,12 @@ pub(super) async fn handle(
             .map_err(|_| unavailable())??;
             let revoked = if let Some(cookie) = p.session.as_ref() {
                 match super::resolve(&s, json!(p.route)).await {
-                    Ok(c) if c.instance == p.instance => revoke(&c, cookie).await.is_ok(),
+                    Ok(c) if c.instance == p.instance => {
+                        let mut live = c.binding.services.snapshot();
+                        live.reconcile(&p.services);
+                        c.binding.services.install(live);
+                        revoke(&c, cookie).await.is_ok()
+                    }
                     _ => false,
                 }
             } else {
@@ -680,18 +705,36 @@ pub(super) async fn handle(
             let Some(p) = profile else {
                 return Ok(Json(json!({})));
             };
-            let cached = (s.product == "traveler"
-                && p.policy.cache
+            // A transient discovery outage need not invalidate an unexpired
+            // account route. Only Traveler may also fall back to local data.
+            let trusted_business = p.services.require(Service::Business).is_ok();
+            let cached = ((trusted_business || (s.product == "traveler" && p.policy.cache))
                 && p.policy.stay
                 && (!automatic || p.policy.auto)
                 && p.session.is_some())
             .then_some(p.instance.as_str());
-            let mut c = super::resolve_with_cache(&s, json!(p.route), cached).await?;
+            let mut c = super::resolve_with_cache(&s, json!(p.route), cached, true).await?;
             if c.instance != p.instance {
                 return Err(changed());
             }
+            if c.disconnected {
+                c.binding.services.install(p.services.clone());
+                c.disconnected = !trusted_business;
+            } else {
+                let mut fresh = c.binding.services.snapshot();
+                fresh.reconcile(&p.services);
+                c.binding.services.install(fresh);
+                if c.binding.services.require(Service::Business).is_err() {
+                    c.binding.services.review(Service::Business, &s.product, &p.user).await;
+                    c.binding.services.require(Service::Business)?;
+                }
+            }
             if !automatic || p.policy.auto {
                 c.session = p.session.clone();
+            }
+            if c.session.is_none() && !c.disconnected && c.modes.is_empty() {
+                c.binding.services.require(Service::Identity)?;
+                return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
             }
             c.binding.policy = p.policy;
             c.binding.expected = Some(p);
@@ -778,6 +821,7 @@ mod tests {
                 proxy: "https://private-proxy.invalid".into(),
                 headers: BTreeMap::from([("cookie".into(), "routing=private-value".into())]),
             },
+            services: trust::Snapshot::default(),
             session: Some(format!("fake-test-session-{id}")),
             policy: Retention::default(),
             #[cfg(windows)]

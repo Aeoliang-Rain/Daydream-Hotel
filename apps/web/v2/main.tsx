@@ -18,12 +18,21 @@ import {
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { type Account, client } from "../../../platform/sdk/src/client";
 import { Accounts, accountSignedOut, syncAccount } from "./Accounts";
+import { type ConnectionDraft, ConnectionForm } from "./ConnectionForm";
 import { useHotelBack } from "./HotelBack";
 import { LegalNotice, acknowledged } from "./LegalNotice";
 import type { Policy as PublishedPolicy } from "./LegalView";
 import theme from "./art/fluent-v9.json";
 import logo from "./art/icon.svg";
-import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
+import { browserBackend, setBrowserRoute } from "./browser/connection";
+import {
+  hostPlatform,
+  hotelReachable,
+  native,
+  post,
+  webInfo as readWebInfo,
+  rpc,
+} from "./connection";
 import { deviceShape } from "./environment";
 import {
   type Prepared,
@@ -39,8 +48,10 @@ import {
 import { type Launcher, scopeOf, watch } from "./launch";
 import { LoginMethods, methods } from "./modes";
 import { Background } from "./view";
+import { type WebSite, choices, validWebSite } from "./web-login";
 import "./art/daydream.css";
 import "./hotel.css";
+import { DeviceNotices } from "./DeviceNotices";
 import "./runtime.css";
 import "./art/stage.css";
 
@@ -136,8 +147,17 @@ const ERROR_MESSAGES: Record<string, string> = {
   DENIED: "无权执行这项操作。",
   HIGHER_PRIVILEGE_REQUIRED: "权限与永久免提醒仅可在独立更高层级管理界面修改。",
   LOCAL_PERMISSION_DENIED: "当前登录未开启该本机权限，请在独立更高层级界面核对。",
+  WEB_CAPABILITY_DISABLED: "本次登录未启用这项站点能力。请先核对运营者开放范围及登录确认时的选择。",
+  CONNECTION_EXPIRED: "临时连接已经失效，请重新核对连接设置。",
+  CONNECTION_ROUTE: "无法沿用这个账号的酒店连接。请核对代理、请求头和路由 Cookie。",
+  LOCAL_CONFIRMATION_REQUIRED: "请在独立确认窗口核对本次登录。",
   LOGIN_PERMISSION_DENIED: "当前登录未开启该云端权限，请在独立更高层级界面核对。",
-  SYNC_KEY_UNAVAILABLE: "当前无法读取端到端同步密钥，请检查本机安全存储后重试。",
+  SYNC_KEY_UNAVAILABLE: "酒店暂时无法提供云端隐私缓存密钥，其他读取方式仍可单独授权。",
+  SYNC_CACHE_EMPTY: "此对象没有可用缓存，请先联网完成同步。",
+  SYNC_CACHE_LIMIT: "同步未完成，缓存已超过本机容量限制。请缩小同步范围。",
+  SYNC_ITEM_LIMIT: "同步未完成，存在超过同步大小限制的项目。请联网读取。",
+  SYNC_PULL_INCOMPLETE: "同步未完成，请重新联网同步。本地草稿已保留。",
+  SYNC_KEY_REQUIRED: "读取此隐私缓存需要单独授权。",
   SYNC_KEY_UNCONFIGURED: "当前酒店尚未配置同步密钥服务，请联系酒店管理员。",
   SYNC_KEY_CORRUPT: "同步密钥数据校验失败或已损坏，请核对设备信任并重新同步。",
   MLS_EPOCH_CONFLICT: "加密会话版本已更新，正在同步最新状态，请稍后重试。",
@@ -197,6 +217,15 @@ function Auth({
   onInfo,
 }: { onChange: (a: Account | null) => void; onInfo?: (info: WebInfo) => void }) {
   const [policy, readPolicy] = useState<PublishedPolicy | null>();
+  const [site, setSite] = useState<WebSite>();
+  const [route, setRoute] = useState<{ id: string; expiresAt: number }>();
+  const [editing, edit] = useState(false);
+  const [otherEntry, setOtherEntry] = useState<string>();
+  const hotels = site ? choices(site) : [];
+  const other = hotels.find((hotel) => hotel.entry === otherEntry);
+  const [probing, probe] = useState(false);
+  const [connectionError, showConnectionError] = useState("");
+  const [waiting, setWaiting] = useState(false);
   const [available, setMethods] = useState<ReturnType<typeof methods>>([]);
   const [busy, wait] = useState(true);
   const [error, fail] = useState("");
@@ -204,13 +233,13 @@ function Auth({
     wait(true);
     fail("");
     try {
-      const res = await fetch("./client/info", {
-        redirect: "error",
-        credentials: "same-origin",
-        cache: "no-store",
-      });
-      const info = await res.json();
-      if (!res.ok || info.product !== product) throw Error("CONNECTION");
+      const info = await readWebInfo();
+      if (!validWebSite(info) || info.product !== product) throw Error("CONNECTION");
+      setSite(info);
+      setOtherEntry(undefined);
+      setRoute(undefined);
+      edit(false);
+      setWaiting(false);
       readPolicy(info.legal ?? null);
       setMethods(methods(info.modes));
       onInfo?.({
@@ -237,6 +266,60 @@ function Auth({
   useEffect(() => {
     void attempt();
   }, [attempt]);
+  const resetLogin = useCallback(
+    (reason = "") => {
+      if (!route) return void attempt();
+      // The gateway retires the probe on cancellation. Never retry its id or
+      // silently substitute the site's connection for the user's selection.
+      if (site?.architecture === "browser") void setBrowserRoute(undefined);
+      setRoute(undefined);
+      setWaiting(false);
+      showConnectionError(`${reason}请重新填写连接参数或粘贴邀请，核对后再连接酒店。`);
+      edit(true);
+    },
+    [route, site, attempt],
+  );
+  useEffect(() => {
+    if (!route || waiting || editing) return;
+    const timer = window.setTimeout(
+      () => resetLogin("本次连接已过期。"),
+      Math.max(0, route.expiresAt - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [route, waiting, editing, resetLogin]);
+  async function connect(draft: ConnectionDraft) {
+    if (!site || probing) return;
+    probe(true);
+    showConnectionError("");
+    setRoute(undefined);
+    try {
+      const answer = await post("connection", draft);
+      if (
+        answer?.instance !== site.instance ||
+        answer?.product !== product ||
+        !Number.isSafeInteger(answer?.expires) ||
+        typeof answer?.route !== "string" ||
+        !/^[A-Za-z0-9_-]{43}$/.test(answer.route)
+      )
+        throw Error("CONNECTION_ENTRY");
+      if (site.architecture === "browser") await setBrowserRoute(answer.route);
+      setRoute({ id: answer.route, expiresAt: answer.expires * 1000 });
+      readPolicy(answer.legal ?? null);
+      setMethods(methods(answer.modes));
+      edit(false);
+    } catch (e) {
+      const code = e instanceof Error ? e.message : "";
+      showConnectionError(
+        code === "CONNECTION_ENTRY" || code === "INSTANCE_CHANGED"
+          ? "入口与此站点登记的酒店不一致，请核对后再连接。"
+          : code === "CONNECTION_PRODUCT"
+            ? "所选路由与当前产品不一致。"
+            : "这组配置无法连接到酒店，请检查代理、请求头和路由 Cookie。已有账号未更改。",
+      );
+    } finally {
+      probe(false);
+    }
+  }
   return (
     <>
       <h1>欢迎抵达{title}</h1>
@@ -248,9 +331,101 @@ function Auth({
           <p role="alert">{error}</p>
           <Button onClick={attempt}>重新连接</Button>
         </>
-      ) : (
-        <LoginMethods policy={policy} available={available} onChange={onChange} reset={attempt} />
-      )}
+      ) : site ? (
+        <>
+          <p>
+            {site.architecture === "browser"
+              ? "酒店本地后端在此浏览器中运行。"
+              : "兼容性 Web 在站点服务器运行本地模块，发送给模块的内容将离开此浏览器。"}
+          </p>
+          {site.webIsolation === "firefox-container" && (
+            <p>此站点需要使用 Firefox 和酒店独立认证扩展，在隔离容器中登录并确认权限。</p>
+          )}
+          {site.site === "universal" && !waiting && (
+            <details>
+              <summary>
+                选择酒店 · 当前为 <bdi>{site.connection.entry}</bdi>
+              </summary>
+              {hotels.length === 0 ? (
+                <p>运营者目前只开放这一家酒店。</p>
+              ) : (
+                <>
+                  <p>其他酒店会在新窗口打开。此页保留已填内容，登录凭据与邀请不会随链接转交。</p>
+                  <ul>
+                    {hotels.map((hotel) => (
+                      <li key={hotel.instance}>
+                        <a href={hotel.site} target="_blank" rel="noopener noreferrer">
+                          <bdi>{hotel.name}</bdi> · <bdi>{hotel.entry}</bdi>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </details>
+          )}
+          {editing ? (
+            <>
+              <ConnectionForm
+                architecture={site.architecture}
+                connection={site.connection}
+                site={site.site}
+                onConnect={connect}
+                onOtherEntry={setOtherEntry}
+                onClearOtherEntry={() => setOtherEntry(undefined)}
+                busy={probing}
+                error={connectionError}
+              />
+              {otherEntry && (
+                <div aria-live="polite">
+                  {other ? (
+                    <>
+                      <p>
+                        邀请指向另一家已准入酒店 <bdi>{other.name}</bdi>（<bdi>{other.entry}</bdi>
+                        ）。
+                        已填内容会保留在本页。新窗口不会接收邀请和登录凭据，请核对目标后再粘贴邀请。
+                      </p>
+                      <a href={other.site} target="_blank" rel="noopener noreferrer">
+                        在新窗口打开 <bdi>{other.site}</bdi>
+                      </a>
+                    </>
+                  ) : (
+                    <p>邀请中的酒店不在此站点的准入名单内。已保留当前填写内容。</p>
+                  )}
+                </div>
+              )}
+              <Button disabled={probing} onClick={() => void attempt()}>
+                放弃本次修改，返回原登录页
+              </Button>
+            </>
+          ) : (
+            <>
+              {!waiting && (
+                <div className="row">
+                  <Button
+                    onClick={() => {
+                      showConnectionError("");
+                      edit(true);
+                    }}
+                  >
+                    {site.architecture === "browser" ? "连接设置与邀请" : "站点到酒店的连接与邀请"}
+                  </Button>
+                  {route && <output>已核对本次连接，登录成功后绑定账号。</output>}
+                </div>
+              )}
+              <LoginMethods
+                policy={policy}
+                available={available}
+                onChange={onChange}
+                reset={resetLogin}
+                webSite={site}
+                route={route?.id}
+                onWaiting={setWaiting}
+              />
+            </>
+          )}
+        </>
+      ) : null}
     </>
   );
 }
@@ -337,6 +512,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   );
   useHotelBack("page", page ? () => go(0) : undefined);
   const [mini, shrink] = useState(false);
+  const [railOpen, expandRail] = useState(false);
   const [msg, set] = useState("");
   useEffect(() => {
     const ended = () => {
@@ -375,7 +551,12 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const touch = sim?.get("input")
     ? sim.get("input") !== "pointer"
     : typeof matchMedia === "function" && matchMedia("(pointer:coarse)").matches;
-  const layout = sim?.get("layout") || (width <= 640 ? "phone" : deviceShape());
+  // Width constrains layout. It does not change a desktop or tablet into a phone.
+  const previewLayout = sim?.get("layout");
+  const layout =
+    previewLayout && ["desktop", "tablet", "phone"].includes(previewLayout)
+      ? previewLayout
+      : deviceShape();
   const channel = me?.channel ?? (native ? nativeChannel : webInfo.channel);
   const isPreview = channel === "preview" || Boolean(version?.endsWith("preview"));
   const run: Run = useCallback((fn) => {
@@ -406,7 +587,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
     });
   }, [offline, reconnecting, run]);
   useEffect(() => {
-    if (!native || !me || product !== "traveler") return;
+    if ((!native && !browserBackend()) || !me || product !== "traveler") return;
     if (offline) {
       window.addEventListener("online", reconnect);
       return () => window.removeEventListener("online", reconnect);
@@ -495,21 +676,40 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
   const renderShell = (launcher?: Launcher, paneWidth?: number) => {
     const effectiveWidth = paneWidth ?? width;
     const forcedCompact = layout !== "phone" && (effectiveWidth <= 720 || width < 760);
-    const small = forcedCompact || mini;
+    const small = forcedCompact ? !railOpen : mini;
     const brand = isPreview ? `${title} Preview` : title;
-    const railAction = forcedCompact ? "当前宽度已自动收起侧栏" : small ? "展开侧栏" : "收起侧栏";
+    const railAction = small ? "展开侧栏" : "收起侧栏";
     return (
-      <div className={`shell ${small ? "mini" : ""}`}>
-        <nav aria-label="主导航" className="rail">
+      <div className={`shell ${small ? "mini" : ""}`} data-compact={forcedCompact}>
+        <nav
+          aria-label="主导航"
+          className="rail"
+          onBlur={(e) => {
+            if (
+              forcedCompact &&
+              railOpen &&
+              !e.currentTarget.contains(e.relatedTarget as Node | null)
+            ) {
+              expandRail(false);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (forcedCompact && railOpen && e.key === "Escape") {
+              e.preventDefault();
+              expandRail(false);
+              e.currentTarget.querySelector<HTMLButtonElement>(".mark")?.focus();
+            }
+          }}
+        >
           <button
             className="mark"
             type="button"
-            disabled={forcedCompact}
             aria-label={`${brand}，${railAction}`}
             title={`${brand}，${railAction}`}
             aria-expanded={!small}
             onClick={() => {
-              if (!forcedCompact) shrink(!mini);
+              if (forcedCompact) expandRail(!railOpen);
+              else shrink(!mini);
             }}
           >
             <img src={logo} alt="" />
@@ -527,6 +727,7 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
               aria-current={page === i ? "page" : undefined}
               onClick={() => {
                 set("");
+                expandRail(false);
                 go(i);
               }}
             >
@@ -547,10 +748,14 @@ export function Hotel({ prepared }: { prepared: Prepared }) {
               </Button>
             </div>
           )}
+          {product === "traveler" && me && !offline && (
+            <DeviceNotices key={me.context ?? me.id} account={me} />
+          )}
           {msg && <p role="alert">{msg}</p>}
           <Suspense fallback={<Spinner label="正在加载页面" />}>
             {page === button.length - 1 && me ? (
               <SettingsView
+                phone={layout === "phone"}
                 prepared={prepared}
                 run={run}
                 account={me}

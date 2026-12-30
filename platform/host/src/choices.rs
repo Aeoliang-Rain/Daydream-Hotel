@@ -744,6 +744,35 @@ impl Choices {
         revoke
     }
 }
+/// Only the native dialog can return an affirmative decision. The caller
+/// must bind the displayed operation and re-check the session on return.
+pub(crate) async fn confirm_action(title: &str, details: &str) -> bool {
+    if title.is_empty() || title.chars().count() > 80 || title.contains('\n')
+        || details.is_empty() || details.encode_utf16().count() > 24_000
+        || title.chars().chain(details.chars()).any(|ch| {
+            (ch.is_control() && ch != '\n')
+                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return false;
+    }
+    static ACTIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = ACTIVE.try_acquire() else { return false; };
+    let title = title.to_owned();
+    let details = details.to_owned();
+    let issued = Instant::now();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(windows)]
+        let approved = dialog::confirm_action(&title, &details);
+        #[cfg(target_os = "android")]
+        let approved = super::android::confirm_action(&format!("{title}\n{details}")).unwrap_or(false);
+        #[cfg(not(any(windows, target_os = "android")))]
+        let approved = { let _ = (&title, &details); false };
+        approved && issued.elapsed() < Duration::from_secs(90)
+    }).await.unwrap_or(false)
+}
+
 pub(super) fn private(summary: &str) -> i32 {
     #[cfg(windows)]
     {
@@ -804,7 +833,7 @@ fn format_summary(s: &super::Shared, c: &super::Connection, reply: &Value) -> St
         .map(|name| format!("含另行授权的{name}。请核对编号。"))
         .unwrap_or_else(|| "不包含 AI。".into());
     format!(
-        "{product} · {origin}\n{traveler_line}\n登录预设：{preset}\n仅限本次登录。只对已有授权的梦境免除应用内询问。系统权限仍需单独确认。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
+        "{product} · {origin}\n{traveler_line}\n登录预设：{preset}\n预允许仅在本次登录中对符合条件的梦境有效。未勾选可按需申请。系统权限和本人确认仍须单独核对。{scope}\n取消或关闭窗口将中止本次登录并撤销云端会话。"
     )
 }
 
@@ -859,9 +888,54 @@ pub(super) async fn resolve_staged_decision(
             return HandshakeResolution::Ignored;
         };
         let fallback_session = staged.session.clone();
-        let resolution = current
+        let mut resolution = current
             .choices
             .complete_staged_decision(id, decision, now_secs);
+        let mut delivered = None;
+        if matches!(&resolution, HandshakeResolution::Confirmed { .. }) {
+            // Keep the accepted permissions private until the product has
+            // acknowledged this exact attempt. Cancellation can still win.
+            let mut approved = std::mem::take(&mut current.choices);
+            let request = super::staged_request(
+                &current.http, &current.entry, &current.routing, &staged.session,
+                staged.visit.as_ref(), staged.privacy.as_ref(), "native-confirm",
+            );
+            #[cfg(any(windows, target_os = "android"))]
+            let request = current.binding.services.require(super::Service::Identity).and(request);
+            let route = (current.http.clone(), current.entry.clone(), current.routing.clone());
+            drop(guard);
+            let result = super::confirm_staged(request, &s.product).await;
+            guard = s.connection.lock().await;
+            let Some(current) = guard.as_mut().filter(|c| {
+                c.staged.as_ref().is_some_and(|st| st.operation_id == id)
+            }) else {
+                drop(guard);
+                if let Ok(cookie) = result {
+                    let _ = super::revoke_cloud_session(&route.0, &route.1, &route.2, &cookie).await;
+                }
+                return HandshakeResolution::Ignored;
+            };
+            match result {
+                Ok(cookie) => {
+                    if let Some(HandshakeState::Active { cloud_session_id, .. }) = &mut approved.handshake {
+                        *cloud_session_id = cookie.clone();
+                    }
+                    current.choices = approved;
+                    delivered = Some(cookie);
+                }
+                Err(_) => {
+                    let reason = "LOCAL_CONFIRM_FAILED";
+                    let revoke = current.choices.cancel_local_confirmation_with_reason(
+                        Some(fallback_session.clone()), reason,
+                    );
+                    resolution = HandshakeResolution::RolledBack {
+                        cloud_session_to_revoke: revoke,
+                        reason,
+                    };
+                }
+            }
+        }
+        let current = guard.as_mut().unwrap();
         match &resolution {
             HandshakeResolution::Confirmed { policy } => {
                 let staged = current.staged.take().unwrap();
@@ -876,7 +950,7 @@ pub(super) async fn resolve_staged_decision(
                 }
                 #[cfg(not(any(windows, target_os = "android")))]
                 let _ = policy;
-                current.session = Some(staged.session);
+                current.session = delivered;
                 current.visit = staged.visit;
                 current.privacy = staged.privacy;
                 (resolution, None, true)
@@ -941,9 +1015,14 @@ pub(super) fn begin_staged_confirmation(
         let request = c.choices.staged_request(summary);
         let weak = std::sync::Arc::downgrade(s);
         tokio::spawn(async move {
-            let decision = tokio::task::spawn_blocking(move || ask_login(&request))
-                .await
-                .unwrap_or(None);
+            let decision = tokio::time::timeout(
+                Duration::from_secs(120),
+                tokio::task::spawn_blocking(move || ask_login(&request)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
             if let Some(shared) = weak.upgrade() {
                 let _ = resolve_staged_decision(&shared, id, decision, now_unix()).await;
             }
@@ -1051,6 +1130,7 @@ pub(super) fn confirm(s: &super::Shared, c: &mut super::Connection, reply: &mut 
     }
     reply["loginChoices"] = merged;
 }
+#[cfg(windows)]
 pub const PASSWORD_LOSS_WARNING: &str = "密码仅用于本机派生密钥，平台无法找回；丢失密码将导致此存储对象数据永久丢失，且备份无法恢复。";
 
 #[cfg(target_os = "android")]
@@ -1525,7 +1605,7 @@ mod isolated_modal {
 <div class=\"group-body\"><div class=\"grid-3\">{normal_html}</div></div>\
 </section>\
 <details class=\"group group-danger{high_active_cls}\" id=\"highRiskGroup\" role=\"group\" aria-labelledby=\"g-high\"{high_open_attr}>\
-<summary class=\"group-head high-risk-toggle\">{ICON_WARN}<div class=\"toggle-title\"><h2 id=\"g-high\">高风险本机权限</h2><p class=\"group-sub\">所有预设默认关闭；开启后将免除对应高风险操作的应用内询问</p></div><span class=\"toggle-meta\"><span id=\"highRiskCount\" class=\"{high_badge_cls}\" aria-live=\"polite\">{high_badge_text}</span>{ICON_CHEVRON}</span></summary>\
+<summary class=\"group-head high-risk-toggle\">{ICON_WARN}<div class=\"toggle-title\"><h2 id=\"g-high\">高风险本机权限</h2><p class=\"group-sub\">所有预设默认关闭。开启后仍须遵守系统、业务授权及本人确认要求</p></div><span class=\"toggle-meta\"><span id=\"highRiskCount\" class=\"{high_badge_cls}\" aria-live=\"polite\">{high_badge_text}</span>{ICON_CHEVRON}</span></summary>\
 <div class=\"group-body\"><div class=\"grid\">{high_html}</div></div>\
 </details>\
 <p id=\"hint\" class=\"hint-strip\" aria-live=\"polite\">{ICON_INFO}<span>登录与二次验证、设备管理、授权管理与加强保护区永不可预选；本地确认不可扩大云端权限。按 Esc 取消登录。</span></p>\
@@ -2969,6 +3049,51 @@ mod dialog {
         }
         assert!(run_login_dialog(&req, Some(cancel_dialog)).is_none());
     }
+    unsafe extern "system" fn action_event(
+        window: HWND, msg: u32, param: WPARAM, control: LPARAM,
+    ) -> isize {
+        // SAFETY: the dialog owns the timer and its two child controls.
+        unsafe {
+            match msg {
+                WM_INITDIALOG => {
+                    if SetTimer(Some(window), 1, 90_000, None) == 0 {
+                        let _ = EndDialog(window, 0);
+                    }
+                }
+                WM_CLOSE | WM_TIMER => { let _ = EndDialog(window, 0); }
+                WM_COMMAND if param.0 & 0xffff == 2 => { let _ = EndDialog(window, 0); }
+                WM_COMMAND if param.0 == 231 && control.0 != 0
+                    && GetDlgItem(Some(window), 231).is_ok_and(|b| b.0 as isize == control.0) =>
+                {
+                    let _ = EndDialog(window, 1);
+                }
+                _ => return 0,
+            }
+        }
+        1
+    }
+
+    pub(super) fn confirm_action(title: &str, details: &str) -> bool {
+        let mut t = Template(Vec::new(), 0);
+        t.long(WS_CAPTION.0 | WS_SYSMENU.0 | (DS_CENTER | DS_SETFONT | DS_MODALFRAME) as u32);
+        t.long(0);
+        for n in [3, 0, 0, 362, 248, 0, 0] { t.word(n); }
+        t.text(&format!("白日梦酒店 · {title}"));
+        t.word(10);
+        t.text("MS Shell Dlg 2");
+        t.control(2, [12, 211, 154, 24], WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32, "取消");
+        t.control(
+            105, [12, 10, 338, 190],
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+            &details.replace('\n', "\r\n"),
+        );
+        t.control(231, [178, 211, 172, 24], WS_TABSTOP.0, "本人确认");
+        // SAFETY: standard aligned template remains alive for the synchronous call.
+        unsafe {
+            DialogBoxIndirectParamW(None, t.0.as_ptr().cast(), None, Some(action_event), LPARAM(0)) == 1
+        }
+    }
+
     unsafe extern "system" fn private_event(
         window: HWND,
         msg: u32,

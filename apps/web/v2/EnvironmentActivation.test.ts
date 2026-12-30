@@ -13,12 +13,12 @@ function setup(ua: string, maxTouchPoints: number, boot = true) {
     search: "?platform=windows&native=1",
   };
   const navigator = { userAgent: ua, maxTouchPoints, onLine: true };
-  const view = {
+  const view = Object.assign(new EventTarget(), {
     navigator,
     screen: { width: 400, height: 800 },
     matchMedia: (q: string) => ({ matches: q.includes("fine") }),
     getComputedStyle: () => ({}),
-  };
+  });
   const doc = { defaultView: view };
   vi.stubGlobal("location", location);
   vi.stubGlobal("history", { replaceState: vi.fn() });
@@ -54,6 +54,7 @@ describe("host environment", () => {
     const session = await import("./connection");
     const { environment } = await import("./environment");
     expect(session.windowsClient).toBe(false);
+    expect(session.hostPlatform).toBe("web");
     answer(platform);
     expect(await session.initialAccount()).toBe("live");
     expect(session.windowsClient).toBe(platform === "windows");
@@ -61,6 +62,7 @@ describe("host environment", () => {
       environment(node).current();
     expect(actual).toMatchObject({
       platform,
+      backend: "native",
       device,
       layout: "phone",
       input: ["touch", "pointer"],
@@ -74,6 +76,7 @@ describe("host environment", () => {
     const session = await import("./connection");
     answer("other");
     expect(await session.initialAccount()).toBe("new");
+    expect(session.hostPlatform).toBe("web");
     expect(session.windowsClient).toBe(false);
     await expect(session.post("preferences")).rejects.toThrow("NATIVE_EXPIRED");
   });

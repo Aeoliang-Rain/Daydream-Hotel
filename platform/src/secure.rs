@@ -1,13 +1,14 @@
-//! Transport of authenticated ciphertext. The hotel never needs a private key.
-//! Only the trusted host consumes this module's wire objects. SDK guests receive
-//! short-lived references, not public device directories or authorization tickets.
+//! Business rooms are an authorization layer over the MLS delivery service.
+//! A short-lived grant and a device's enrollment in the current room are
+//! separate requirements. No plaintext or file descriptor reaches this layer.
 use super::*;
 use crate::hotel::id;
 use base64::engine::general_purpose::STANDARD;
-use daydream_device::{Consent, Device, Envelope, Message, PreKey, channel_identifier};
+use daydream_device::{Consent, Device};
+use deadpool_postgres::Transaction;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use deadpool_postgres::Transaction;
+use std::collections::{HashMap, HashSet};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -18,6 +19,16 @@ const INTEGRITY: Fault = Fault(400, "INVALID_ENCRYPTED_PACKET");
 const CHANGED: Fault = Fault(409, "ROSTER_CHANGED");
 const STALE: Fault = Fault(403, "CONSENT_EXPIRED");
 const EMPTY: Fault = Fault(409, "RECIPIENT_NOT_READY");
+const ROSTER_LIMIT: Fault = Fault(409, "ROSTER_LIMIT");
+const NO_MANAGER: Fault = Fault(409, "ROOM_MANAGER_UNAVAILABLE");
+const MAX_ROOM_DEVICES: i64 = 128;
+
+fn needs_enrollment(count: i64, registered: bool) -> Res<bool> {
+    if !registered && count >= MAX_ROOM_DEVICES {
+        return Err(ROSTER_LIMIT);
+    }
+    Ok(!registered)
+}
 
 pub async fn forget(t: &Transaction<'_>, user: Uuid, app: Uuid) -> Res<()> {
     t.execute(
@@ -65,7 +76,7 @@ struct Actor<'a> {
     device: Uuid,
     identity: Device,
 }
-async fn authorize(
+pub(crate) async fn authorize(
     t: &Transaction<'_>,
     user: Uuid,
     app: Uuid,
@@ -91,15 +102,16 @@ pub(crate) async fn run(
     (instance, disk): (Uuid, &volume::Volume),
     (user, app, package, generation): (Uuid, Uuid, &str, i64),
     v: &Value,
-    program: Option<(&Value, &str)>,
+    (manifest, source): (&Value, &str),
     stage: &mut files::FileStage,
     fetch_plan: &mut Option<files::FetchPlan>,
     export_audit: &mut Option<Value>,
     wake_users: &mut Vec<Uuid>,
 ) -> Res<Value> {
     let action = text(v, "action")?;
-    let (protocol, source) = if let Some((manifest, source)) = program {
-        let layer = &manifest["layers"][source];
+    let protocol = PROTOCOL;
+    let layer = &manifest["layers"][source];
+    {
         let flags = layer["secure"].as_array().ok_or(DENIED)?;
         if layer["role"] != "local" || flags.is_empty() {
             return Err(DENIED);
@@ -117,15 +129,12 @@ pub(crate) async fn run(
         };
         if (!role.is_empty() && !permits(role))
             || (matches!(action, "member" | "invite" | "remove") && !permits("members"))
-            || ((action.starts_with("file") || v["packet"]["envelopeKind"] == "media")
+            || ((action.starts_with("file") || v["delivery"].get("fileId").is_some())
                 && !permits("media"))
         {
             return Err(DENIED);
         }
-        (5_i32, source)
-    } else {
-        (4, "")
-    };
+    }
     if t.query_opt(
         "SELECT 1 FROM grants_v2 WHERE traveler_id=$1 AND dream_id=$2 AND cap='open' FOR SHARE",
         &[&user, &app],
@@ -153,7 +162,7 @@ pub(crate) async fn run(
         device,
         identity: public(instance, &row),
     };
-    if action == "member" && protocol == 5 {
+    if action == "member" {
         control::allowed(t, user, Some(app), "e2eeSend").await?;
         let member: Uuid = t
             .query_opt(
@@ -169,8 +178,8 @@ pub(crate) async fn run(
         control::allowed(t, user, Some(app), "e2eeSend").await?;
         let n: i64 = t
             .query_one(
-                "SELECT count(*) FROM secure_room WHERE owner=$1 AND dream=$2",
-                &[&user, &app],
+                "SELECT count(*) FROM secure_room WHERE owner=$1 AND dream=$2 AND data_epoch=$3",
+                &[&user, &app, &generation],
             )
             .await?
             .get(0);
@@ -179,8 +188,8 @@ pub(crate) async fn run(
         }
         let room: Uuid = t
             .query_one(
-                "INSERT INTO secure_room(owner,dream,protocol) VALUES ($1,$2,$3) RETURNING id",
-                &[&user, &app, &protocol],
+                "INSERT INTO secure_room(owner,dream,protocol,data_epoch) VALUES ($1,$2,$3,$4) RETURNING id",
+                &[&user, &app, &protocol, &generation],
             )
             .await?
             .get(0);
@@ -192,20 +201,32 @@ pub(crate) async fn run(
         return Ok(json!({"session":room}));
     }
     if action == "rooms" {
-        let permission = match v.get("permission") {
-            Some(val) if matches!(val.as_str(), Some("e2eeSend" | "e2eeRead" | "e2eeView")) => {
-                text(v, "permission")?
-            }
-            None => "e2eeView",
-            _ => return Err(BAD),
-        };
+        let permission = text(v, "permission")?;
         authorize(t, user, app, package, permission).await?;
-        let rooms=t.query("SELECT jsonb_build_object('session',r.id,'joined',m.admitted,'owner',r.owner=$1) FROM secure_room r JOIN secure_member m ON m.room=r.id WHERE m.account=$1 AND r.dream=$2 AND r.protocol=$3 ORDER BY r.created DESC LIMIT 512",&[&user,&app,&protocol]).await?;
+        let rooms = t
+            .query(
+                "SELECT jsonb_build_object('session',r.id,'joined',m.admitted,'owner',r.owner=$1)
+             FROM secure_room r JOIN secure_member m ON m.room=r.id
+             WHERE m.account=$1 AND r.dream=$2 AND r.protocol=$3 AND r.data_epoch=$4
+             ORDER BY r.created DESC LIMIT 512",
+                &[&user, &app, &protocol, &generation],
+            )
+            .await?;
         return Ok(Value::Array(rooms.iter().map(|r| r.get(0)).collect()));
     }
     let room = id(v, "session")?;
-    let row=t.query_opt("SELECT r.owner,m.admitted,r.revision,m.since,r.edits FROM secure_room r JOIN secure_member m ON m.room=r.id
-        WHERE r.id=$1 AND r.dream=$2 AND m.account=$3 AND r.protocol=$4 FOR UPDATE OF r,m",&[&room,&app,&user,&protocol]).await?.ok_or(DENIED)?;
+    // Changes to the business roster, MLS membership and message ledger
+    // within this room are serialized by the same row lock.
+    let row = t
+        .query_opt(
+            "SELECT r.owner,m.admitted,r.revision,m.since,r.edits
+         FROM secure_room r JOIN secure_member m ON m.room=r.id
+         WHERE r.id=$1 AND r.dream=$2 AND m.account=$3 AND r.protocol=$4 AND r.data_epoch=$5
+         FOR UPDATE OF r,m",
+            &[&room, &app, &user, &protocol, &generation],
+        )
+        .await?
+        .ok_or(DENIED)?;
     let owner = row.get::<_, Uuid>(0) == user;
     let admitted: bool = row.get(1);
     if action == "close" {
@@ -216,11 +237,8 @@ pub(crate) async fn run(
         .await?;
         return Ok(json!({"closed":true}));
     }
-    if action == "leave" && !owner {
-        return remove(t, room, user).await;
-    }
     let cap = text(v, "permission")?;
-    if !matches!(cap, "e2eeView" | "e2eeRead" | "e2eeSend") {
+    if !matches!(cap, "e2eeRead" | "e2eeSend") {
         return Err(BAD);
     }
     authorize(t, user, app, package, cap).await?;
@@ -231,13 +249,18 @@ pub(crate) async fn run(
         return Err(DENIED);
     }
     let token = digest(text(v, "ticket")?.as_bytes());
-    let lease=t.query_opt("SELECT 1 FROM secure_consent WHERE room=$1 AND device=$2 AND permission=$3
-        AND ticket_hash=$4 AND package=$5 AND policy=$6 AND generation=$7 AND source=$8 AND expires>clock_timestamp() FOR SHARE",
+    let lease=t.query_opt("SELECT 1 FROM secure_consent c JOIN secure_room_device rd
+        ON rd.room=c.room AND rd.device=c.device
+        WHERE c.room=$1 AND c.device=$2 AND c.permission=$3 AND c.ticket_hash=$4 AND c.package=$5
+          AND c.policy=$6 AND c.generation=$7 AND c.source=$8 AND c.expires>clock_timestamp() FOR SHARE OF c,rd",
         &[&room,&device,&cap,&token,&package,&policy,&generation,&source]).await?;
     if lease.is_none() {
         return Err(STALE);
     }
     if matches!(action, "invite" | "remove") && owner && cap == "e2eeSend" {
+        if !a.roster(t, room, row.get(2), user).await?.manager(device) {
+            return Err(DENIED);
+        }
         let member = id(v, "member")?;
         let target = t
             .query_opt(
@@ -257,11 +280,12 @@ pub(crate) async fn run(
         if n >= 32 {
             return Err(Fault(409, "MEMBER_LIMIT"));
         }
-        let inserted = t.execute(
-            "INSERT INTO secure_member(room,account) VALUES ($1,$2) ON CONFLICT DO NOTHING",
-            &[&room, &target],
-        )
-        .await?;
+        let inserted = t
+            .execute(
+                "INSERT INTO secure_member(room,account) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+                &[&room, &target],
+            )
+            .await?;
         if inserted != 0 {
             wake_users.extend(
                 crate::push::secure(t, user, app, room, Uuid::new_v4(), None, Some(target)).await?,
@@ -292,19 +316,18 @@ pub(crate) async fn run(
         }
         return Err(DENIED);
     }
-    if action == "prekey" && !sending {
-        return a.prekey(t, v).await;
-    }
-    if action == "list" && !sending {
-        return a.list(t, room, row.get(3), v).await;
-    }
-    if action == "retract" && sending {
-        return a.retract(t, room, v).await;
-    }
-    let group = a.roster(t, room, row.get(2)).await?;
+    let roster = a.roster(t, room, row.get(2), row.get(0)).await?;
     match action {
         "status" => {
-            let spare:i64=t.query_one("SELECT count(*) FROM secure_prekey WHERE device=$1 AND expires>now()+interval '1 minute'",&[&device]).await?.get(0);
+            let available: i64 = t
+                .query_one(
+                    "SELECT count(*) FROM mls_key_package
+                 WHERE device_id=$1 AND traveler_id=$2 AND instance_id=$3 AND dream_id=$4
+                   AND consumed_at IS NULL AND expires_at>clock_timestamp()",
+                    &[&device, &user, &instance, &app],
+                )
+                .await?
+                .get(0);
             let latest = if sending {
                 String::new()
             } else {
@@ -318,15 +341,35 @@ pub(crate) async fn run(
                     .get(0);
                 format!("{n}-{}", row.get::<_, i64>(4))
             };
-            Ok(json!({"context":group.ctx,"devices":group.devices,"spare":spare,"latest":latest}))
+            Ok(
+                json!({"context":roster.context, "devices":roster.devices, "latest":latest,
+                "owner":roster.creator(device), "manager":roster.manager(device),
+                "managerAvailable":roster.manager_available(), "initialized":roster.initialized,
+                "joined":roster.active.contains(&device), "available":available}),
+            )
         }
-        "prepare" if sending => group.prepare(t, device).await,
-        "send" if sending => group.post(t, &a, room, v, stage, wake_users).await,
+        "mls" => roster.control(t, &a, layer, v, sending).await,
+        "send" if sending => roster.post(t, &a, v, stage, wake_users).await,
+        "list" if !sending => {
+            let media = layer["secure"]
+                .as_array()
+                .is_some_and(|flags| flags.iter().any(|f| f == "media"));
+            a.list(t, &roster, row.get(3), v, media).await
+        }
+        "retract" if sending => a.retract(t, room, v).await,
         _ => Err(DENIED),
     }
 }
 
 async fn remove(t: &Transaction<'_>, room: Uuid, target: Uuid) -> Res<Value> {
+    // The old MLS grant cannot be reused if this account is invited again
+    // before the owner's next device synchronization.
+    t.execute(
+        "DELETE FROM secure_room_device rd USING device_identity d
+               WHERE rd.room=$1 AND rd.device=d.id AND d.traveler_id=$2",
+        &[&room, &target],
+    )
+    .await?;
     if t.execute(
         "DELETE FROM secure_member WHERE room=$1 AND account=$2",
         &[&room, &target],
@@ -382,15 +425,39 @@ impl Actor<'_> {
             AND generation=$5 AND policy=$6 AND source=$7 AND challenge IS NOT NULL AND expires>clock_timestamp() FOR UPDATE",
             &[&room,&actor,&cap,&self.package,&self.generation,&self.policy,&self.source]).await?.ok_or(STALE)?;
         let challenge: Value = row.get(0);
+        if v.get("purpose")
+            .is_some_and(|p| p != &challenge["scope"]["purpose"])
+        {
+            return Err(DENIED);
+        }
         let proof: Consent = wire(&challenge)?;
         proof
             .verify(&self.identity, text(v, "signature")?, now() as i64)
             .map_err(|_| TRUST)?;
+        // The room row is locked until commit. Count the durable device
+        // grants before admitting the account or issuing a fresh ticket.
+        let enrollment = t
+            .query_one(
+                "SELECT count(*), coalesce(bool_or(device=$2),false)
+             FROM secure_room_device WHERE room=$1",
+                &[&room, &actor],
+            )
+            .await?;
+        let enroll = needs_enrollment(enrollment.get(0), enrollment.get(1))?;
         if !admitted {
             // Membership is prospective. A removed and re-invited member cannot
             // recover messages from a previous admission with a new ticket.
             t.execute("UPDATE secure_member SET admitted=true,since=(SELECT coalesce(max(n),0) FROM secure_message WHERE room=$1)
                 WHERE room=$1 AND account=$2",&[&room,&uid]).await?;
+        }
+        // A long-lived opt-in is specific to the device, not the account.
+        // Renewing the purpose grant must never reset its MLS joining epoch.
+        if enroll {
+            t.execute(
+                "INSERT INTO secure_room_device(room,device) VALUES($1,$2)",
+                &[&room, &actor],
+            )
+            .await?;
             t.execute(
                 "UPDATE secure_room SET revision=revision+1 WHERE id=$1",
                 &[&room],
@@ -409,140 +476,147 @@ impl Actor<'_> {
         .await?;
         Ok(json!({"ticket":ticket,"expires":expires}))
     }
-    async fn roster(&self, t: &Transaction<'_>, room: Uuid, rev: i64) -> Res<Group> {
-        let rows=t.query("SELECT d.id,d.signing,d.exchange,d.traveler_id,u.secure_revision FROM secure_member m
-            JOIN traveler u ON u.id=m.account AND u.enabled JOIN device_identity d ON d.traveler_id=m.account AND d.state='trusted'
-            WHERE m.room=$1 AND m.admitted ORDER BY d.id LIMIT 129 FOR SHARE OF d",&[&room]).await?;
-        if rows.is_empty() || rows.len() > 128 {
-            return Err(Fault(409, "ROSTER_LIMIT"));
+    async fn roster(
+        &self,
+        t: &Transaction<'_>,
+        room: Uuid,
+        revision: i64,
+        owner: Uuid,
+    ) -> Res<Roster> {
+        let rows = t
+            .query(
+                "SELECT d.id,d.signing,d.exchange,d.traveler_id
+             FROM secure_room_device rd
+             JOIN device_identity d ON d.id=rd.device AND d.state='trusted'
+             JOIN secure_member m ON m.room=rd.room AND m.account=d.traveler_id AND m.admitted
+             JOIN traveler u ON u.id=m.account AND u.enabled
+             JOIN app_member a ON a.account=m.account AND a.dream=$2
+             JOIN grants_v2 g ON g.traveler_id=m.account AND g.dream_id=$2 AND g.cap='open'
+             WHERE rd.room=$1 AND NOT EXISTS(SELECT FROM legal_restriction WHERE account=m.account)
+             ORDER BY d.id LIMIT $3 FOR SHARE OF d,rd,u,a,g",
+                &[&room, &self.app, &(MAX_ROOM_DEVICES + 1)],
+            )
+            .await?;
+        if rows.len() > MAX_ROOM_DEVICES as usize {
+            return Err(ROSTER_LIMIT);
+        }
+        let approved: HashMap<Uuid, Uuid> = rows
+            .iter()
+            .map(|row| (row.get("id"), row.get("traveler_id")))
+            .collect();
+        if approved.get(&self.device) != Some(&self.user) {
+            return Err(DENIED);
         }
         let devices: Vec<Device> = rows.iter().map(|row| public(self.instance, row)).collect();
-        if !devices.contains(&self.identity) {
-            return Err(TRUST);
+        // The reviewed set changes on admission and removal. MLS convergence
+        // alone must not change this set between review and transmission.
+        let hash = digest(&serde_json::to_vec(&(revision, &devices)).map_err(|_| BAD)?);
+        let context = json!({"app":self.app,"session":room,"epoch":self.generation.to_string(),"roster":hash});
+        let group = t
+            .query_opt(
+                "SELECT owner_id,dream_id,data_epoch FROM mls_group WHERE id=$1 FOR SHARE",
+                &[&room],
+            )
+            .await?;
+        let mut active = HashSet::new();
+        let mut stale = Vec::new();
+        let mut creator = None;
+        if let Some(row) = &group {
+            if row.get::<_, Uuid>(0) != owner
+                || row.get::<_, Uuid>(1) != self.app
+                || row.get::<_, i64>(2) != self.generation
+            {
+                return Err(DENIED);
+            }
+            for member in t.query(
+                "SELECT m.device_id,m.traveler_id,m.role,rd.joined_epoch IS NOT DISTINCT FROM m.joined_epoch
+                 FROM mls_group_member m LEFT JOIN secure_room_device rd
+                     ON rd.room=m.group_id AND rd.device=m.device_id
+                 WHERE m.group_id=$1 AND m.removed_epoch IS NULL ORDER BY m.device_id",
+                &[&room],
+            ).await? {
+                let device: Uuid = member.get(0);
+                let account: Uuid = member.get(1);
+                if !member.get::<_,bool>(3) || approved.get(&device)!=Some(&account) {
+                    stale.push(device);
+                    continue;
+                }
+                active.insert(device);
+                if account==owner && member.get::<_,&str>(2)=="owner" {
+                    creator = Some(device);
+                }
+            }
         }
-        // AB -> ABC -> AB must not resume AB's previous sender channel.
-        // Keep untouched rooms compatible until the first device change.
-        let revisions: Vec<i64> = rows.iter().map(|row| row.get("secure_revision")).collect();
-        let membership = if revisions.iter().all(|n| *n == 0) {
-            json!([rev, devices])
-        } else {
-            json!([rev, devices, revisions])
-        };
-        let roster = digest(&serde_json::to_vec(&membership).map_err(|_| BAD)?);
-        let ctx = json!({"app":self.app,"session":room,"epoch":self.generation.to_string(),"roster":roster});
-        let channel = channel_identifier(&ctx.to_string()).map_err(|_| BAD)?;
-        Ok(Group {
-            ctx,
+        Ok(Roster {
+            id: room,
+            context,
             devices,
-            channel,
-            roster,
+            approved,
+            active,
+            stale,
+            owner_account: owner,
+            creator_device: creator,
+            initialized: group.is_some(),
         })
     }
-    async fn prekey(&self, t: &Transaction<'_>, v: &Value) -> Res<Value> {
-        let key: PreKey = wire(&v["key"])?;
-        key.verify(&self.identity, now() as i64)
-            .map_err(|_| INTEGRITY)?;
-        let num = i64::from(key.pre_key_id);
-        let device = self.device;
-        t.execute(
-            "DELETE FROM secure_prekey WHERE device=$1 AND expires<=clock_timestamp()",
-            &[&device],
-        )
-        .await?;
-        if let Some(row) = t
-            .query_opt(
-                "SELECT payload FROM secure_prekey WHERE device=$1 AND number=$2",
-                &[&device, &num],
-            )
-            .await?
-        {
-            if row.get::<_, Value>(0) != v["key"] {
-                return Err(INTEGRITY);
-            }
-            return Ok(json!({"number":num}));
+
+    async fn list(
+        &self,
+        t: &Transaction<'_>,
+        roster: &Roster,
+        since: i64,
+        v: &Value,
+        media: bool,
+    ) -> Res<Value> {
+        let start = match v.get("after") {
+            Some(raw) => raw
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| *n >= 0)
+                .ok_or(BAD)?,
+            None => 0,
         }
-        if t.execute(
-            "UPDATE device_identity SET highest_prekey=$2 WHERE id=$1 AND highest_prekey<$2
-            AND (SELECT count(*) FROM secure_prekey WHERE device=$1)<128",
-            &[&device, &num],
-        )
-        .await?
-            != 1
-        {
-            return Err(Fault(409, "PREKEY_CONFLICT"));
-        }
-        t.execute(
-            "INSERT INTO secure_prekey VALUES ($1,$2,$3,($3::jsonb->>'expiresAt')::timestamptz)",
-            &[&device, &num, &v["key"]],
-        )
-        .await?;
-        Ok(json!({"number":num}))
-    }
-    async fn list(&self, t: &Transaction<'_>, room: Uuid, since: i64, v: &Value) -> Res<Value> {
-        let start = v["after"]
-            .as_str()
-            .unwrap_or("0")
-            .parse::<i64>()
-            .ok()
-            .filter(|n| *n >= 0)
-            .ok_or(BAD)?
-            .max(since);
-        let rows=t.query("SELECT m.n,m.context,m.ledger_key,m.message_id,m.retracted,m.packet_hash,d.id,d.traveler_id,
-               d.signing,d.exchange,d.state,e.payload FROM secure_message m JOIN device_identity d ON d.id=m.sender
-               LEFT JOIN secure_envelope e ON e.channel=m.channel AND e.sender=m.sender AND e.recipient=$3
-               JOIN secure_room r ON r.id=m.room
-               WHERE m.room=$1 AND m.n>$2 AND (m.retracted OR EXISTS(
-                SELECT 1 FROM live_record_size l WHERE l.traveler_id=d.traveler_id AND l.dream_id=r.dream AND l.k=m.ledger_key))
-               ORDER BY m.n LIMIT 20",&[&room,&start,&self.device]).await?;
-        let mut out = Vec::new();
+        .max(since);
+        // A pending device may see unavailable rows but no ciphertext, file
+        // identifiers or sender details. File reads use the same live view.
+        let rows=t.query(
+            "SELECT d.*, m.retracted, sender.state AS sender_state, f.file_id,
+                    EXISTS(SELECT FROM secure_live_reader r
+                         WHERE r.room=m.room AND r.n=m.n AND r.device=$3 AND r.account=$4) AS readable
+             FROM secure_message m
+             JOIN mls_delivery d ON d.seq=m.n AND d.id=m.message_id AND d.group_id=m.room
+                  AND d.sender_device=m.sender AND d.transport_group=m.room AND d.route='room'
+             JOIN device_identity sender ON sender.id=m.sender
+             LEFT JOIN secure_media f ON f.message=m.n AND f.room=m.room
+             WHERE m.room=$1 AND m.n>$2 AND (m.retracted OR EXISTS(
+                  SELECT FROM live_record_size l WHERE l.traveler_id=d.sender_id
+                       AND l.dream_id=$5 AND l.k=m.ledger_key))
+             ORDER BY m.n LIMIT 20",
+            &[&roster.id,&start,&self.device,&self.user,&self.app],
+        ).await?;
+        control::meter_records(t, self.user, self.app, rows.len().max(1) as i32).await?;
+        let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let n = row.get::<_, i64>("n").to_string();
-            let message: Uuid = row.get("message_id");
-            let user: Uuid = row.get("traveler_id");
-            let mut item = json!({"sequence":n,"message":message,"own":user==self.user});
+            let n = row.get::<_, i64>("seq").to_string();
+            let message: Uuid = row.get("id");
+            let own = row.get::<_, Uuid>("sender_id") == self.user;
+            let file: Option<Uuid> = row.get("file_id");
+            let mut item = json!({"sequence":n,"id":message,"message":message,"own":own,
+                "attachment":false,"context":roster.context});
             if row.get::<_, bool>("retracted") {
-                item["state"] = json!("RETRACTED")
-            } else if row.get::<_, &str>("state") != "trusted" {
-                item["state"] = json!("SENDER_REVOKED")
-            } else if row.get::<_, Uuid>("id") == self.device
-                || row.get::<_, Option<Value>>("payload").is_some()
-            {
-                let envelope = row
-                    .get::<_, Option<Value>>("payload")
-                    .unwrap_or(Value::Null);
-                let data = history::sealed(
-                    t,
-                    user,
-                    self.app,
-                    "read",
-                    row.get("ledger_key"),
-                    &Value::Null,
-                )
-                .await?;
-                let packet = &data["value"];
-                if digest(&serde_json::to_vec(packet).map_err(|_| INTEGRITY)?)
-                    != row.get::<_, String>("packet_hash")
-                {
-                    return Err(INTEGRITY);
-                }
-                let ctx: Value = row.get("context");
-                let source = public(self.instance, &row);
-                let channel = channel_identifier(&ctx.to_string()).map_err(|_| INTEGRITY)?;
-                let m: Message = wire(packet)?;
-                m.verify(&source, &channel).map_err(|_| INTEGRITY)?;
-                if source != self.identity {
-                    let grant: Envelope = wire(&envelope)?;
-                    grant
-                        .verify(&source, &self.identity, &channel, text(&ctx, "roster")?)
-                        .map_err(|_| INTEGRITY)?;
-                }
-                item["state"] = json!("SEALED");
-                item["envelope"] = envelope;
-                item["context"] = ctx;
-                item["sender"] = json!(source);
-                item["packet"] = packet.clone();
+                item["state"] = json!("RETRACTED");
+            } else if row.get::<_, &str>("sender_state") != "trusted" {
+                item["state"] = json!("SENDER_REVOKED");
+            } else if !row.get::<_, bool>("readable") || (file.is_some() && !media) {
+                item["state"] = json!("MISSING_KEY");
             } else {
-                item["state"] = json!("MISSING_KEY")
+                item["state"] = json!("SEALED");
+                let mut packet = mls::delivery_packet(&row);
+                if let Some(file) = file {
+                    item["attachment"] = json!(true);
+                    packet["fileId"] = json!(file);
+                }
+                item["delivery"] = packet;
             }
             out.push(item)
         }
@@ -550,8 +624,17 @@ impl Actor<'_> {
     }
     async fn retract(&self, t: &Transaction<'_>, room: Uuid, v: &Value) -> Res<Value> {
         let mid = id(v, "message")?;
-        let row=t.query_opt("UPDATE secure_message SET retracted=true WHERE room=$1 AND sender=$2 AND message_id=$3 AND NOT retracted
-            RETURNING ledger_key",&[&room,&self.device,&mid]).await?.ok_or(DENIED)?;
+        let row = t
+            .query_opt(
+                "UPDATE secure_message m SET retracted=true
+             WHERE room=$1 AND sender=$2 AND message_id=$3 AND NOT retracted
+               AND EXISTS (SELECT FROM secure_live_reader r
+                    WHERE r.n=m.n AND r.room=m.room AND r.device=$2 AND r.account=$4)
+             RETURNING ledger_key",
+                &[&room, &self.device, &mid, &self.user],
+            )
+            .await?
+            .ok_or(DENIED)?;
         history::sealed(t, self.user, self.app, "delete", row.get(0), &Value::Null).await?;
         t.execute("INSERT INTO journal(traveler_id,dream_id,k,request_id)
           SELECT a.traveler_id,a.dream_id,a.ledger_key,gen_random_uuid() FROM secure_message m JOIN secure_media f ON f.message=m.n JOIN visible_attachment a ON f.file_id=a.id
@@ -562,113 +645,468 @@ impl Actor<'_> {
     }
 }
 
-struct Group {
-    channel: String,
-    ctx: Value,
-    roster: String,
+struct Roster {
+    id: Uuid,
+    context: Value,
     devices: Vec<Device>,
+    approved: HashMap<Uuid, Uuid>,
+    active: HashSet<Uuid>,
+    stale: Vec<Uuid>,
+    owner_account: Uuid,
+    creator_device: Option<Uuid>,
+    initialized: bool,
 }
-impl Group {
-    async fn prepare(&self, t: &Transaction<'_>, sender: Uuid) -> Res<Value> {
-        let mut recipients = Vec::new();
-        for device in &self.devices {
-            let target: Uuid = device.device_id.parse().map_err(|_| BAD)?;
-            if target == sender {
-                continue;
-            }
-            if t.query_opt(
-                "SELECT 1 FROM secure_envelope WHERE channel=$1 AND sender=$2 AND recipient=$3",
-                &[&self.channel, &sender, &target],
-            )
-            .await?
-            .is_some()
-            {
-                continue;
-            }
-            // Only the transaction accepting the matching signed grant can spend this key.
-            let row=t.query_opt("SELECT payload FROM secure_prekey WHERE device=$1 AND expires>clock_timestamp() ORDER BY number LIMIT 1",
-                &[&target]).await?.ok_or(EMPTY)?;
-            recipients.push(json!({"device":device,"key":row.get::<_,Value>(0)}))
-        }
-        Ok(json!({"context":self.ctx,"recipients":recipients,"devices":self.devices}))
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    None,
+    Join(Uuid),
+    Remove(Uuid),
+}
+
+impl Roster {
+    // Creation is distinct from management. A second device belonging to the
+    // owner still processes its own Welcome, just like any other new member.
+    fn creator(&self, device: Uuid) -> bool {
+        self.manager(device) && (!self.initialized || self.creator_device == Some(device))
     }
+
+    fn manager(&self, device: Uuid) -> bool {
+        self.approved.get(&device) == Some(&self.owner_account)
+            && (!self.initialized || self.active.contains(&device))
+    }
+
+    fn manager_available(&self) -> bool {
+        !self.initialized || self.active.iter().any(|device| self.manager(*device))
+    }
+
+    fn authorize_control(
+        &self,
+        device: Uuid,
+        sending: bool,
+        cmd: &str,
+        body: &Value,
+    ) -> Res<Change> {
+        if !self.approved.contains_key(&device)
+            || body["deviceId"] != json!(device)
+            || body.get("groupId").is_some_and(|g| g != &json!(self.id))
+            || (matches!(
+                cmd,
+                "mlsCreateGroup" | "mlsSubmitCommit" | "mlsGroupStatus" | "mlsFetchCommits"
+            ) && body.get("groupId").is_none())
+        {
+            return Err(DENIED);
+        }
+        let joined = self.active.contains(&device);
+        let manager = self.manager(device) && sending;
+        match cmd {
+            "mlsPublishKeyPackages" | "mlsFetchWelcomes" => Ok(Change::None),
+            "mlsGroupStatus" | "mlsFetchCommits" | "mlsAckWelcome" => {
+                if !joined {
+                    return Err(EMPTY);
+                }
+                Ok(Change::None)
+            }
+            "mlsCreateGroup" if !self.initialized && self.creator(device) && sending => {
+                Ok(Change::Join(device))
+            }
+            "mlsClaimKeyPackage" if manager && joined => {
+                let target = id(body, "targetDevice")?;
+                if !self.stale.is_empty()
+                    || self.active.contains(&target)
+                    || !self.approved.contains_key(&target)
+                {
+                    return Err(DENIED);
+                }
+                Ok(Change::None)
+            }
+            "mlsSubmitCommit" if manager && joined => {
+                let adds = body["addedDevices"].as_array().ok_or(BAD)?;
+                let removes = body["removedDevices"].as_array().ok_or(BAD)?;
+                match (adds.as_slice(), removes.as_slice()) {
+                    ([entry], []) if self.stale.is_empty() => {
+                        let target = id(entry, "deviceId")?;
+                        if entry["historyMode"] != "after_join"
+                            || self.active.contains(&target)
+                            || self.approved.get(&target) != Some(&id(entry, "travelerId")?)
+                        {
+                            return Err(DENIED);
+                        }
+                        Ok(Change::Join(target))
+                    }
+                    ([], [target]) => self
+                        .stale
+                        .iter()
+                        .find(|id| target == &json!(id))
+                        .copied()
+                        .map(Change::Remove)
+                        .ok_or(DENIED),
+                    _ => Err(DENIED),
+                }
+            }
+            // No direct mailbox access, targeted history, administrative
+            // delegation, or arbitrary roster mutations in a managed room.
+            _ => Err(DENIED),
+        }
+    }
+
+    fn access<'a>(
+        &self,
+        actor: &'a Actor<'_>,
+        sending: bool,
+        accounts: &'a HashSet<Uuid>,
+    ) -> mls::MlsAccess<'a> {
+        mls::MlsAccess {
+            room: Some(self.id),
+            package: actor.package,
+            uid: actor.user,
+            app: actor.app,
+            device: actor.device,
+            open: true,
+            read: !sending,
+            send: sending,
+            authorized_members: accounts,
+        }
+    }
+
+    async fn control(
+        &self,
+        t: &Transaction<'_>,
+        a: &Actor<'_>,
+        layer: &Value,
+        v: &Value,
+        sending: bool,
+    ) -> Res<Value> {
+        let cmd = text(v, "command")?;
+        let body = &v["mls"];
+        let change = self.authorize_control(a.device, sending, cmd, body)?;
+        let accounts = self.approved.values().copied().collect();
+        let access = self.access(a, sending, &accounts);
+        let mut result = match mls::handle_rpc(t, layer, cmd, body, &access).await? {
+            mls::MlsRpcOutcome::Ok(value) => value,
+            mls::MlsRpcOutcome::EpochConflict(conflict) => return Ok(conflict),
+        };
+        match change {
+            Change::Join(target) => {
+                let epoch = result["epoch"].as_i64().ok_or(INTEGRITY)?;
+                if t.execute(
+                    "UPDATE secure_room_device SET joined_epoch=$3 WHERE room=$1 AND device=$2",
+                    &[&self.id, &target, &epoch],
+                )
+                .await?
+                    != 1
+                {
+                    return Err(CHANGED);
+                }
+            }
+            Change::Remove(target) => {
+                t.execute(
+                    "UPDATE secure_room_device SET joined_epoch=NULL WHERE room=$1 AND device=$2",
+                    &[&self.id, &target],
+                )
+                .await?;
+            }
+            Change::None => {}
+        }
+        if change != Change::None {
+            t.execute(
+                "UPDATE secure_room SET edits=edits+1 WHERE id=$1",
+                &[&self.id],
+            )
+            .await?;
+        }
+        if matches!(cmd, "mlsGroupStatus" | "mlsFetchCommits") {
+            result["revokedDeviceIds"] = json!(self.stale);
+        }
+        Ok(result)
+    }
+
+    fn ready_to_send(&self, device: Uuid, reviewed: &Value) -> Res<()> {
+        if !self.manager_available() {
+            return Err(NO_MANAGER);
+        }
+        if reviewed != &self.context["roster"] || !self.stale.is_empty() {
+            return Err(CHANGED);
+        }
+        if !self.active.contains(&device) || self.active.len() != self.approved.len() {
+            return Err(EMPTY);
+        }
+        Ok(())
+    }
+
     async fn post(
         &self,
         t: &Transaction<'_>,
         a: &Actor<'_>,
-        room: Uuid,
         v: &Value,
         stage: &mut files::FileStage,
         wake_users: &mut Vec<Uuid>,
     ) -> Res<Value> {
-        let sender = a.device;
-        if v["context"] != self.ctx {
-            return Err(CHANGED);
-        }
-        let packet = &v["packet"];
-        let m: Message = wire(packet)?;
-        m.verify(&a.identity, &self.channel)
-            .map_err(|_| INTEGRITY)?;
-        let mid = id(packet, "clientMsgId")?;
-        let step = i64::from(m.chain_step);
-        let hash = digest(&serde_json::to_vec(packet).map_err(|_| INTEGRITY)?);
-        if let Some(r)=t.query_opt("SELECT n,packet_hash,retracted FROM secure_message WHERE sender=$1 AND message_id=$2",&[&sender,&mid]).await?{
-            if r.get::<_,String>(1)!=hash||r.get::<_,bool>(2){return Err(Fault(409,"IDEMPOTENCY_CONFLICT"))}
-            return Ok(json!({"sequence":r.get::<_,i64>(0).to_string(),"duplicate":true}))
-        }
-        let last: i64 = t
-            .query_one(
-                "SELECT coalesce(max(step),-1) FROM secure_message WHERE channel=$1 AND sender=$2",
-                &[&self.channel, &sender],
-            )
-            .await?
-            .get(0);
-        if step <= last || step > last + 256 {
-            return Err(Fault(409, "INVALID_CHAIN_STEP"));
-        }
-        let grants = v["grants"]
-            .as_array()
-            .filter(|g| g.len() < self.devices.len())
-            .ok_or(BAD)?;
-        for record in grants {
-            let target = id(record, "recipientDeviceId")?;
-            let recipient = self
-                .devices
-                .iter()
-                .find(|d| d.device_id == target.to_string() && target != sender)
-                .ok_or(TRUST)?;
-            let grant: Envelope = wire(record)?;
-            grant
-                .verify(&a.identity, recipient, &self.channel, &self.roster)
-                .map_err(|_| INTEGRITY)?;
-            let num = i64::from(grant.prekey_id());
-            if t.execute("DELETE FROM secure_prekey WHERE device=$1 AND number=$2 AND expires>clock_timestamp()",&[&target,&num]).await?!=1{
-                return Err(Fault(409,"PREKEY_CONFLICT"))
-            }
-            t.execute("INSERT INTO secure_envelope(room,channel,sender,recipient,number,payload) VALUES ($1,$2,$3,$4,$5,$6)",
-                &[&room,&self.channel,&sender,&target,&num,&record]).await?;
-        }
-        let count: i64 = t
-            .query_one(
-                "SELECT count(*) FROM secure_envelope WHERE channel=$1 AND sender=$2",
-                &[&self.channel, &sender],
-            )
-            .await?
-            .get(0);
-        if count as usize + 1 != self.devices.len() {
-            return Err(EMPTY);
-        }
-        let ledger = format!("@sealed/{}", Uuid::new_v4());
-        history::sealed(t, a.user, a.app, "write", &ledger, packet).await?;
-        let n:i64=t.query_one("INSERT INTO secure_message(room,channel,context,sender,step,message_id,packet_hash,ledger_key)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING n",
-            &[&room,&self.channel,&self.ctx,&sender,&step,&mid,&hash,&ledger]).await?.get(0);
-        if let Some(file) = m.media_ids.first() {
-            a.file(room)
-                .commit(t, file.parse().map_err(|_| BAD)?, n, stage)
+        self.ready_to_send(a.device, &v["roster"])?;
+        let accounts = self.approved.values().copied().collect();
+        let access = self.access(a, true, &accounts);
+        let stored = mls::post_room(t, &access, &v["delivery"]).await?;
+        let n = stored.seq;
+        let mid = stored.id;
+        if !stored.inserted {
+            let live = t
+                .query_opt(
+                    "SELECT 1 FROM secure_live_reader r
+                 LEFT JOIN secure_media f ON f.message=r.n AND f.room=r.room
+                 WHERE r.room=$1 AND r.n=$2 AND r.device=$3 AND r.account=$4
+                     AND f.file_id IS NOT DISTINCT FROM $5",
+                    &[&self.id, &n, &a.device, &a.user, &stored.file],
+                )
                 .await?;
+            if live.is_none() {
+                return Err(Fault(409, "MLS_DELIVERY_CONFLICT"));
+            }
+            return Ok(stored.receipt);
         }
-        wake_users.extend(crate::push::secure(t,a.user,a.app,room,mid,Some(n),None).await?);
-        Ok(json!({"sequence":n.to_string(),"duplicate":false}))
+
+        // Delivery, ledger reference, staged media and notice commit together.
+        // Never duplicate the ciphertext in the journal or charge a retry.
+        let ledger = format!("@sealed/{mid}");
+        history::sealed(t, a.user, a.app, "write", &ledger, &json!({"delivery":mid})).await?;
+        t.execute(
+            "INSERT INTO secure_message(n,room,sender,message_id,ledger_key) VALUES($1,$2,$3,$4,$5)",
+            &[&n,&self.id,&a.device,&mid,&ledger],
+        ).await?;
+        if let Some(file) = stored.file {
+            a.file(self.id).commit(t, file, n, stage).await?;
+        }
+        wake_users
+            .extend(crate::push::secure(t, a.user, a.app, self.id, mid, Some(n), None).await?);
+        Ok(stored.receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roster(owner: Uuid, target: Uuid, account: Uuid) -> Roster {
+        let owner_account = Uuid::new_v4();
+        Roster {
+            id: Uuid::new_v4(),
+            context: json!({"roster":"reviewed"}),
+            devices: vec![],
+            approved: HashMap::from([(owner, owner_account), (target, account)]),
+            active: HashSet::from([owner]),
+            stale: vec![],
+            owner_account,
+            creator_device: Some(owner),
+            initialized: true,
+        }
+    }
+
+    #[test]
+    fn joined_owner_device_keeps_its_own_welcome_and_can_sync_the_verified_roster() {
+        let first = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let account = Uuid::new_v4();
+        let mut room = roster(first, peer, account);
+        let second = Uuid::new_v4();
+        room.approved.insert(second, room.owner_account);
+        let control = |room: &Roster, sending, cmd: &str, body: &Value| {
+            room.authorize_control(second, sending, cmd, body)
+        };
+        let welcome = json!({"deviceId":second});
+        let claim = json!({"deviceId":second, "targetDevice":peer});
+        assert!(room.creator(first));
+        assert!(!room.creator(second));
+        assert!(!room.manager(second));
+        assert!(control(&room, true, "mlsFetchWelcomes", &welcome).is_ok());
+        assert!(control(&room, true, "mlsClaimKeyPackage", &claim).is_err());
+
+        room.active.insert(second);
+        assert!(room.manager(second));
+        assert!(!room.creator(second));
+        assert!(control(&room, true, "mlsAckWelcome", &welcome).is_ok());
+        let remove = json!({"deviceId":second,"groupId":room.id,
+            "addedDevices":[],"removedDevices":[first]});
+        // A second owner device cannot remove a still-authorized creator.
+        assert!(control(&room, true, "mlsSubmitCommit", &remove).is_err());
+        room.active.remove(&first);
+        room.approved.remove(&first);
+        room.stale.push(first);
+        room.creator_device = None;
+        assert!(room.manager_available());
+        assert!(!room.manager(first));
+        assert!(control(&room, false, "mlsSubmitCommit", &remove).is_err());
+        assert_eq!(
+            control(&room, true, "mlsSubmitCommit", &remove).unwrap(),
+            Change::Remove(first)
+        );
+        assert!(room.ready_to_send(second, &json!("reviewed")).is_err());
+        room.stale.clear();
+        assert!(control(&room, true, "mlsClaimKeyPackage", &claim).is_ok());
+        let add = json!({"deviceId":second,"groupId":room.id,
+             "addedDevices":[{"deviceId":peer,"travelerId":account,"historyMode":"after_join"}],
+             "removedDevices":[]});
+        assert_eq!(
+            control(&room, true, "mlsSubmitCommit", &add).unwrap(),
+            Change::Join(peer)
+        );
+        room.active.insert(peer);
+        assert!(room.ready_to_send(second, &json!("reviewed")).is_ok());
+        assert!(!room.manager(peer));
+    }
+
+    #[test]
+    fn no_joined_owner_prevents_new_delivery_and_never_promotes_a_pending_device() {
+        let creator = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let mut room = roster(creator, peer, Uuid::new_v4());
+        room.initialized = false;
+        room.creator_device = None;
+        room.active.clear();
+        assert!(room.creator(creator));
+        assert!(room.manager_available());
+        assert!(!room.manager(peer));
+        room.initialized = true;
+        room.active.insert(peer);
+        room.stale.push(creator);
+        // The owner device still appears in the business roster, but has no
+        // current matching MLS enrollment. Account ownership cannot replace it.
+        assert!(!room.creator(creator));
+        assert!(!room.manager(creator));
+        assert!(!room.manager_available());
+        for device in [peer, creator] {
+            let body = json!({"groupId":room.id,"deviceId":device});
+            assert!(
+                room.authorize_control(device, true, "mlsCreateGroup", &body)
+                    .is_err()
+            );
+            assert!(
+                room.authorize_control(device, true, "mlsSubmitCommit", &body)
+                    .is_err()
+            );
+            assert!(matches!(
+                room.ready_to_send(device, &json!("reviewed")),
+                Err(Fault(409, "ROOM_MANAGER_UNAVAILABLE"))
+            ));
+        }
+        let status = json!({"groupId":room.id,"deviceId":peer});
+        assert!(
+            room.authorize_control(peer, false, "mlsGroupStatus", &status)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn room_limit_applies_to_new_devices_but_never_to_renewals() {
+        assert!(needs_enrollment(MAX_ROOM_DEVICES - 1, false).unwrap());
+        assert!(!needs_enrollment(MAX_ROOM_DEVICES - 1, true).unwrap());
+        assert!(!needs_enrollment(MAX_ROOM_DEVICES, true).unwrap());
+        assert!(matches!(
+            needs_enrollment(MAX_ROOM_DEVICES, false),
+            Err(Fault(409, "ROSTER_LIMIT"))
+        ));
+    }
+
+    #[test]
+    fn room_owner_can_only_enroll_the_accepted_device_after_join() {
+        let owner = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let account = Uuid::new_v4();
+        let mut room = roster(owner, target, account);
+        let mut claim = json!({"deviceId":owner,"targetDevice":target});
+        assert!(
+            room.authorize_control(owner, true, "mlsClaimKeyPackage", &claim)
+                .is_ok()
+        );
+        claim["targetDevice"] = json!(Uuid::new_v4());
+        assert!(
+            room.authorize_control(owner, true, "mlsClaimKeyPackage", &claim)
+                .is_err()
+        );
+        let add = json!({"groupId":room.id,"deviceId":owner,
+            "addedDevices":[{"travelerId":account,"deviceId":target,"historyMode":"after_join"}],
+            "removedDevices":[]});
+        let submit = |room: &Roster, body: &Value| {
+            room.authorize_control(owner, true, "mlsSubmitCommit", body)
+        };
+        assert_eq!(submit(&room, &add).unwrap(), Change::Join(target));
+        assert!(
+            room.authorize_control(owner, false, "mlsSubmitCommit", &add)
+                .is_err()
+        );
+        for (field, value) in [
+            ("travelerId", json!(Uuid::new_v4())),
+            ("deviceId", json!(Uuid::new_v4())),
+            ("historyMode", json!("current_snapshot")),
+            ("historyMode", json!("approved_history")),
+        ] {
+            let mut changed = add.clone();
+            changed["addedDevices"][0][field] = value;
+            assert!(submit(&room, &changed).is_err());
+        }
+        for field in ["deviceId", "groupId"] {
+            let mut changed = add.clone();
+            changed[field] = json!(Uuid::new_v4());
+            assert!(submit(&room, &changed).is_err());
+        }
+        room.owner_account = Uuid::new_v4();
+        assert!(submit(&room, &add).is_err());
+    }
+
+    #[test]
+    fn removed_device_must_exit_before_rejoining_even_with_a_new_opt_in() {
+        let owner = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let mut room = roster(owner, target, Uuid::new_v4());
+        room.stale.push(target);
+        let remove = json!({"groupId":room.id,"deviceId":owner,
+            "addedDevices":[],"removedDevices":[target]});
+        assert_eq!(
+            room.authorize_control(owner, true, "mlsSubmitCommit", &remove)
+                .unwrap(),
+            Change::Remove(target)
+        );
+        assert!(room.ready_to_send(owner, &json!("reviewed")).is_err());
+        room.stale.clear();
+        assert!(
+            room.authorize_control(owner, true, "mlsSubmitCommit", &remove)
+                .is_err()
+        );
+        assert!(room.ready_to_send(owner, &json!("reviewed")).is_err());
+        room.active.insert(target);
+        assert!(room.ready_to_send(target, &json!("reviewed")).is_ok());
+        assert!(room.ready_to_send(owner, &json!("outdated")).is_err());
+    }
+
+    #[test]
+    fn pending_device_can_publish_and_receive_its_welcome_but_cannot_manage_or_read_mail() {
+        let owner = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let mut room = roster(owner, target, Uuid::new_v4());
+        assert!(!room.manager(target));
+        let args = json!({"deviceId":target,"groupId":room.id});
+        for cmd in ["mlsPublishKeyPackages", "mlsFetchWelcomes"] {
+            assert!(room.authorize_control(target, false, cmd, &args).is_ok());
+        }
+        for cmd in [
+            "mlsGroupStatus",
+            "mlsFetchCommits",
+            "mlsAckWelcome",
+            "mlsCreateGroup",
+            "mlsClaimKeyPackage",
+            "mlsSubmitCommit",
+            "mlsPrepareHistory",
+            "mlsPostMessage",
+            "mlsFetchMessages",
+        ] {
+            assert!(room.authorize_control(target, true, cmd, &args).is_err());
+        }
+        room.active.insert(target);
+        assert!(
+            room.authorize_control(target, false, "mlsGroupStatus", &args)
+                .is_ok()
+        );
+        assert!(
+            room.authorize_control(target, false, "mlsFetchMessages", &args)
+                .is_err()
+        );
     }
 }

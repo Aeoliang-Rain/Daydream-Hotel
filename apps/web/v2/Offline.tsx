@@ -37,6 +37,13 @@ export function OfflineDownload({
     };
   }, [run, dream, busy]);
   if (!status) return null;
+  if (status.reason === "SHELL_UNAVAILABLE")
+    return (
+      <div className="stack">
+        <h3>离线使用</h3>
+        <p>浏览器未能保存启动文件。请允许本站使用本地存储和服务工作线程，联网刷新后再试。</p>
+      </div>
+    );
   if (status.reason === "CACHE_DISABLED")
     return (
       <div className="stack">

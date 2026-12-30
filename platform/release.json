@@ -3,12 +3,8 @@
   "previewVersion": "0.3.1-preview",
   "sdkVersion": "0.5.1",
   "protocolVersion": 5,
-  "defaultProtocols": [5, 4],
+  "defaultProtocols": [5],
   "formats": {
-    "daydream.library": {
-      "manifestVersion": 1,
-      "protocols": [4, 3, 2, 1]
-    },
     "daydream.dream": {
       "manifestVersion": 1,
       "protocols": [5]

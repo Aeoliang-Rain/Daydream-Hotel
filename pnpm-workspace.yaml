@@ -1,8 +1,7 @@
 packages:
-  - "apps/*"
-  - "packages/*"
+  - "apps/web"
+  - "platform/sdk"
 
 allowBuilds:
   "@biomejs/biome": true
   esbuild: true
-  sharp: true

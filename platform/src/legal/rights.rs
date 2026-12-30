@@ -13,9 +13,7 @@ const CLOSE_STATEMENTS: &[&str] = &[
     "DELETE FROM net_endpoint WHERE layer='traveler' AND actor=$1",
     "UPDATE connector_key SET sealed=NULL WHERE payer='traveler' AND account=$1 AND sealed IS NOT NULL",
     "DELETE FROM sdk_membership WHERE person=$1 OR person IN (SELECT member FROM app_member WHERE account=$1)",
-    "UPDATE managed_item SET grant_version=grant_version+1,readers='{}',writers='{}' WHERE owner=$1",
-    "UPDATE managed_item i SET grant_version=i.grant_version+1,readers=array_remove(i.readers,m.member),writers=array_remove(i.writers,m.member)
-       FROM app_member m WHERE m.account=$1 AND m.dream=i.dream AND m.member=ANY(i.readers)",
+    "DELETE FROM managed_subscription WHERE actor=$1",
     "UPDATE managed_file_permission p SET revision=p.revision+1,independent='{}',ceiling='{}',linked=NULL
        FROM attachment a WHERE p.file_id=a.id AND a.traveler_id=$1",
     "UPDATE managed_file_permission p SET revision=p.revision+1,independent=array_remove(p.independent,m.member),ceiling=array_remove(p.ceiling,m.member)
@@ -25,8 +23,7 @@ const CLOSE_STATEMENTS: &[&str] = &[
        AND (e.owner=$1 OR r.recipient IN (SELECT id FROM device_identity WHERE traveler_id=$1))",
     "DELETE FROM encrypted_recipient WHERE actor=$1 OR owner=$1",
     "DELETE FROM secure_consent WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
-    "DELETE FROM secure_prekey WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
-    "DELETE FROM secure_envelope e USING device_identity d WHERE d.traveler_id=$1 AND (d.id=e.sender OR d.id=e.recipient)",
+    "DELETE FROM secure_room_device WHERE device IN (SELECT id FROM device_identity WHERE traveler_id=$1)",
     "UPDATE secure_message m SET retracted=true FROM device_identity d WHERE d.id=m.sender AND d.traveler_id=$1 AND NOT m.retracted",
     "UPDATE secure_room SET revision=revision+1,edits=edits+1 WHERE id IN(SELECT room FROM secure_member WHERE account=$1 AND admitted)",
     "UPDATE secure_member SET admitted=false WHERE account=$1 AND admitted",

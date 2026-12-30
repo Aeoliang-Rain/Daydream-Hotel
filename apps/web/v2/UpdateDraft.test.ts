@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { restartWithDraft } from "./UpdateDraft";
+import type { Listing } from "../../../platform/sdk/src/client";
+import { confirmTerms, restartWithDraft } from "./UpdateDraft";
 
 function setup() {
   const host = {
@@ -51,4 +52,27 @@ it("keeps local input when the bounded receive fails", async () => {
   h.input.mockReturnValue("手写便签");
   await h.open(Promise.reject(Error("EXECUTION_TIMEOUT")));
   expect(h.renew).toHaveBeenCalledExactlyOnceWith("手写便签");
+});
+
+it("requires an explicit acceptance scoped to this hotel, UUID and exact package", async () => {
+  const entry = { id: "trip", digest: "a".repeat(64), version: "1.0.0" } as Listing;
+  const snapshot = { scope: [entry.id, entry.digest].join("@"), instance: "first" };
+  const read = vi.fn().mockResolvedValue({ snapshot, state: { accepted: true } });
+  expect(await confirmTerms(entry, read, "first")).toBe(true);
+  expect(read).toHaveBeenCalledExactlyOnceWith("legalRead", {
+    dream: entry.id,
+    digest: entry.digest,
+  });
+  await expect(confirmTerms(entry, read, "another")).rejects.toThrow("DREAM_TERMS_REQUIRED");
+  await expect(confirmTerms({ ...entry, digest: "b".repeat(64) }, read, "first")).rejects.toThrow(
+    "DREAM_TERMS_REQUIRED",
+  );
+  await expect(confirmTerms({ ...entry, id: "copy" }, read, "first")).rejects.toThrow(
+    "DREAM_TERMS_REQUIRED",
+  );
+  read.mockResolvedValueOnce({ snapshot, state: { accepted: "yes" } });
+  await expect(confirmTerms(entry, read, "first")).rejects.toThrow("DREAM_TERMS_REQUIRED");
+  read.mockResolvedValueOnce({ snapshot, state: { accepted: false } });
+  expect(await confirmTerms(entry, read, "first")).toBe(false);
+  expect(read.mock.calls.every(([command]) => command === "legalRead")).toBe(true);
 });

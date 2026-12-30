@@ -52,27 +52,32 @@ fn operate(j: &Value) -> WinResult<Value> {
         return Ok(json!({"instant":status,"scheduled":status}));
     }
     let group = text("owner");
-    let tag = text("app");
-    let id = text("id");
+    // One tag per notification lets an individual cancellation remove
+    // its own history item without affecting a different category or mode.
+    let tag = text("id");
+    let id = tag.clone();
     if matches!(op, "listScheduled" | "cancel" | "clear") {
         let pending = notifier.GetScheduledToastNotifications()?;
         let mut list = vec![];
+        let all = op == "clear" && j["app"].is_null() && j["basis"].is_null();
+        let Some(ids) = j["ids"].as_array() else { return Ok(Value::Null); };
         for item in pending {
-            if item.Group()? != group || (!tag.is_empty() && item.Tag()? != tag) {
-                continue;
-            }
+            if item.Group()? != group { continue; }
             let current = item.Id()?;
+            if !all && !ids.iter().any(|id| id == &current.to_string()) { continue; }
             if op == "listScheduled" {
                 list.push(json!({"id":current.to_string(),"at":item.DeliveryTime()?.UniversalTime/10_000_000-WINDOWS_EPOCH}))
             } else if op == "clear" || id == current {
                 notifier.RemoveFromSchedule(&item)?
             }
         }
-        if op == "clear" {
-            if tag.is_empty() {
+        if matches!(op, "clear" | "cancel") {
+            if all {
                 Manager::History()?.RemoveGroupWithId(&group, &app_id)?
             } else {
-                Manager::History()?.RemoveGroupedTagWithId(&tag, &group, &app_id)?
+                for current in ids.iter().filter_map(Value::as_str) {
+                    Manager::History()?.RemoveGroupedTagWithId(&HSTRING::from(current), &group, &app_id)?;
+                }
             }
         }
         return Ok(json!({"items":list}));
@@ -150,9 +155,10 @@ mod tests {
         let mut job = json!({"op":"scheduled","owner":owner,"app":app,"id":id,"at":at,"origin":"ffffff · 123456 · abcdef","target":target("qa",activation::token())});
         let result = apply(&job);
         job["op"] = json!("listScheduled");
+        job["ids"] = json!([id]);
         let items = apply(&job);
         let other = apply(
-            &json!({"op":"listScheduled","app":app,"owner":compact(&Uuid::new_v4().to_string())}),
+            &json!({"op":"listScheduled","app":app,"ids":[id],"owner":compact(&Uuid::new_v4().to_string())}),
         );
         job["op"] = json!("cancel");
         apply(&job).unwrap();

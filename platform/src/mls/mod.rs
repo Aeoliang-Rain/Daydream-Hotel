@@ -21,6 +21,10 @@ use serde_json::{Value, json};
 use tokio_postgres::Transaction;
 use uuid::Uuid;
 
+mod delivery;
+
+pub(crate) use delivery::{envelope as delivery_packet, post_room};
+
 pub const SCHEMA: &str = include_str!("schema.sql");
 
 use std::collections::HashSet;
@@ -33,6 +37,10 @@ const MAX_ACTIVE_MEMBERS_PER_GROUP: i64 = 256;
 const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) struct MlsAccess<'a> {
+    /// Set only by the room dispatcher after checking the device's live consent.
+    /// The ordinary SDK path never takes this value from a request.
+    pub room: Option<Uuid>,
+    pub package: &'a str,
     pub uid: Uuid,
     pub app: Uuid,
     pub device: Uuid,
@@ -40,6 +48,28 @@ pub(crate) struct MlsAccess<'a> {
     pub read: bool,
     pub send: bool,
     pub authorized_members: &'a HashSet<Uuid>,
+}
+
+impl MlsAccess<'_> {
+    // Only the room dispatcher can authorize an enrolled owner device to
+    // reconcile its reviewed roster. An explicit group uses its MLS roles.
+    fn can_manage_members(&self, role: &str, room_owner: Option<Uuid>) -> Res<bool> {
+        if self.room.is_none() {
+            return Ok(matches!(role, "owner" | "admin"));
+        }
+        if !self.send || room_owner != Some(self.uid) {
+            return Err(DENIED_MLS);
+        }
+        Ok(true)
+    }
+
+    fn owner_history_mode(&self) -> &'static str {
+        if self.room.is_some() {
+            "after_join"
+        } else {
+            "approved_history"
+        }
+    }
 }
 
 struct Wire<'a> {
@@ -256,6 +286,16 @@ pub(crate) fn validate_commit_message(
     group_id: Uuid,
     expected_epoch: i64,
 ) -> Res<()> {
+    validate_private_message(bytes, group_id, expected_epoch, 3, None)
+}
+
+fn validate_private_message(
+    bytes: &[u8],
+    group_id: Uuid,
+    expected_epoch: i64,
+    content_type: u8,
+    expected_aad: Option<&[u8]>,
+) -> Res<()> {
     let expected_u64 = u64::try_from(expected_epoch).map_err(|_| BAD_MLS)?;
     let mut w = Wire::new(bytes);
     if w.u16()? != 1 || w.u16()? != 2 {
@@ -269,12 +309,11 @@ pub(crate) fn validate_commit_message(
     if w.u64()? != expected_u64 {
         return Err(BAD_MLS);
     }
-    // ContentType::commit == 3
-    if w.u8()? != 3 {
+    if w.u8()? != content_type {
         return Err(BAD_MLS);
     }
     let aad = w.vec()?;
-    if aad.len() > 65536 {
+    if aad.len() > 65536 || expected_aad.is_some_and(|expected| aad != expected) {
         return Err(BAD_MLS);
     }
     let sender_data = w.vec()?;
@@ -408,6 +447,15 @@ async fn active_member(
     Ok((row.get(0), row.get(1)))
 }
 
+/// The caller carries either a verified managed-room scope or explicit-group
+/// authority. A route name alone is never used to distinguish the two.
+fn check_group_scope(room: Option<Uuid>, group: Uuid, managed: bool) -> Res<()> {
+    if room != managed.then_some(group) {
+        return Err(DENIED_MLS);
+    }
+    Ok(())
+}
+
 async fn lock_group(
     t: &Transaction<'_>,
     group: Uuid,
@@ -417,13 +465,15 @@ async fn lock_group(
     let (_, hotel_epoch) = current_instance(t).await?;
 
     let sql = if exclusive {
-        "SELECT epoch, data_epoch, tree_hash
-         FROM mls_group
+        "SELECT epoch, data_epoch, tree_hash,
+                EXISTS (SELECT FROM secure_room r WHERE r.id=g.id) AS managed
+         FROM mls_group g
          WHERE id=$1 AND dream_id=$2 AND ciphersuite=1
          FOR UPDATE"
     } else {
-        "SELECT epoch, data_epoch, tree_hash
-         FROM mls_group
+        "SELECT epoch, data_epoch, tree_hash,
+                EXISTS (SELECT FROM secure_room r WHERE r.id=g.id) AS managed
+         FROM mls_group g
          WHERE id=$1 AND dream_id=$2 AND ciphersuite=1"
     };
 
@@ -431,6 +481,10 @@ async fn lock_group(
         .query_opt(sql, &[&group, &access.app])
         .await?
         .ok_or(DENIED_MLS)?;
+
+    // This check also covers an explicit attempt to use a managed group
+    // as the transport for a historical delivery from a different group.
+    check_group_scope(access.room, group, row.get("managed"))?;
 
     let current: i64 = row.get(0);
     let data_epoch: i64 = row.get(1);
@@ -443,6 +497,12 @@ async fn lock_group(
     valid_epoch(current)?;
 
     let (joined, role) = active_member(t, group, access, exclusive).await?;
+    if access.room.is_some() && t.query_opt(
+        "SELECT 1 FROM secure_room_device WHERE room=$1 AND device=$2 AND joined_epoch=$3",
+        &[&group, &access.device, &joined],
+    ).await?.is_none() {
+        return Err(DENIED_MLS);
+    }
 
     Ok((current, joined, role, tree_hash))
 }
@@ -663,7 +723,7 @@ pub(crate) async fn claim_key_package(
                   AND kp.ciphersuite=1
                   AND kp.consumed_at IS NULL
                   AND kp.expires_at > clock_timestamp()
-                ORDER BY (kp.dream_id IS NULL), kp.created_at, kp.id
+                ORDER BY kp.created_at, kp.id
                 LIMIT 1
                 FOR UPDATE OF kp SKIP LOCKED
              )
@@ -697,15 +757,22 @@ pub(crate) async fn claim_key_package(
     }))
 }
 
-/// Registers a new MLS group created by `owner_device` at epoch 0.
-pub async fn create_group(
+/// Register the authenticated creator at epoch zero under the checked group scope.
+async fn create_group(
     t: &Transaction<'_>,
-    dream_id: Uuid,
-    owner_id: Uuid,
-    owner_device: Uuid,
+    access: &MlsAccess<'_>,
     group_id: Uuid,
     tree_hash: &str,
 ) -> Res<Value> {
+    let managed = t
+        .query_opt("SELECT 1 FROM secure_room WHERE id=$1", &[&group_id])
+        .await?
+        .is_some();
+    check_group_scope(access.room, group_id, managed)?;
+    let dream_id = access.app;
+    let owner_id = access.uid;
+    let owner_device = access.device;
+    let owner_history = access.owner_history_mode();
     if !valid_tree_hash(tree_hash) {
         return Err(BAD_MLS);
     }
@@ -752,8 +819,8 @@ pub async fn create_group(
     }
     t.execute(
         "INSERT INTO mls_group_member(group_id,traveler_id,device_id,role,history_mode,joined_epoch)
-         VALUES($1,$2,$3,'owner','approved_history',0)",
-        &[&group_id, &owner_id, &owner_device],
+         VALUES($1,$2,$3,'owner',$4,0)",
+        &[&group_id, &owner_id, &owner_device, &owner_history],
     )
     .await?;
     Ok(json!({
@@ -842,7 +909,7 @@ pub(crate) async fn submit_commit(
         lock_group(t, group_id, access, true).await?;
 
     if current_epoch != expected_epoch {
-        if !access.read {
+        if !access.read && !(access.room.is_some() && access.send) {
             return Err(DENIED_MLS);
         }
 
@@ -860,9 +927,28 @@ pub(crate) async fn submit_commit(
         });
     }
 
-    let is_privileged = matches!(actor_role.as_str(), "owner" | "admin");
-    for &(uid, _, _) in added_devices {
-        if uid != access.uid && !is_privileged {
+    // lock_group already verified active membership, device trust and the
+    // matching enrollment epoch. Recheck the room owner under that lock.
+    let room_owner = if access.room.is_some() {
+        t.query_opt(
+            "SELECT r.owner FROM secure_room r JOIN mls_group g
+               ON g.id=r.id AND g.owner_id=r.owner AND g.dream_id=r.dream
+                  AND g.data_epoch=r.data_epoch
+             WHERE r.id=$1 AND r.dream=$2",
+            &[&group_id, &access.app],
+        )
+        .await?
+        .map(|row| row.get(0))
+    } else {
+        None
+    };
+    let is_privileged = access.can_manage_members(&actor_role, room_owner)?;
+    for &(uid, _, history) in added_devices {
+        if access.room.is_some() && history != "after_join" {
+            return Err(DENIED_MLS);
+        }
+        // Linking one's own second device never confers historical access.
+        if !is_privileged && (uid != access.uid || history != "after_join") {
             return Err(DENIED_MLS);
         }
     }
@@ -967,16 +1053,21 @@ pub(crate) async fn submit_commit(
             .execute(
                 "INSERT INTO mls_group_member(
                     group_id,traveler_id,device_id,role,history_mode,
-                    joined_epoch,removed_epoch
-                 ) VALUES($1,$2,$3,'member',$4,$5,NULL)
+                    joined_epoch,removed_epoch,history_package,join_kind
+                 ) VALUES($1,$2,$3,'member',$4,$5,NULL,$6,
+                     CASE WHEN EXISTS(SELECT 1 FROM mls_group_member
+                        WHERE group_id=$1 AND traveler_id=$2 AND removed_epoch IS NULL)
+                     THEN 'device' ELSE 'member' END)
                  ON CONFLICT(group_id,device_id) DO UPDATE
                  SET role='member',
                      history_mode=excluded.history_mode,
+                     history_package=excluded.history_package,
+                     join_kind=excluded.join_kind,
                      joined_epoch=excluded.joined_epoch,
                      removed_epoch=NULL
                  WHERE mls_group_member.removed_epoch IS NOT NULL
                    AND mls_group_member.traveler_id=excluded.traveler_id",
-                &[&group_id, &uid, &device, &history_mode, &next_epoch],
+                &[&group_id, &uid, &device, &history_mode, &next_epoch, &access.package],
             )
             .await?;
 
@@ -1136,11 +1227,15 @@ pub(crate) async fn fetch_welcomes(
                AND g.ciphersuite=1
                AND m.removed_epoch IS NULL
                AND m.joined_epoch=w.epoch
+               AND (($5::uuid IS NULL AND NOT EXISTS (SELECT FROM secure_room r WHERE r.id=w.group_id))
+                    OR (w.group_id=$5 AND EXISTS (
+                        SELECT FROM secure_room_device rd WHERE rd.room=w.group_id
+                          AND rd.device=w.recipient_device AND rd.joined_epoch=m.joined_epoch)))
                AND w.consumed_at IS NULL
                AND d.state='trusted'
              ORDER BY w.created_at,w.id
              LIMIT 65",
-            &[&access.device, &access.uid, &access.app, &data_epoch],
+            &[&access.device, &access.uid, &access.app, &data_epoch, &access.room],
         )
         .await?;
 
@@ -1342,6 +1437,9 @@ pub(crate) fn is_mls_command(cmd: &str) -> bool {
             | "mlsFetchWelcomes"
             | "mlsAckWelcome"
             | "mlsGroupStatus"
+            | "mlsPostMessage"
+            | "mlsPrepareHistory"
+            | "mlsFetchMessages"
     )
 }
 
@@ -1400,6 +1498,12 @@ fn authorize_rpc(
     }
     let permits = |name: &str| flags.iter().any(|f| f.as_str() == Some(name));
     let allowed = match cmd {
+        // Room content is only accessible through the separately authorized
+        // send/list operations. A send ticket may sync control state only.
+        "mlsPostMessage" | "mlsPrepareHistory" | "mlsFetchMessages" if access.room.is_some() => false,
+        "mlsFetchCommits" | "mlsFetchWelcomes" | "mlsAckWelcome" if access.room.is_some() => {
+            (access.read && permits("read")) || (access.send && permits("send"))
+        }
         "mlsPublishKeyPackages" => {
             (access.read || access.send) && (permits("read") || permits("send"))
         }
@@ -1416,7 +1520,11 @@ fn authorize_rpc(
                     .is_some_and(|a| !a.is_empty());
             access.send && permits("send") && (!changes_members || permits("members"))
         }
-        "mlsFetchCommits" | "mlsFetchWelcomes" | "mlsAckWelcome" => {
+        "mlsPrepareHistory" | "mlsPostMessage" if cmd == "mlsPrepareHistory" || body.get("sourceId").is_some() => {
+            access.read && access.send && permits("members") && permits("send") && permits("read")
+        }
+        "mlsPostMessage" => access.send && permits("send"),
+        "mlsFetchMessages" | "mlsFetchCommits" | "mlsFetchWelcomes" | "mlsAckWelcome" => {
             access.read && permits("read")
         }
         "mlsGroupStatus" => {
@@ -1431,7 +1539,7 @@ fn authorize_rpc(
 }
 
 pub(crate) async fn handle_rpc(
-    t: &Transaction<'_>,
+    t: &deadpool_postgres::Transaction<'_>,
     layer: &Value,
     cmd: &str,
     body: &Value,
@@ -1460,6 +1568,9 @@ pub(crate) async fn handle_rpc(
     trusted_device(t, access.uid, access.device).await?;
 
     let output = match cmd {
+        "mlsPostMessage" => delivery::post(t, access, body).await?.receipt,
+        "mlsPrepareHistory" => delivery::prepare_history(t, access, body).await?,
+        "mlsFetchMessages" => delivery::fetch(t, access, body).await?,
         "mlsPublishKeyPackages" => {
             let packages = rpc_list(body, "packagesB64", 32)?;
 
@@ -1494,17 +1605,13 @@ pub(crate) async fn handle_rpc(
             claim_key_package(t, access, rpc_uuid(body, "targetDevice")?).await?
         }
 
-        "mlsCreateGroup" => {
-            create_group(
-                t,
-                access.app,
-                access.uid,
-                access.device,
-                rpc_uuid(body, "groupId")?,
-                rpc_text(body, "treeHash")?,
-            )
-            .await?
-        }
+        "mlsCreateGroup" => create_group(
+            t,
+            access,
+            rpc_uuid(body, "groupId")?,
+            rpc_text(body, "treeHash")?,
+        )
+        .await?,
 
         "mlsSubmitCommit" => {
             let added = rpc_list(body, "addedDevices", 1)?
@@ -1613,6 +1720,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_room_group_authority_is_disjoint_from_explicit_groups() {
+        let room = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert!(check_group_scope(None, other, false).is_ok());
+        assert!(check_group_scope(Some(room), room, true).is_ok());
+        assert!(check_group_scope(None, room, true).is_err());
+        assert!(check_group_scope(Some(room), room, false).is_err());
+        assert!(check_group_scope(Some(room), other, true).is_err());
+        assert!(check_group_scope(Some(room), other, false).is_err());
+    }
+
+    #[test]
+    fn managed_ownership_does_not_elevate_an_explicit_group_member() {
+        let uid = Uuid::new_v4();
+        let members = HashSet::from([uid]);
+        let mut access = MlsAccess {
+            room: Some(Uuid::new_v4()),
+            package: "current-edition",
+            uid,
+            app: Uuid::new_v4(),
+            device: Uuid::new_v4(),
+            open: true,
+            read: false,
+            send: true,
+            authorized_members: &members,
+        };
+        assert!(access.can_manage_members("member", Some(uid)).unwrap());
+        assert!(access.can_manage_members("member", None).is_err());
+        assert!(access.can_manage_members("owner", Some(Uuid::new_v4())).is_err());
+        access.send = false;
+        assert!(access.can_manage_members("member", Some(uid)).is_err());
+        access.send = true;
+        access.room = None;
+        assert!(!access.can_manage_members("member", Some(uid)).unwrap());
+        assert!(access.can_manage_members("owner", None).unwrap());
+        assert!(access.can_manage_members("admin", None).unwrap());
+    }
+
+    #[test]
+    fn managed_control_allows_sync_but_never_mailbox_or_history_rpc() {
+        let uid = Uuid::new_v4();
+        let members = HashSet::from([uid]);
+        let mut access = MlsAccess {
+            room: Some(Uuid::new_v4()),
+            package: "current-edition",
+            uid,
+            app: Uuid::new_v4(),
+            device: Uuid::new_v4(),
+            open: true,
+            read: false,
+            send: true,
+            authorized_members: &members,
+        };
+        assert_eq!(access.owner_history_mode(), "after_join");
+        let layer = json!({"role":"local","secure":["send","read","members"]});
+        let body = json!({});
+        for cmd in ["mlsFetchCommits", "mlsFetchWelcomes", "mlsAckWelcome", "mlsGroupStatus"] {
+            assert!(authorize_rpc(&layer, cmd, &body, &access).is_ok());
+        }
+        access.read = true;
+        for cmd in ["mlsPostMessage", "mlsFetchMessages", "mlsPrepareHistory"] {
+            assert!(authorize_rpc(&layer, cmd, &body, &access).is_err());
+        }
+        access.room = None;
+        assert_eq!(access.owner_history_mode(), "approved_history");
+        for cmd in ["mlsPostMessage", "mlsFetchMessages", "mlsPrepareHistory"] {
+            assert!(authorize_rpc(&layer, cmd, &body, &access).is_ok());
+        }
+    }
+
+    #[test]
     fn tree_hash_validation_rejects_short_or_non_hex() {
         assert!(valid_tree_hash(&"a".repeat(64)));
         assert!(!valid_tree_hash(&"a".repeat(63)));
@@ -1626,6 +1804,8 @@ mod tests {
         let device = Uuid::new_v4();
         let members: HashSet<Uuid> = [uid].into_iter().collect();
         let read_only_access = MlsAccess {
+            room: None,
+            package: "current-edition",
             uid,
             app,
             device,
@@ -1635,6 +1815,8 @@ mod tests {
             authorized_members: &members,
         };
         let send_only_access = MlsAccess {
+            room: None,
+            package: "current-edition",
             uid,
             app,
             device,
@@ -1675,6 +1857,12 @@ mod tests {
         // Frontend role is always rejected.
         assert!(authorize_rpc(&frontend_layer, "mlsPublishKeyPackages", &empty_body, &read_only_access).is_err());
         assert!(authorize_rpc(&frontend_layer, "mlsCreateGroup", &empty_body, &send_only_access).is_err());
+
+        assert!(authorize_rpc(&read_layer, "mlsFetchMessages", &empty_body, &read_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsPostMessage", &empty_body, &send_only_access).is_ok());
+        assert!(authorize_rpc(&send_layer, "mlsPostMessage", &json!({"sourceId":"history"}), &send_only_access).is_err());
+        assert!(authorize_rpc(&full_layer, "mlsPrepareHistory", &empty_body, &read_only_access).is_err());
+        assert!(authorize_rpc(&frontend_layer, "mlsFetchMessages", &empty_body, &read_only_access).is_err());
 
         // mlsGroupStatus allows read or send layers, rejects frontend.
         assert!(authorize_rpc(&read_layer, "mlsGroupStatus", &empty_body, &read_only_access).is_ok());

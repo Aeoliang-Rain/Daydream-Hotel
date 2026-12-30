@@ -11,6 +11,7 @@ pub(super) async fn listen(State(s): State<Shared>, h: HeaderMap) -> Outcome<Res
         if c.disconnected || s.product != "traveler" {
             return Err(signed_out());
         }
+        c.binding.services.require(crate::Service::Delivery)?;
         let cookie = c.session.as_ref().ok_or_else(signed_out)?;
         let request = c
             .http
@@ -40,6 +41,7 @@ pub(super) async fn listen(State(s): State<Shared>, h: HeaderMap) -> Outcome<Res
                 .ok()??;
             let lock = s.connection.lock().await;
             let c = lock.as_ref()?;
+            c.binding.services.require(crate::Service::Delivery).ok()?;
             if bytes.len() > 1024
                 || check(&s, &h).is_err()
                 || c.session.is_none()

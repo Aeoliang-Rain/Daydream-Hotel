@@ -30,9 +30,19 @@ export {
 export { clipboard } from "./clipboard.js";
 export { location, locationVisibility } from "./location.js";
 export { net } from "./network.js";
+export type { EffectiveLimits } from "./policy.js";
 export { notifications } from "./push.js";
 export { dreamMembers, type DreamMember, type MemberPage } from "./members.js";
 export { recordCache, type CachedEntry } from "./record-cache.js";
 export { mls } from "./mls-guest.js";
 export { sync } from "./sync-guest.js";
 export { peers } from "./peer.js";
+
+/** A frontend interaction supplies business intent only. Never include a
+ * client credential, module id, permission decision or transport request. */
+export function intent(
+  name: string,
+  input: Record<string, unknown> = {},
+): import("./program.js").Invocation {
+  return { name, version: 1, input };
+}

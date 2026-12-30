@@ -1,13 +1,17 @@
 """Check an initialized local Compose installation without changing hotel data."""
+import argparse
 import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
-import socket
-import ssl
+import runpy
 import subprocess
 import sys
+
+HERE = Path(__file__).resolve().parent
+INIT = runpy.run_path(str(HERE / "init.py"))
+ENTRY = runpy.run_path(str(HERE.parent / "transfer/deploy/entry.py"))
 
 
 def compose(*args, data=None):
@@ -20,8 +24,43 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 
+def check_web_settings(site, info):
+    """Compare the public effective limits with this project's selected settings."""
+    name = site["product"]
+    origin = site["origin"]
+    expected = (json.loads(site["WEB_CONNECTION_POLICY"]) if "WEB_CONNECTION_POLICY" in site
+                else dict(entry=origin, headers=[], cookies=[], proxies=[]))
+    expected["headers"] = [h.lower() for h in expected["headers"]]
+    require(info["connection"] == expected, f"{name}: unexpected Web connection policy")
+    hotels = json.loads(site.get("WEB_HOTELS", "[]"))
+    for hotel in hotels:
+        hotel["entry"] = hotel["entry"].removesuffix("/")
+    if not any(h["instance"] == site["hotel"] for h in hotels):
+        hotels.insert(0, dict(instance=site["hotel"], entry=expected["entry"], name=expected["entry"],
+                              site=origin + site["path"]))
+    require(info["hotels"] == hotels, f"{name}: unexpected Web hotel directory")
+    allowed = (INIT["CAPABILITIES"] - {"studio", "admin"} if name == "traveler"
+               else {name, "devices", "privacy"})
+    if "WEB_CAPABILITIES" in site:
+        allowed &= set(site["WEB_CAPABILITIES"].split(","))
+    elif site["runtime"] != "browser" or site["site"] != "hotel":
+        allowed = set()
+    require(info["webCapabilities"] == sorted(allowed), f"{name}: unexpected Web capabilities")
+    isolation = "firefox-container" if origin == site["approval"] else "separate-origin"
+    require(info["webIsolation"] == isolation, f"{name}: unexpected Web identity isolation")
+
+
+def check_network(roles, required):
+    edge = roles["edge"]
+    require(edge["HostConfig"]["NetworkMode"] != "host", "host network is not permitted")
+    require(roles["compiler"]["HostConfig"]["NetworkMode"] == "none", "compiler networking")
+    for role in required - {"edge", "compiler"}:
+        require(roles[role]["HostConfig"]["NetworkMode"] == "container:" + edge["Id"],
+                f"{role} does not share the current edge network")
+
+
 def check_compiler():
-    sample = Path(__file__).resolve().parents[1] / "examples/relay"
+    sample = HERE.parent / "fixtures/programs/relay"
     manifest = (sample / "dream.json").read_bytes()
     digest = json.loads((sample / "dream.lock.json").read_bytes())["packageManifestDigest"]
     challenge = os.urandom(32).hex().encode()
@@ -44,25 +83,16 @@ with socket.socket(socket.AF_UNIX) as conn:
 
 
 def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--edge-ca", type=Path)
+    cli.add_argument("--identity-ca", type=Path)
+    cli.add_argument("--require-published", action="store_true")
+    args = cli.parse_args()
     spec = json.loads(compose("--profile", "setup", "config", "--format", "json"))
     env = spec["services"]["init"]["environment"]
-    domain = env["DDH_DOMAIN"]
-    cert = compose("exec", "-T", "edge", "cat", "/run/edge/server.crt").decode()
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    tls.load_verify_locations(cadata=cert)
-
-    def get(product, path, status=200):
-        name = f"{product}.{domain}"
-        port = int(env["PORT_" + product.upper()])
-        with socket.create_connection(("127.0.0.1", port), 5) as raw:
-            with tls.wrap_socket(raw, server_hostname=name) as conn:
-                request = f"GET {path} HTTP/1.1\r\nHost: {name}:{port}\r\nConnection: close\r\n\r\n"
-                conn.sendall(request.encode("ascii"))
-                with http.client.HTTPResponse(conn) as response:
-                    response.begin()
-                    require(response.status == status,
-                            f"{name} {path} expected {status}, got {response.status}")
-                    return response.read(4 * 1024 * 1024)
+    ports = {p["target"]: int(p["published"]) for p in spec["services"]["edge"]["ports"]}
+    require(len(spec["services"]["edge"]["ports"]) == 1 and set(ports) == {8443},
+            "expected one loopback TLS port")
 
     ids = compose("ps", "-q").decode().split()
     require(ids, "no containers")
@@ -83,11 +113,12 @@ def main():
         require(c["Config"]["User"].split(":")[0] not in ("", "root", "0"), f"{role} runs as root")
         bindings = host["PortBindings"] or {}
         if role == "edge":
-            require(len(bindings) == 4 and all(b["HostIp"] == "127.0.0.1"
-                    for group in bindings.values() for b in group), "check published ports")
+            expected = {f"{target}/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+                        for target, port in ports.items()}
+            require(bindings == expected, "check published ports")
         else:
             require(not bindings, f"{role} published a port")
-    require(roles["compiler"]["HostConfig"]["NetworkMode"] == "none", "compiler networking")
+    check_network(roles, required)
     require(len({roles[r]["Image"] for r in required - {"edge", "rauthy", "postgres", "forgejo"}}) == 1,
             "mixed backend images")
     if "forgejo" in required:
@@ -99,24 +130,45 @@ with r.urlopen('http://127.0.0.1:3000/api/v1/version',timeout=4) as x:
         compose("exec", "-T", "hotel", "python", "-I", "-B", "-c", probe)
         print("Private Forgejo version and health OK")
     receipt = json.loads(compose("exec", "-T", "hotel", "cat", "/opt/ddh/RECEIPT"))
-    instance = None
-    for product in ("traveler", "studio", "admin"):
-        port = env["PORT_" + product.upper()]
-        info = json.loads(get(product, "/client/info"))
-        instance = instance or info["instance"]
-        require(info["instance"] == instance and info["product"] == product
-                and info["publicOrigin"] == f"https://{product}.{domain}:{port}"
-                and info["approvalOrigin"] == f'https://auth.{domain}:{env["PORT_AUTH"]}'
-                and not info["authenticated"] and info["version"] == receipt["version"]
-                and info["channel"] == receipt["channel"], "wrong instance, session or version")
-        require(f'data-product="{product}"'.encode() in get(product, "/"), "wrong website")
-        for path in ("device/device.js", "device/device_bg.wasm", "device/worker.js"):
-            require(hashlib.sha256(get(product, "/" + path)).hexdigest()
-                    == receipt["files"][product + "/" + path], f"asset mismatch at {path}")
-        print(product, "TLS, website, device assets and client identity OK")
-    for path in ("/private/status", "/ready", "/private/grant"):
-        get("auth", path, 404)
-    get("auth", "/auth/v1/oidc/token", 403)
+    # Read public readiness fields only. The database policy can legitimately
+    # differ from first-install settings after a policy change and restart.
+    command = """
+import json, urllib.request
+with urllib.request.urlopen("http://127.0.0.1:4920/ready",timeout=4) as r:
+    v=json.load(r)
+with open("/run/role/hotel.json", "rb") as local:
+    initial = json.load(local)["HOTEL_INITIAL_LOGIN_MODES"].split(",")
+print(json.dumps(dict(id=v["id"], modes=v["modes"], loginRevision=v["loginRevision"], initial=initial)))
+"""
+    policy = json.loads(compose("exec", "-T", "hotel", "python", "-I", "-B", "-c", command))
+    instance = policy["id"]
+    config, sites = INIT["configuration"](env, instance)
+    if policy["loginRevision"] == 0:
+        require(policy["modes"] == policy["initial"], "wrong initial login policy")
+    for role, name, dest in (
+        ("edge", "DDH_EDGE_CERT", "/run/edge-tls/"),
+        ("identity", "DDH_IDENTITY_CERT", "/run/tls/"),
+        ("hotel", "DDH_FORGEJO_CERT", "/run/forge-tls/"),
+    ):
+        paths = {m["Destination"] for m in roles[role]["Mounts"] if not m["RW"]}
+        if env.get(name) == "mounted":
+            require({dest + "chain.pem", dest + "key.pem"} <= paths,
+                    f"missing read-only {role} TLS mounts")
+        require(all(not m["Destination"].startswith(dest) for other in required - {role}
+                    for m in roles[other]["Mounts"]), f"unexpected {role} TLS mount")
+
+    def context(role, variable, folder, ca):
+        if ca or env.get(variable) == "mounted":
+            return ENTRY["trust"](ca)
+        leaf = compose("exec", "-T", role, "cat", folder + "/chain.pem")
+        return ENTRY["trust"](leaf=leaf)
+
+    edge = context("edge", "DDH_EDGE_CERT", "/run/edge", args.edge_ca)
+    identity = (context("identity", "DDH_IDENTITY_CERT", "/run/role", args.identity_ca)
+                if INIT["needs_tunnel"](sites) else None)
+    ENTRY["Probe"](config, edge, identity, ports[8443]).run(
+        receipt, require_published=args.require_published, policy=policy,
+        check_site=lambda name, info: check_web_settings(sites[name], info))
     check_compiler()
     print("Private routes and isolated compiler OK")
     print("Verified", receipt["version"], receipt["channel"], receipt["commit"], instance)
@@ -125,4 +177,7 @@ with r.urlopen('http://127.0.0.1:3000/api/v1/version',timeout=4) as x:
 if __name__ == "__main__":
     if sys.version_info < (3, 11):
         sys.exit("Python 3.11 or newer required")
-    main()
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError, http.client.HTTPException) as exc:
+        sys.exit(str(exc) if isinstance(exc, RuntimeError) else "invalid configuration or TLS failure")

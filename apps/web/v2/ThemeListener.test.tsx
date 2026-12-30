@@ -13,6 +13,24 @@ vi.mock("./hotelStartup", () => ({
   clear: (k: string) => localStorage.removeItem(k),
 }));
 vi.mock("./connection", () => ({
+  browserBackend: () => false,
+  webInfo: async () => {
+    const reply = await fetch("./client/info", {
+      credentials: "same-origin",
+      redirect: "error",
+      cache: "no-store",
+    });
+    if (!reply.ok) throw Error("OFFLINE");
+    return {
+      instance: "test-hotel",
+      architecture: "compatibility",
+      site: "hotel",
+      webIsolation: "separate-origin",
+      approvalOrigin: "https://auth.example.test",
+      connection: { entry: "https://hotel.example.test", proxies: [], headers: [], cookies: [] },
+      ...(await reply.json()),
+    };
+  },
   native: false,
   windowsClient: false,
   desktopTarget: "",

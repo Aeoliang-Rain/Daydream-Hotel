@@ -24,6 +24,7 @@ enum Operation {
     Compute {},
     ReadOwn { resource: String, key: String },
     Merge(records::Merge),
+    Record(records::FunctionRecord),
     Connector(Box<connector::Spec>),
 }
 
@@ -38,9 +39,19 @@ fn operation(m: &Value, a: &Value) -> Res<Operation> {
     {
         return Err(BAD);
     }
+    if a["cloud"].get("elevate").is_some_and(|v| {
+        v.as_array().is_none_or(|items| !items.iter().all(Value::is_string))
+    }) {
+        return Err(BAD);
+    }
     let op: Operation = serde_json::from_value(a["cloud"].clone()).map_err(|_| BAD)?;
     match &op {
         Operation::Compute {} if a["sideEffect"] == "none" => {}
+        Operation::Record(spec) => {
+            let db = find_db(m, &spec.resource)?;
+            reject_password_wrapped(db)?;
+            spec.validate(db, a)?;
+        }
         Operation::Merge(spec) => {
             let db = find_db(m, &spec.resource)?;
             reject_password_wrapped(db)?;
@@ -199,8 +210,9 @@ fn declared<'a>(m: &'a Value, cmd: &str, data: &Value) -> Res<&'a Value> {
         .ok_or(DENIED)?;
     let key = a["layer"].as_str().ok_or(DENIED)?;
     let target_iface = &m["layers"][key]["interface"];
-    let reachable = frontend["requires"][key] == *target_iface
-        || frontend["requires"].as_object().is_some_and(|req| {
+    // This is a second, independent authorization check. The authenticated
+    // local backend already tied the exact input to the issuing module.
+    let reachable = frontend["requires"].as_object().is_some_and(|req| {
             req.iter().any(|(mid, iface)| {
                 let local = &m["layers"][mid];
                 local["role"] == "local"
@@ -232,14 +244,19 @@ fn declared<'a>(m: &'a Value, cmd: &str, data: &Value) -> Res<&'a Value> {
 }
 
 async fn meter(t: &Transaction<'_>, uid: Uuid, app: Uuid, operation: &str, limit: i32) -> Res<()> {
+    let meter = if operation.is_empty() {
+        Some(control::Meter::lock(t, uid, app, control::Unit::Function).await?)
+    } else {
+        None
+    };
     let n:i32=t.query_one("INSERT INTO function_meter AS m VALUES ($1,$2,$3,floor(extract(epoch from clock_timestamp())/60)::bigint,1)
     ON CONFLICT(actor,dream,operation) DO UPDATE SET minute=excluded.minute,units=CASE WHEN m.minute=excluded.minute THEN m.units+1 ELSE 1 END RETURNING units",
     &[&uid,&app,&operation]).await?.get(0);
     if n > limit {
         return Err(LIMIT);
     }
-    if operation.is_empty() {
-        control::enforce(t, uid, app, control::Unit::Function).await?;
+    if let Some(meter) = meter {
+        meter.check(t).await?;
     }
     Ok(())
 }
@@ -248,6 +265,7 @@ pub(crate) enum CallPlan {
     ExecuteFunction(Box<PreparedFunction>),
     ExecuteReadOwn(Box<own::PreparedReadOwn>),
     ExecuteConnector(Box<connector::PreparedConnector>),
+    ExecuteOutbound(Box<connector::outbound::Prepared>),
     SettlePending(Value),
 }
 
@@ -260,6 +278,7 @@ enum PreparedKind {
         revision: Value,
         expected: Value,
     },
+    Record(records::FunctionRecord),
     Merge {
         spec: records::Merge,
         prep: records::PreparedMerge,
@@ -283,6 +302,28 @@ pub(crate) struct PreparedFunction {
     kind: PreparedKind,
 }
 
+// Expose only this dream's role IDs, including group-derived roles. Never
+// expose account IDs, hotel-level roles or a membership directory to a guest.
+async fn business_roles(t: &Transaction<'_>, app: Uuid, actor: Uuid, member: Uuid) -> Res<Vec<Uuid>> {
+    t.query_opt("SELECT FROM app_member WHERE dream=$1 AND account=$2 AND member=$3 FOR SHARE",
+        &[&app,&actor,&member]).await?.ok_or(DENIED)?;
+    // One canonical UUID occupies 39 bytes in a JSON array including
+    // quotes and separator. Bound retrieval by the 128 KiB guest ABI and
+    // reject oversized identities intact instead of dropping roles.
+    const MAX_ROLES: i64 = 131_072 / 39;
+    let rows = t.query(
+        "WITH membership AS (SELECT roles,groups FROM sdk_membership WHERE dream=$1 AND person=$2)
+         SELECT unnest(roles) AS role FROM membership UNION
+         SELECT r.role_id FROM membership m JOIN sdk_group_role r ON r.dream=$1 AND r.group_id=ANY(m.groups)
+         ORDER BY role LIMIT $3",
+        &[&app,&member,&(MAX_ROLES+1)],
+    ).await?;
+    if rows.len() > MAX_ROLES as usize {
+        return Err(Fault(413,"FUNCTION_IDENTITY_TOO_LARGE"));
+    }
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
 pub(crate) async fn run(
     t: &Transaction<'_>,
     scope: (Uuid, Uuid, Uuid, i64),
@@ -290,7 +331,9 @@ pub(crate) async fn run(
     cmd: &str,
     data: &Value,
     plan: &mut Option<CallPlan>,
+    login: (&Value, Option<&crate::visit::Ledger>),
 ) -> Res<Value> {
+    let (auth, visits) = login;
     let (instance, uid, app, epoch) = scope;
     if data["epoch"] != epoch {
         return Err(Fault(409, "DATA_GENERATION_CHANGED"));
@@ -313,11 +356,12 @@ pub(crate) async fn run(
     let key: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
         &[&uid, &app, &package, &source, &name, &version];
     if cmd == "allowFunction" && data["allow"] == false {
-        t.execute(
-            "DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND package=$3",
-            &[&uid, &app, &package],
-        )
-        .await?;
+        if let Operation::Connector(ref spec) = op {
+            t.execute(
+                "DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND package=$3 AND scope=$4",
+                &[&uid, &app, &package, &spec.hash(a)],
+            ).await?;
+        }
         t.execute("DELETE FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",key).await?;
         audit(t,uid,"allowFunction",json!({"dream":app,"package":package,"source":source,"name":name,"version":version,"allow":false})).await?;
         return Ok(json!({"enabled":p.enabled,"allowed":false}));
@@ -331,6 +375,12 @@ pub(crate) async fn run(
     }
     control::allowed(t, uid, Some(app), "cloudCompute").await?;
     if let Operation::Connector(ref spec) = op {
+        if spec.outbound() {
+            return connector::outbound::invoke(
+                t, (instance, uid, app, epoch, member), (m, a, spec), (cmd, data), &p,
+                (auth, visits.ok_or(DENIED)?), plan,
+            ).await;
+        }
         return match connector::invoke(
             t,
             (instance, uid, app, epoch, member),
@@ -338,6 +388,7 @@ pub(crate) async fn run(
             cmd,
             data,
             &p,
+            auth,
         )
         .await?
         {
@@ -359,6 +410,20 @@ pub(crate) async fn run(
         if cmd == "callFunction" {
             return Err(Fault(403, "PRIVACY_REQUIRED"));
         }
+    }
+    let roles = if matches!(&op, Operation::Merge(_) | Operation::Record(_)) {
+        records::check_scope(t, app, package, a).await?;
+        Some(business_roles(t, app, uid, member).await?)
+    } else {
+        None
+    };
+    if let Operation::Record(spec) = &op {
+        let cap = spec.capability();
+        control::allowed(t, uid, Some(app), cap).await?;
+        t.query_opt(
+            "SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",
+            &[&uid,&app,&package,&cap],
+        ).await?.ok_or(DENIED)?;
     }
     if let Operation::Merge(_) = &op {
         // Never inherit approval to call a function as a grant to read or
@@ -412,6 +477,7 @@ pub(crate) async fn run(
             name,
             version,
             package,
+            roles,
             data["input"]
         ])
         .to_string()
@@ -419,8 +485,10 @@ pub(crate) async fn run(
     );
     if let Some(row)=t.query_opt("SELECT fingerprint,result FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",&[&uid,&app,&request]).await? {
         if row.get::<_,String>(0)!=fingerprint{return Err(Fault(409,"IDEMPOTENCY_CONFLICT"));}
-        let mut out:Value=row.get(1);out["replay"]=json!(true);
-        return Ok(out);
+        if !matches!(&op, Operation::Record(spec) if spec.reading()) {
+            let mut out:Value=row.get(1);out["replay"]=json!(true);
+            return Ok(out);
+        }
     }
     if t.query_opt(
         "SELECT 1 FROM connector_charge WHERE actor=$1 AND dream=$2 AND request=$3",
@@ -444,7 +512,14 @@ pub(crate) async fn run(
         .get(0);
     let identity = json!({"instance":instance,"dream":app,"member":member,"name":name,"version":version,"source":source,"request":request,"day":day,"digest":package,"epoch":epoch,"module":m["layers"][a["layer"].as_str().ok_or(BAD)?]["sha256"]});
     let mut envelope = json!({"identity":identity,"input":data["input"]});
+    if let Some(roles) = roles {
+        envelope["identity"]["roles"] = json!(roles);
+    }
     let kind = match op {
+        Operation::Record(spec) => {
+            spec.prepare(t,(uid,app,epoch),m,&mut envelope).await?;
+            PreparedKind::Record(spec)
+        }
         Operation::Daily { resource, amount } => {
             let ledger_key = format!(
                 "@record/function/{}",
@@ -515,6 +590,7 @@ pub(super) async fn recheck_phase3_authz(
     app: Uuid,
     package: &str,
     manifest: &Value,
+    run: Option<Uuid>,
 ) -> Res<()> {
     let pkg_stmt = t
         .prepare_cached(
@@ -548,21 +624,7 @@ pub(super) async fn recheck_phase3_authz(
         }
     }
     control::allowed_many(t, uid, Some(app), &caps).await?;
-    if !feats.is_empty() {
-        let feat_list: Vec<String> = feats.iter().map(|c| (*c).to_owned()).collect();
-        let pg_stmt = t
-            .prepare_cached(
-                "SELECT count(*) FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=ANY($4)",
-            )
-            .await?;
-        let granted: i64 = t
-            .query_one(&pg_stmt, &[&uid, &app, &package, &feat_list])
-            .await?
-            .get(0);
-        if granted as usize != feats.len() {
-            return Err(Fault(403, "CONSENT_REQUIRED"));
-        }
-    }
+    crate::hotel::edition_grants::recheck(t,uid,app,package,&feats,run).await?;
     crate::hotel::recheck_execution_legal(t, uid, app, package).await
 }
 
@@ -571,6 +633,7 @@ pub(super) async fn recheck_phase3_authz(
 /// Acquires locks strictly in global lock order (`traveler FOR SHARE` ->
 /// `control::lock(false)` -> `pg_advisory_xact_lock_shared(208001)`), verifies
 /// `epoch`, `function_policy.enabled`, and live edition/grants/legal status.
+#[allow(clippy::too_many_arguments)]
 async fn begin_phase3_tx<'a>(
     db: &'a mut deadpool_postgres::Object,
     uid: Uuid,
@@ -579,6 +642,7 @@ async fn begin_phase3_tx<'a>(
     package: &str,
     manifest: &Value,
     disabled_fault: Fault,
+    run:Option<Uuid>,
 ) -> Res<(Transaction<'a>, Policy)> {
     let t = db.transaction().await?;
     t.query_opt(
@@ -601,7 +665,7 @@ async fn begin_phase3_tx<'a>(
     if !p.enabled {
         return Err(disabled_fault);
     }
-    recheck_phase3_authz(&t, uid, app, package, manifest).await?;
+    recheck_phase3_authz(&t, uid, app, package, manifest, run).await?;
     Ok((t, p))
 }
 
@@ -610,15 +674,19 @@ async fn begin_phase3_tx<'a>(
 /// via a short CAS/audit transaction.
 pub(crate) async fn complete_call(
     pool: &deadpool_postgres::Pool,
-    scope: (Uuid, Uuid, Option<&[u8]>),
+    scope: (Uuid, Uuid, Option<&[u8]>, Option<Uuid>),
     data: &Value,
     plan: CallPlan,
+    login: (&crate::visit::Ledger, &Value),
 ) -> Res<Value> {
     match plan {
+        CallPlan::ExecuteOutbound(prep) => {
+            connector::outbound::complete(pool, *prep, scope.3, login).await
+        }
         CallPlan::SettlePending(pending) => connector::settle(pool, scope, data, pending).await,
-        CallPlan::ExecuteReadOwn(prep) => own::complete(pool, *prep).await,
+        CallPlan::ExecuteReadOwn(prep) => own::complete(pool, *prep,scope.3).await,
         CallPlan::ExecuteConnector(prep) => {
-            connector::execute_and_settle(pool, scope.2, data, *prep).await
+            connector::execute_and_settle(pool, scope.2, data, *prep,scope.3).await
         }
         CallPlan::ExecuteFunction(mut prep) => {
             for attempt in 0..8usize {
@@ -633,11 +701,12 @@ pub(crate) async fn complete_call(
                     &prep.package,
                     &prep.manifest,
                     Fault(403, "FUNCTION_DISABLED"),
+                    scope.3,
                 )
                 .await?;
                 let grant_ok = t
                     .query_opt(
-                        "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6",
+                        "SELECT 1 FROM function_grant WHERE actor=$1 AND dream=$2 AND package=$3 AND frontend=$4 AND operation=$5 AND version=$6 FOR SHARE",
                         &[&prep.uid, &prep.app, &prep.package, &prep.source, &prep.name, &prep.version],
                     )
                     .await?
@@ -645,6 +714,16 @@ pub(crate) async fn complete_call(
                 if !grant_ok {
                     return Err(Fault(403, "FUNCTION_CONSENT_REQUIRED"));
                 }
+                let read_only = matches!(&prep.kind, PreparedKind::Record(spec) if spec.reading());
+                if matches!(&prep.kind, PreparedKind::Record(_) | PreparedKind::Merge { .. }) {
+                    let identity = &prep.envelope["identity"];
+                    let member = crate::hotel::id(identity,"member")?;
+                    if identity["roles"] != json!(business_roles(&t,prep.app,prep.uid,member).await?) {
+                        return Err(Fault(403, "BUSINESS_IDENTITY_CHANGED"));
+                    }
+                    records::check_scope(&t,prep.app,&prep.package,&prep.action).await?;
+                }
+                let mut repeat_read = false;
                 if let Some(row) = t
                     .query_opt(
                         "SELECT fingerprint,result FROM function_receipt WHERE actor=$1 AND dream=$2 AND request=$3",
@@ -655,13 +734,19 @@ pub(crate) async fn complete_call(
                     if row.get::<_, String>(0) != prep.fingerprint {
                         return Err(Fault(409, "IDEMPOTENCY_CONFLICT"));
                     }
-                    let mut out: Value = row.get(1);
-                    out["replay"] = json!(true);
-                    t.commit().await?;
-                    return Ok(out);
+                    if !read_only {
+                        let mut out: Value = row.get(1);
+                        out["replay"] = json!(true);
+                        t.commit().await?;
+                        return Ok(out);
+                    }
+                    repeat_read = true;
                 }
                 let final_value = match &mut prep.kind {
                     PreparedKind::Compute => raw_value,
+                    PreparedKind::Record(spec) => spec.finalize(
+                        &t,(prep.uid,prep.app,prep.epoch),&prep.manifest,&prep.envelope,raw_value,
+                    ).await?,
                     PreparedKind::Daily {
                         key,
                         day,
@@ -758,11 +843,16 @@ pub(crate) async fn complete_call(
                     "name":prep.name,"version":prep.version,"request":prep.request,
                     "replay":false,"value":final_value
                 });
-                t.execute(
-                    "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
-                    &[&prep.uid, &prep.app, &prep.request, &prep.fingerprint, &out],
-                )
-                .await?;
+                // A repeated read re-evaluates the live scope and reruns the
+                // business function. No read result survives in the receipt.
+                if !repeat_read {
+                    let receipt = if read_only { &Value::Null } else { &out };
+                    t.execute(
+                        "INSERT INTO function_receipt(actor,dream,request,fingerprint,result) VALUES($1,$2,$3,$4,$5)",
+                        &[&prep.uid, &prep.app, &prep.request, &prep.fingerprint, receipt],
+                    )
+                    .await?;
+                }
                 audit(
                     &t,
                     prep.uid,
@@ -790,6 +880,7 @@ pub(crate) async fn authorized(
     trusted: Option<&[u8]>,
     uid: Uuid,
     app: Uuid,
+    run:Option<Uuid>,
 ) -> Res<Vec<Value>> {
     let p = settings(t).await?;
     if !p.enabled || p.per_minute == 0 {
@@ -805,8 +896,14 @@ pub(crate) async fn authorized(
     }
     let package: String = rows[0].get(0);
     let m = crate::builder::verify(t, trusted, instance, app, &package).await?;
-    for cap in crate::program::features(&m) {
-        if !permitted(t,uid,app,cap).await? || t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4 FOR SHARE",&[&uid,&app,&package,&cap]).await?.is_none(){return Ok(Vec::new());}
+    let features=crate::program::features(&m);
+    for &cap in &features {
+        if !permitted(t,uid,app,cap).await? { return Ok(Vec::new()); }
+    }
+    match crate::hotel::edition_grants::recheck(t,uid,app,&package,&features,run).await {
+        Ok(())=>{},
+        Err(Fault(403,_))=>return Ok(Vec::new()),
+        Err(other)=>return Err(other),
     }
     let access = permitted(t, uid, app, "read").await? && permitted(t, uid, app, "write").await?;
     let mut functions = Vec::new();
@@ -816,7 +913,12 @@ pub(crate) async fn authorized(
         let version: i64 = row.get(3);
         let input = json!({"name":name,"source":source,"actionVersion":version});
         let a = declared(&m, "functionAccess", &input)?;
+        if let Err(e) = records::check_scope(t,app,&package,a).await {
+            if e.0 == 403 { continue; }
+            return Err(e);
+        }
         match operation(&m, a)? {
+            Operation::Record(spec) if !permitted(t,uid,app,spec.capability()).await? => continue,
             Operation::Daily { .. } | Operation::Merge(_) if !access => continue,
             Operation::ReadOwn { .. } if !permitted(t,uid,app,"read").await? => continue,
             Operation::Connector(_) => continue,

@@ -32,13 +32,14 @@ export function peerBridge(
   open: (t: Target) => Promise<void>,
   selectFile: PeerFile,
   live: () => boolean,
+  currentTicket: () => string | undefined = () => undefined,
 ) {
   const check = () => {
     if (!live()) throw Error("CLOSED");
   };
   async function peer<T>(op: string, params: Record<string, unknown>) {
     check();
-    const value = await rpc<T>("peer", { ...params, op, from });
+    const value = await rpc<T>("peer", { ...params, op, from, dreamCall: currentTicket() });
     check();
     return value;
   }

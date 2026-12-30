@@ -1,44 +1,29 @@
 {
   "name": "@daydream/web",
-  "version": "1.0.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node build-guest.mjs && vite",
-    "build": "node build-guest.mjs && tsc -p tsconfig.json --noEmit && vite build",
-    "preview": "vite preview",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node build-guest.mjs && vitest run"
+    "dev": "vite --config v2/vite.config.mjs",
+    "build": "vite build --config v2/vite.config.mjs",
+    "preview": "vite preview --config v2/vite.config.mjs",
+    "typecheck": "tsc -p v2",
+    "test": "vitest run v2"
   },
   "dependencies": {
     "@bjorn3/browser_wasi_shim": "0.4.2",
-    "@daydream/contracts": "workspace:*",
-    "@daydream/sdk": "workspace:*",
-    "@daydream/ui": "workspace:*",
     "@fluentui/react-components": "9.75.3",
     "@fluentui/react-icons": "2.0.348",
-    "@hookform/resolvers": "^4.1.2",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
     "@noble/curves": "2.5.0",
     "@noble/hashes": "2.5.0",
-    "@simplewebauthn/browser": "^13.1.1",
-    "@tanstack/react-query": "^5.66.9",
     "dompurify": "3.5.1",
-    "highlight.js": "11.12.0",
-    "marked": "18.4.1",
-    "oidc-client-ts": "3.5.0",
     "quickjs-emscripten-core": "0.32.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-hook-form": "^7.54.2",
-    "react-router": "^7.2.0",
-    "three": "0.180.0",
-    "zod": "^3.24.2",
-    "zustand": "^5.0.3"
+    "three": "0.180.0"
   },
   "devDependencies": {
-    "@tailwindcss/node": "4.3.5",
-    "@tailwindcss/vite": "^4.0.9",
     "@testing-library/react": "^16.2.0",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.4",
@@ -46,10 +31,8 @@
     "@vitejs/plugin-react": "^4.3.4",
     "esbuild": "0.25.12",
     "jsdom": "^26.0.0",
-    "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.2.0",
-    "vite-plugin-pwa": "^0.21.1",
     "vitest": "^3.0.7"
   },
   "license": "AGPL-3.0-only"

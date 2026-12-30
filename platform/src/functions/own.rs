@@ -57,6 +57,7 @@ pub(crate) async fn prepare<'a>(
     m: &'a Value,
     source: &str,
     data: &Value,
+    auth: &Value,
 ) -> Res<Reader<'a>> {
     let input: Input = serde_json::from_value(data["operation"].clone()).map_err(|_| BAD)?;
     if input.kind != "readOwn" {
@@ -71,7 +72,7 @@ pub(crate) async fn prepare<'a>(
         return Err(DENIED);
     }
     let mut unused = None;
-    let access = run(t, scope, m, "functionAccess", &target, &mut unused).await?;
+    let access = run(t, scope, m, "functionAccess", &target, &mut unused, (auth, None)).await?;
     if access["enabled"] != true {
         return Err(Fault(403, "FUNCTION_DISABLED"));
     }
@@ -150,6 +151,7 @@ impl Reader<'_> {
 pub(super) async fn complete(
     pool: &deadpool_postgres::Pool,
     prep: PreparedReadOwn,
+    run:Option<Uuid>,
 ) -> Res<Value> {
     let (value, fuel) = engine::execute(&prep.manifest, &prep.action, prep.envelope).await?;
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
@@ -161,6 +163,7 @@ pub(super) async fn complete(
         &prep.package,
         &prep.manifest,
         Fault(403, "FUNCTION_DISABLED"),
+        run,
     )
     .await?;
     control::allowed(&t, prep.uid, Some(prep.app), "read").await?;

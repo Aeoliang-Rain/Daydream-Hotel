@@ -544,10 +544,21 @@ export function Details({ item, actions, launcher, run, offline, blocked, hint, 
             <dt>窗口</dt>
             <dd>
               {labels(req.windows)}
+              {req.onlyDeclaredHosts && <p>仅支持以下宿主和设备组合</p>}
               {req.windowRules?.map((rule) => (
-                <div key={`${rule.platform}-${rule.device}`}>
-                  {labels([rule.platform, rule.device])} · {labels(rule.windows)}
+                <div key={[rule.platform, rule.device, rule.backend].join("/")}>
+                  {labels([rule.platform, rule.device])}
+                  {rule.backend && ` · ${labels([rule.backend])}`} · {labels(rule.windows)}
                   {rule.preferred && `（推荐${labels([rule.preferred])}）`}
+                  <div>
+                    {labels(rule.inputAny ?? req.inputAny)} ·{" "}
+                    {labels(rule.orientation ?? req.orientation)}
+                    {" · 至少 "}
+                    {rule.minWidth ?? req.minWidth} × {rule.minHeight ?? req.minHeight}
+                  </div>
+                  {rule.required && (
+                    <div>必需能力 · {rule.required.length ? labels(rule.required) : "无"}</div>
+                  )}
                 </div>
               ))}
             </dd>

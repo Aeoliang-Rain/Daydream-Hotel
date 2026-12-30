@@ -11,7 +11,10 @@ type Binding = {
   repository: number;
   primary: string;
 };
+type Identity = { executables: string[]; digest: string };
+type Probe = { id: string; repository: string; until: number; identity?: Identity };
 type Access = {
+  identity: Identity;
   id: string;
   tool: string;
   scope: Scope;
@@ -22,6 +25,8 @@ type Access = {
   used: boolean;
 };
 type Preview = {
+  probe?: string;
+  identity?: Identity;
   scope: Scope;
   binding: Binding;
   create: boolean;
@@ -91,7 +96,13 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
   const [tagged, allowTags] = useState(false);
   const [issued, expose] = useState<{ token: string; id: string }>();
   const [result, say] = useState("");
-  const [book, refresh] = useState<{ items: Access[]; persistent: boolean }>();
+  const [book, refresh] = useState<{
+    items: Access[];
+    probe?: Probe;
+    history?: { at: number; action: "granted" | "revoked"; access: Access }[];
+    persistent: boolean;
+  }>();
+  const probe = book?.probe?.repository === repo.trim() ? book.probe : undefined;
   const [busy, wait] = useState(false);
   const load = async () => refresh(await post("git", { op: "list" }));
   useEffect(() => {
@@ -138,13 +149,23 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
       const { binding } = await post("git", { op: create ? "prepareCreate" : "inspect", scope });
       allowMain(false);
       allowTags(false);
-      review({ scope, binding, create, tool: tool.trim(), lifetime, hours: Number(hours) });
+      review({
+        scope,
+        binding,
+        create,
+        tool: tool.trim(),
+        lifetime,
+        hours: Number(hours),
+        probe: create ? undefined : probe?.id,
+        identity: create ? undefined : probe?.identity,
+      });
     });
   const primary = pending?.scope.branches.includes(pending.binding.primary);
   const authorize = () =>
     action(async () => {
       if (!pending) return;
-      const { create, ...details } = pending;
+      const { create, identity, ...details } = pending;
+      if (!create && !identity) return;
       review(undefined);
       const out = await post("git", {
         op: create ? "create" : "grant",
@@ -192,6 +213,8 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
                     ? "持续至撤销"
                     : `${pending.hours} 小时`}
               </p>
+              <code>{pending.identity?.executables.join(" → ")}</code>
+              <small>SHA-256 {pending.identity?.digest}</small>
               {primary && (
                 <Checkbox
                   checked={main}
@@ -234,7 +257,40 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
               onChange={(_, v) => name(v.value)}
             />
           </Field>
-          <Field label="本机工具名称">
+          <Button
+            disabled={busy || !allowed}
+            onClick={() =>
+              action(async () => {
+                await post("git", { op: "identify", repository: repo.trim() });
+                await load();
+              })
+            }
+          >
+            准备识别本机工具
+          </Button>
+          {probe &&
+            (probe.identity ? (
+              <>
+                <code>{probe.identity.executables.join(" → ")}</code>
+                <small>请核对程序位置和指纹。更新程序或改用其他工具后需要重新授权。</small>
+                <code>SHA-256 {probe.identity.digest}</code>
+              </>
+            ) : (
+              <>
+                <p>
+                  请在三分钟内使用目标工具访问下方识别地址，然后刷新识别结果。识别仅在本机进行，返回
+                  403 属正常结果，无需填写密码。
+                </p>
+                <code>
+                  {location.origin}/git/{probe.repository}~{probe.id}.git
+                </code>
+                <small>命令行可使用 git -c credential.helper= ls-remote 加上该地址。</small>
+                <Button disabled={busy} onClick={() => action(load)}>
+                  刷新识别结果
+                </Button>
+              </>
+            ))}
+          <Field label="本机工具备注" hint="备注只用于识别记录，每次连接都将核对实际调用程序。">
             <Input
               disabled={busy}
               maxLength={32}
@@ -270,7 +326,7 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
           <div className="creatorToolbar">
             <Button
               appearance="primary"
-              disabled={!book || busy || !allowed || !tool.trim() || !validTime}
+              disabled={!probe?.identity || busy || !allowed || !tool.trim() || !validTime}
               onClick={() => inspect(false)}
             >
               核对授权
@@ -314,6 +370,7 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
           <strong>
             {row.tool} · {row.binding.login} · {row.scope.repository}
           </strong>
+          <code>{row.identity.executables.join(" → ")}</code>
           <small>
             {rights(row.scope)} · {duration(row)} ·{" "}
             {row.last
@@ -338,6 +395,22 @@ function Panel({ hotel, run, available }: { hotel: string; run: Run; available: 
           </div>
         </div>
       ))}
+      {!!book?.history?.length && (
+        <details>
+          <summary>最近的签发与撤销记录</summary>
+          {book.history.map(({ action, at, access }) => (
+            <p key={action + access.id}>
+              {new Date(at * 1000).toLocaleString("zh-CN")} ·{" "}
+              {action === "granted" ? "签发" : "撤销"}
+              {" · "}
+              {access.tool} · {access.binding.login} · {access.scope.repository} ·{" "}
+              {rights(access.scope)}
+              {" · "}
+              {access.identity.digest.slice(0, 12)}
+            </p>
+          ))}
+        </details>
+      )}
     </section>
   );
 }

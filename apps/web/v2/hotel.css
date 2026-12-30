@@ -314,6 +314,7 @@ body,
   display: grid;
   grid-template-columns: 218px minmax(0, 1fr);
   height: 100%;
+  position: relative;
   transition: grid-template-columns .18s;
 }
 .shell.mini {
@@ -344,7 +345,7 @@ body,
   display: flex;
   align-items: center;
   flex-shrink: 0;
-  padding: 0 12px 0 16px;
+  padding: 0 12px;
   gap: 12px;
   height: 56px;
   white-space: nowrap;
@@ -352,7 +353,7 @@ body,
   transition: background-color 140ms ease, color 140ms ease, transform 90ms ease;
 }
 .rail button:not(:disabled):active {
-  transform: scale(0.985);
+  background: var(--colorNeutralBackground3Pressed);
 }
 .rail button[aria-current="page"]::before {
   content: "";
@@ -408,6 +409,26 @@ body,
   width: 22px;
   height: 22px;
   flex: none;
+}
+.sky:not([data-layout="phone"]) .rail button {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+}
+.sky:not([data-layout="phone"]) .rail button > :first-child {
+  justify-self: center;
+}
+.sky:not([data-layout="phone"]) .rail {
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.shell[data-compact="true"] {
+  grid-template-columns: 72px minmax(0, 1fr);
+}
+.shell[data-compact="true"]:not(.mini) .rail {
+  position: relative;
+  z-index: 4;
+  width: min(218px, 90cqi);
+  box-shadow: var(--shadow16);
 }
 .mini .rail button span {
   visibility: hidden;
@@ -639,29 +660,17 @@ body,
   .preferences nav {
     position: static;
     max-height: none;
-    overflow-y: visible;
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    overflow-x: auto;
+    overflow: visible;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(144px, 100%), 1fr));
     gap: 6px;
-    padding-bottom: 4px;
-    scroll-padding-inline: 16px;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
-  }
-  .preferences nav::-webkit-scrollbar {
-    display: none;
   }
   .preferences nav h2 {
-    display: none;
+    grid-column: 1 / -1;
   }
   .preferences nav button {
-    flex: 0 0 auto;
-    white-space: nowrap;
-    padding: 8px 14px;
-    min-height: 36px;
-    border-radius: var(--borderRadiusCircular);
+    white-space: normal;
+    min-width: 0;
     border: 1px solid var(--colorNeutralStroke2);
     background: var(--colorNeutralBackground2);
   }
@@ -812,4 +821,66 @@ body,
 }
 .visitOption button {
   min-height: 36px;
+}
+
+.preferences .settingsDetails {
+  min-width: 0;
+}
+.preferences .settingsBack {
+  margin-block-end: 16px;
+}
+.preferences nav[hidden] {
+  display: none;
+}
+.preferences[data-phone="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.preferences[data-phone="true"] nav:not([hidden]) {
+  display: flex;
+  position: static;
+  gap: 0;
+  max-height: none;
+  overflow: visible;
+}
+.preferences[data-phone="true"] nav button {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 52px;
+  padding-inline: 16px;
+  border: 0;
+  border-radius: 0;
+  background: var(--colorNeutralBackground2);
+  color: var(--colorNeutralForeground1);
+  font-weight: var(--fontWeightRegular);
+}
+.preferences[data-phone="true"] nav button:hover {
+  background: var(--colorNeutralBackground2Hover);
+}
+.preferences[data-phone="true"] nav button[data-start="true"] {
+  margin-block-start: 12px;
+  border-start-start-radius: var(--borderRadiusLarge);
+  border-start-end-radius: var(--borderRadiusLarge);
+}
+.preferences[data-phone="true"] nav button:not([data-start="true"]) {
+  border-block-start: 1px solid var(--colorNeutralStroke2);
+}
+.preferences[data-phone="true"] nav button:last-child,
+.preferences[data-phone="true"] nav button:has(+ button[data-start="true"]) {
+  border-end-start-radius: var(--borderRadiusLarge);
+  border-end-end-radius: var(--borderRadiusLarge);
+}
+.fontNotices {
+  width: 100%;
+  height: min(45dvh, 400px);
+  resize: vertical;
+  padding: 12px;
+  background: var(--colorNeutralBackground2);
+  color: var(--colorNeutralForeground1);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--fontFamilyMonospace);
 }

@@ -19,6 +19,28 @@ async fn serve(router: Router) -> u16 {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     port
 }
+#[test]
+fn invalid_payloads_fail_before_confirmation_or_metering() {
+    let mut request = route(12345, "request", "echo");
+    assert_eq!(
+        transport::validate_initial(&request, "payload"),
+        Err(INVALID)
+    );
+    request["method"] = json!("POST");
+    assert_eq!(transport::validate_initial(&request, "payload"), Ok(()));
+    assert_eq!(
+        transport::validate_initial(&request, &"x".repeat(16385)),
+        Err(LIMIT)
+    );
+    request["protocol"] = json!("stream");
+    assert_eq!(
+        transport::validate_initial(&request, "payload"),
+        Err(INVALID)
+    );
+    request["method"] = json!("DELETE");
+    assert_eq!(transport::required_permissions(&request), Err(INVALID));
+}
+
 #[tokio::test]
 async fn isolate_destination_stream_and_deny_redirects() {
     let redirected = Arc::new(AtomicUsize::new(0));
@@ -180,6 +202,8 @@ async fn revoke_before_delivery_and_watchdog() {
     for _ in 0..2 {
         let id = Uuid::new_v4();
         let slot = Slot::new(Gate {
+            #[cfg(any(windows, target_os = "android"))]
+            services: profiles::trust::Services::initial("https://example.invalid"),
             cookie: HeaderValue::from_static("example=session"),
             endpoint: format!("http://localhost:{gate}"),
             http: reqwest::Client::builder()
@@ -220,6 +244,112 @@ async fn revoke_before_delivery_and_watchdog() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn same_address_after_link_change_drops_old_bytes_and_needs_a_new_grant() {
+    // A deterministic OS notification drives the production monitor and
+    // transport. Both connections use exactly the same real loopback endpoint.
+    let port = serve(Router::new().route(
+        "/events",
+        get(|| async { ([("content-type", "text/event-stream")], "data: local\n\n") }),
+    ))
+    .await;
+    let released = Arc::new(AtomicUsize::new(0));
+    let events = released.clone();
+    let gate = serve(Router::new().route(
+        "/client/rpc",
+        post(move |Json(v): Json<Value>| {
+            if v["command"] == "releaseNetwork" {
+                events.fetch_add(1, Ordering::SeqCst);
+            }
+            async move {
+                Json(if v["data"]["op"] == "claim" {
+                    route(port, "sse", "events")
+                } else {
+                    json!({})
+                })
+            }
+        }),
+    ))
+    .await;
+    let sessions = Sessions::default();
+    let pool = &sessions.state;
+    let perms = NetworkPerms {
+        outbound: false,
+        lan_and_localhost: true,
+        plaintext: true,
+    };
+    let (changes, initial) = watch::channel(Some(Uuid::new_v4()));
+    let open = |receiver| {
+        let id = Uuid::new_v4();
+        let slot = Slot::bind(
+            Gate {
+                cookie: HeaderValue::from_static("example=session"),
+                services: profiles::trust::Services::initial("https://example.invalid"),
+                endpoint: format!("http://localhost:{gate}"),
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                probe: json!({}),
+            },
+            None,
+            environment::Link::from(receiver).unwrap(),
+        );
+        pool.active.lock().unwrap().insert(id, slot.clone());
+        (id, slot)
+    };
+    let (old_id, old) = open(initial);
+    old.io("open", &json!({}), 0, pool, old_id, perms)
+        .await
+        .unwrap();
+    changes.send_replace(Some(Uuid::new_v4()));
+    assert_eq!(
+        old.io("read", &json!({}), 0, pool, old_id, perms).await,
+        Err(environment::CHANGED)
+    );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while released.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!pool.active.lock().unwrap().contains_key(&old_id));
+    // A canceled open must release even if the login already removed
+    // its local registration and no watchdog was started.
+    let (pending_id, pending) = open(changes.subscribe());
+    pool.active.lock().unwrap().remove(&pending_id);
+    drop(Opening {
+        pool,
+        id: pending_id,
+        slot: pending.clone(),
+        armed: true,
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while released.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    pending.release().await;
+    assert_eq!(released.load(Ordering::SeqCst), 2);
+    let (id, current) = open(changes.subscribe());
+    assert_ne!(current.link.id(), old.link.id());
+    current
+        .io("open", &json!({}), 0, pool, id, perms)
+        .await
+        .unwrap();
+    let frame = current
+        .io("read", &json!({}), 0, pool, id, perms)
+        .await
+        .unwrap();
+    assert_eq!(
+        URL_SAFE_NO_PAD
+            .decode(frame["chunk"].as_str().unwrap())
+            .unwrap(),
+        b"data: local\n\n"
+    );
+    sessions.withdraw(None);
 }
 
 #[tokio::test]
@@ -286,6 +416,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             String::new(),
             0,
             "https://192.0.2.1",
+            &environment::Link::testing(),
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -297,6 +428,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             String::new(),
             0,
             "https://192.0.2.1",
+            &environment::Link::testing(),
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -315,6 +447,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             String::new(),
             0,
             "https://192.0.2.1",
+            &environment::Link::testing(),
             |p| choices.allows_local_permission(p)
         )
         .await,
@@ -322,8 +455,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
     ));
 
     // Grant LanAndLocalhost + PlaintextNetwork -> loopback HTTP opens and reads "pong"!
-    let mut lan_plain =
-        UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+    let mut lan_plain = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
     lan_plain
         .set_local_permission(LoginPermission::LanAndLocalhost, true)
         .unwrap();
@@ -336,6 +468,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
         String::new(),
         0,
         "https://192.0.2.1",
+        &environment::Link::testing(),
         |p| choices.allows_local_permission(p),
     )
     .await
@@ -352,6 +485,8 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
     let sessions = Sessions::default();
     let make_slot = |reqs: Vec<LoginPermission>| {
         let slot = Slot::new(Gate {
+            #[cfg(any(windows, target_os = "android"))]
+            services: profiles::trust::Services::initial("https://example.invalid"),
             endpoint: "https://example.invalid".into(),
             cookie: HeaderValue::from_static("test"),
             http: reqwest::Client::new(),
@@ -366,6 +501,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             .insert(Uuid::new_v4(), slot.clone());
         slot
     };
+    let independently_approved = make_slot(vec![]);
     let s_plain_lan = make_slot(vec![
         LoginPermission::LanAndLocalhost,
         LoginPermission::PlaintextNetwork,
@@ -384,6 +520,12 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
 
     sessions.withdraw_permission(LoginPermission::LanAndLocalhost);
     assert!(*s_tls_lan.stop.borrow());
+    let from_preset = make_slot(vec![LoginPermission::OutboundNetwork]);
+    sessions.withdraw_presets();
+    assert!(*from_preset.stop.borrow());
+    assert!(!*independently_approved.stop.borrow());
+    sessions.withdraw(None);
+    assert!(*independently_approved.stop.borrow());
     assert!(sessions.state.active.lock().unwrap().is_empty());
 }
 

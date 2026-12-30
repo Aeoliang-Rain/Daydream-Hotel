@@ -63,8 +63,13 @@ export function useNetworkPrompt() {
         <DialogSurface>
           {r && (
             <DialogBody>
-              <DialogTitle>允许本次连接吗？</DialogTitle>
+              <DialogTitle>允许梦境在本次运行中连接此服务吗？</DialogTitle>
               <DialogContent>
+                {r.dreamName && (
+                  <p>
+                    梦境「<bdi>{r.dreamName}</bdi>」
+                  </p>
+                )}
                 <p>
                   {source[r.provider]} · {zones[r.zone]} · {protocols[r.protocol]}
                 </p>
@@ -72,18 +77,19 @@ export function useNetworkPrompt() {
                   <strong>{r.method}</strong> <bdi>{r.url}</bdi>
                 </p>
                 <p>
-                  用途为「{r.purpose}」。造梦者声明的数据包括{r.data.join("、")}。
+                  用途为「<bdi>{r.purpose}</bdi>」。造梦者声明的数据包括
+                  <bdi>{r.data.join("、")}</bdi>。
                 </p>
                 {r.cleartext && (
                   <p role="alert">此连接使用明文，传输内容可能被窃取或篡改。请勿发送私密内容。</p>
                 )}
                 {r.zone !== "netPublic" && <p>请确认当前网络与此服务的提供者可信。</p>}
-                <small>仅授权这一次连接。可在梦境的联网设置中随时断开。</small>
+                <small>仅限本次运行和此目标。在梦境的联网设置中可随时断开。</small>
               </DialogContent>
               <DialogActions>
                 <Button onClick={cancel}>取消</Button>
                 <Button appearance="primary" onClick={() => answer(true)}>
-                  允许本次连接
+                  允许本次运行
                 </Button>
               </DialogActions>
             </DialogBody>
@@ -119,9 +125,22 @@ function List({ product, dream }: { product: Product; dream: string }) {
     <fieldset className="stack" disabled={busy} style={{ border: 0, padding: 0, minWidth: 0 }}>
       {product === "traveler" ? (
         <div className="row">
-          <Button onClick={() => void update(api.disconnect, "当前账号在此梦境中的连接已停用。")}>
+          <Button
+            onClick={() =>
+              void update(async () => {
+                window.dispatchEvent(
+                  new CustomEvent("hotel-network-disconnect", { detail: dream }),
+                );
+                await api.disconnect();
+              }, "当前账号在此梦境中的连接已停用。")
+            }
+          >
             断开本梦境的所有连接
           </Button>
+          <small>
+            浏览器仅直连允许跨域的公网 HTTPS 服务，地址须使用
+            IP。局域网、本机和明文服务需要在原生客户端单独确认。
+          </small>
         </div>
       ) : (
         <small>
@@ -144,7 +163,7 @@ function List({ product, dream }: { product: Product; dream: string }) {
               .filter(Boolean);
             void update(
               () => api.save(options.digest, s.id, revision, items),
-              "地址已更新。新连接将重新请求授权。",
+              "地址已更新。新连接会重新核对目标和权限。",
             );
           }}
         >

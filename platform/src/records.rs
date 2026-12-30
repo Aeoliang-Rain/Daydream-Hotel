@@ -1,18 +1,19 @@
 //! Protocol 5 cloud databases. The hotel binds the package and principal
 //! before dispatch. Every access is scoped to one signed database and epoch.
 use crate::{Fault, Res, digest, history};
+use deadpool_postgres::Transaction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use deadpool_postgres::Transaction;
 use uuid::Uuid;
 
 pub(crate) mod attachment_access;
 mod mutation;
-pub(crate) use mutation::{Merge, PreparedMerge};
+pub(crate) use mutation::{FunctionRecord, Merge, PreparedMerge, check_scope};
 mod read;
 mod schema;
-use schema::{Schema, Sharing};
+pub(crate) mod sync;
+use schema::Schema;
 
 const BAD: Fault = Fault(400, "INVALID_RECORD");
 const DENY: Fault = Fault(403, "RECORD_DENIED");
@@ -22,8 +23,8 @@ const LIMIT: Fault = Fault(429, "RECORD_RATE_LIMIT");
 const SIZE: Fault = Fault(413, "RECORD_TOO_LARGE");
 const PAGE: usize = 32;
 
-pub(crate) fn validate(value: &Value, private: bool) -> Res<()> {
-    Schema::parse(value, private).map(|_| ())
+pub(crate) fn validate(value: &Value) -> Res<()> {
+    Schema::parse(value).map(|_| ())
 }
 
 // Data shape and privacy classification may not be silently reinterpreted
@@ -35,14 +36,21 @@ fn contract(db: &Value) -> Res<(String, Schema)> {
     if db["kind"] != "database" || db["location"] != "cloud" || db["encrypted"] != false {
         return Err(BAD);
     }
-    let private = match db["classification"].as_str() {
-        Some("private") if db["privacy"].is_object() => true,
-        Some("ordinary") if db["privacy"].is_null() => false,
+    match db["classification"].as_str() {
+        Some("private") if db["privacy"].is_object() => {}
+        Some("ordinary") if db["privacy"].is_null() => {}
         _ => return Err(BAD),
-    };
-    let schema = Schema::parse(&db["schema"], private)?;
+    }
+    // Privacy adds an independent read prompt, never a second row policy.
+    let schema = Schema::parse(&db["schema"])?;
     let mut shape = db["schema"].clone();
     shape.as_object_mut().ok_or(BAD)?.remove("queries");
+    // An explicit default is equivalent to an omitted default. Hash the
+    // resolved contract, never a request for a different permission.
+    for (name, table) in &schema.tables {
+        shape["tables"][name]["mode"] = json!(table.mode.name());
+        shape["tables"][name]["permission"] = json!(table.permission);
+    }
     let identity = json!([
         db["access"],
         db["classification"],
@@ -55,7 +63,28 @@ fn fingerprint(v: &Value) -> String {
     digest(v.to_string().as_bytes())
 }
 
-pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()> {
+pub(crate) fn preview(m: &Value) -> Res<Value> {
+    let mut out = json!({});
+    for db in m["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("schema").is_some())
+    {
+        let (_, schema) = contract(db)?;
+        let key = db["id"].as_str().ok_or(BAD)?;
+        out[key] = json!(
+            schema
+                .tables
+                .iter()
+                .map(|(name, table)| (name, table.description()))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, package: &str, m: &Value) -> Res<()> {
     let Some(resources) = m["resources"].as_array() else {
         return Ok(());
     };
@@ -70,7 +99,7 @@ pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()
                 return Err(Fault(409, "TABLE_MODE_DISABLED"));
             }
             modes.push(table.mode.name().to_owned());
-            tables[key] = json!(table.mode.name());
+            tables[key] = table.description();
         }
         t.execute("INSERT INTO managed_contract(dream,resource,shape,modes,tables) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
            &[&app,&name,&shape,&modes,&tables]).await?;
@@ -87,7 +116,7 @@ pub(crate) async fn publish(t: &Transaction<'_>, app: Uuid, m: &Value) -> Res<()
             }
         }
     }
-    Ok(())
+    mutation::publish_scopes(t, app, package, m).await
 }
 pub(crate) async fn function_contract(t: &Transaction<'_>, app: Uuid, db: &Value) -> Res<()> {
     if db["access"] != "function" || db["classification"] != "ordinary" {
@@ -170,14 +199,14 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value)
         if cmd != "recordPolicy" || d.get("modes").is_some() {
             return Err(BAD);
         }
-        let private = d["private"].as_bool().ok_or(BAD)?;
-        let shape = Schema::parse(draft, private)?;
+        d["private"].as_bool().ok_or(BAD)?;
+        let shape = Schema::parse(draft)?;
         let mut tables = BTreeMap::new();
         for (name, table) in shape.tables {
             if !current.modes.iter().any(|m| m == table.mode.name()) {
                 return Err(Fault(409, "TABLE_MODE_DISABLED"));
             }
-            tables.insert(name, table.mode.name());
+            tables.insert(name, table.description());
         }
         // Validation is advisory. Only a signed release can create tables
         // and it must independently recheck the policy inside its transaction.
@@ -208,7 +237,11 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value)
         .await?
         .get(0);
     if cmd == "recordPolicy" {
-        let offset = d.get("offset").map_or(Some(0), Value::as_i64).filter(|n| *n >= 0 && *n <= affected).ok_or(BAD)?;
+        let offset = d
+            .get("offset")
+            .map_or(Some(0), Value::as_i64)
+            .filter(|n| *n >= 0 && *n <= affected)
+            .ok_or(BAD)?;
         let rows=t.query("SELECT dream,resource,modes,tables FROM managed_contract WHERE NOT (modes <@ $1::text[]) ORDER BY dream,resource LIMIT 100 OFFSET $2",&[&modes,&offset]).await?;
         let mut result = json!(current);
         result["affected"] = json!(affected);
@@ -232,6 +265,7 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value)
     current.confirm_affected = None;
     t.execute("UPDATE managed_policy SET revision=$1,modes=$2,subscriptions=$3,interval_ms=$4,per_minute=$5",
         &[&current.revision,&current.modes,&current.subscriptions,&current.interval_ms,&current.per_minute]).await?;
+    sync::invalidate_disabled(t, &current.modes).await?;
     let result = json!(current);
     t.execute(
         "INSERT INTO event_log(actor,action,detail) VALUES ($1,'setRecordPolicy',$2)",
@@ -244,7 +278,7 @@ pub(crate) async fn policy(t: &Transaction<'_>, uid: Uuid, cmd: &str, d: &Value)
 struct Context<'a> {
     app: Uuid,
     actor: Uuid,
-    member: Uuid,
+    elevation: Option<mutation::Elevation>,
     db: &'a str,
     epoch: i64,
     schema: Schema,
@@ -262,17 +296,11 @@ impl Context<'_> {
         Ok(table)
     }
     async fn meter(&self, t: &Transaction<'_>, units: i32) -> Res<()> {
-        let row=t.query_one("INSERT INTO managed_meter AS m VALUES ($1,$2,floor(extract(epoch from clock_timestamp())/60)::bigint,$3)
-          ON CONFLICT(actor,dream) DO UPDATE SET minute=excluded.minute,units=CASE WHEN m.minute=excluded.minute THEN m.units+excluded.units ELSE excluded.units END RETURNING units",
-            &[&self.actor,&self.app,&units]).await?;
-        if row.get::<_, i32>(0) > self.cfg.per_minute {
-            return Err(LIMIT);
-        }
-        crate::control::enforce(t, self.actor, self.app, crate::control::Unit::Record).await
+        crate::control::meter_records_limited(t, self.actor, self.app, units, self.cfg.per_minute).await
     }
 }
-fn revision(row: Uuid, change: i64, acl: i64) -> String {
-    fingerprint(&json!([row, change, acl]))
+fn revision(row: Uuid, change: i64) -> String {
+    fingerprint(&json!([row, change]))
 }
 
 // Private resources require a hotel-issued, purpose-bound D07 decision.
@@ -296,10 +324,10 @@ pub(crate) async fn run(
     data: &Value,
 ) -> Res<Value> {
     let db = data["resource"].as_str().ok_or(BAD)?;
-    if m["resources"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped"))
-    {
+    if m["resources"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped")
+    }) {
         return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
     }
     let resource = m["resources"]
@@ -350,10 +378,10 @@ async fn context<'a>(
         return Err(BAD);
     }
     let db = data["resource"].as_str().ok_or(BAD)?;
-    if m["resources"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped"))
-    {
+    if m["resources"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|r| r["id"] == db && r["encryption"] == "server_password_wrapped")
+    }) {
         return Err(Fault(403, "PASSWORD_WRAPPED_UNREADABLE"));
     }
     let resource = m["resources"]
@@ -389,7 +417,7 @@ async fn context<'a>(
     Ok(Context {
         app,
         actor: uid,
-        member,
+        elevation: None,
         db,
         epoch,
         schema,

@@ -1,3 +1,5 @@
+import { businessLayer, notebookRoutes } from "./checks/business.mjs";
+import { personalSession } from "./checks/personal-confirmation.mjs";
 import { strict as assert } from "node:assert";
 import { createHash, sign, randomUUID as uuid } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -6,6 +8,7 @@ import {
   connectorAdministration,
   functionAdministration,
   functionApproval,
+  listConnectors,
 } from "./sdk/dist/functions.js";
 import { verifyProgram } from "./sdk/dist/program.js";
 import { fixtureSource } from "./checks/verify-source.mjs";
@@ -24,6 +27,7 @@ export async function prepareConnectors(root, handlePush) {
     ["traveler", "instance", "creator"].map((n) => [n, randomBytes(32).toString("hex")]),
   );
   const attempts = [];
+  const sends = [];
   const receipts = new Map();
   let server;
   function close() {
@@ -91,6 +95,19 @@ export async function prepareConnectors(root, handlePush) {
       async (req, res) => {
         if (handlePush && req.url.startsWith("/wake/")) return handlePush(req, res);
         const id = req.headers["idempotency-key"];
+        if (req.url === "/deliver") {
+          let text = "";
+          for await (const chunk of req) text += chunk;
+          const body = JSON.parse(text);
+          sends.push({ id, method: req.method, body, authorization: req.headers.authorization });
+          if (req.method !== "POST" || !id || id !== body.id || req.headers.authorization ||
+              req.headers.cookie || Object.keys(body).sort().join(",") !== "id,input")
+            return res.writeHead(400).end();
+          if (body.input.test === "redirect")
+            return res.writeHead(307, { Location: "/charges" }).end();
+          return res.writeHead(200, { "content-type": "application/json" })
+            .end(JSON.stringify({ id, accepted: true }));
+        }
         const payer = Object.keys(credentials).find(
           (k) => req.headers.authorization === `Bearer ${credentials[k]}`,
         );
@@ -114,12 +131,15 @@ export async function prepareConnectors(root, handlePush) {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const endpoint = `https://connector.test:${server.address().port}/charges`;
+    const delivery = new URL("/deliver", endpoint).href;
     const relayCa = readFileSync(file("ca.crt"), "utf8");
     const configure = (whitelist) =>
       writeFileSync(
         file("services.json"),
         JSON.stringify([
           { id: "test", endpoint, relayCa, address: "127.0.0.1", maxCost: 10, whitelist },
+          { id: "deliver", endpoint: delivery, relayCa, address: "127.0.0.1",
+            maxCost: 0, whitelist, outboundSend: true },
         ]),
       );
     configure(true);
@@ -133,6 +153,8 @@ export async function prepareConnectors(root, handlePush) {
       certificate: file("ca.crt"),
       credentials,
       attempts,
+      sends,
+      delivery,
       receipts,
       configure,
       endpoint,
@@ -178,7 +200,7 @@ function digest(pkg) {
     .digest("hex");
 }
 
-async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
+async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg, loginArgs }) {
   const { attempts, receipts, endpoint, credentials } = fixture;
   const service = structuredClone(pkg);
   service.version = "0.2.0";
@@ -209,6 +231,11 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
       ceiling: 10,
     },
   });
+  service.layers.main.requires = { bridge: 1 };
+  service.layers.bridge = businessLayer(service, [
+    ...notebookRoutes("invoice"),
+    { intent: "bill.pay", operation: name, input: { test: { $: "test" } }, display: "all" },
+  ], { issuer: 1 });
   const ctx = await publish(service, "4f".repeat(32), base);
   const dream = ctx.dream;
   const target = { dream, digest: ctx.digest, name, actionVersion: 1 };
@@ -219,14 +246,26 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
     policy = await admin.save({ ...policy, network });
   };
   const select = (payer, test = "ordinary") => ({ request: uuid(), input: { test }, payer });
-  const approved = functionApproval(rpc, ctx, "main");
-  const allow = (selection) => approved(name, 1, true, selection);
+  const logins = {
+    alice: await personalSession(loginArgs, "alice"),
+    bob: await personalSession(loginArgs, "bob"),
+  };
+  const proposal = (selection, subject = "alice") =>
+    cloudFunctions(logins[subject].call, ctx).requestCharge(name, 1, selection);
+  const allow = async (selection, subject = "alice") => {
+    const prompt = await proposal(selection, subject);
+    const shown = await logins[subject].decide(prompt, "payment", selection.request);
+    assert.equal(shown.action, name);
+    assert.equal(shown.package, ctx.digest);
+    assert.equal(shown.payer, selection.payer);
+    assert.deepEqual(shown.input, selection.input);
+  };
   const invoke = (s, status = 200, subject = "alice") =>
-    rpc("callFunction", { ...actor, ...s }, "traveler", status, subject);
+    logins[subject].call("callFunction", { ...actor, ...s }, status);
   const transport = (product) => (name, data) => rpc(name, data, product);
-  const caller = cloudFunctions(rpc, ctx);
+  const caller = cloudFunctions(logins.alice.call, ctx);
   const lookup = async (product, subject = "alice") =>
-    rpc("listConnectors", { dream }, product, 200, subject);
+    listConnectors((name, data) => rpc(name, data, product, 200, subject), dream);
   for (const product of ["admin", "studio", "traveler"]) {
     const visible = await lookup(product);
     assert.equal(visible.length, 1);
@@ -270,7 +309,7 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   // real administrator revocation before the first dispatch can acquire its
   // shared lock. This also verifies that timeout reconciliation is distinct.
   const held = select("instance");
-  await rpc("allowFunction", { ...actor, ...held, allow: true }, "traveler", 200, "bob");
+  await allow(held, "bob");
   const policyBefore = await rpc("sdkPolicy", {}, "admin");
   const gate = async (key) => {
     const until = Date.now() + 10000;
@@ -323,9 +362,41 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
     "admin",
   );
   console.log("Connector policy: revoked after reserve, no HTTP dispatch, held funds released OK");
+  const outboundLimit = async (runtime) => {
+    const { revision } = await rpc("sdkPolicy", {}, "admin");
+    await rpc("setQuota", { revision, scope: "instance", target: null, runtime }, "admin");
+  };
+  const limits = async () => (await rpc("check", { ...ctx, limits: true })).result;
+  try {
+    await outboundLimit({ connectorCostPerDay: 0 });
+    assert.equal((await limits()).remainingConnectorCost, 0);
+    const freeOnly = select("creator");
+    await allow(freeOnly);
+    assert.equal((await invoke(freeOnly, 429)).error, "CONNECTOR_DAILY_LIMIT");
+    assert.equal((await creator.charges("creator")).accounts[0].held, 0);
+    await outboundLimit({ connectorCallsPerMinute: 0 });
+    assert.equal((await limits()).remainingConnectorCalls, 0);
+    const paused = select("creator");
+    await allow(paused);
+    assert.equal((await invoke(paused, 429)).error, "CONNECTOR_RATE_LIMIT");
+    assert.equal((await creator.charges("creator")).accounts[0].held, 0);
+    const replay = await invoke(paused);
+    assert.equal(replay.replay, true);
+    assert.equal(replay.billing.state, "declined");
+    assert.equal(attempts.length, 0);
+  } finally {
+    await outboundLimit(null);
+  }
   const once = select("creator");
   assert.equal((await invoke(once, 403)).error, "PAYMENT_CONFIRMATION_REQUIRED");
+  await logins.alice.call("allowFunction", { ...actor, ...once, allow: true }, 403);
+  const cancelled = await proposal(once);
+  await invoke(once, 403);
+  await logins.alice.decide(cancelled, "payment", once.request, "cancel");
+  await invoke(once, 403);
   await allow(once);
+  const alternate = await personalSession(loginArgs, "alice");
+  await alternate.call("callFunction", { ...actor, ...once }, 403);
   await invoke({ ...once, input: { test: "changed" } }, 403);
   await invoke({ ...once, target: "https://example.test/" }, 400);
   await invoke({ ...once, payer: "instance" }, 403);
@@ -370,7 +441,19 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   await allow(lost);
   assert.equal((await invoke(lost, 503)).error, "CHARGE_PENDING");
   assert.equal((await hotel.charges("instance")).accounts[0].held, 10);
+  // The unresolved POST occupies the same UTC-day cap as settled charges,
+  // including other payers. GET reconciliation needs no fresh reservation.
+  const dailyUsage = async () => (await db.query(
+    "SELECT coalesce(sum(CASE WHEN state='pending' THEN ceiling ELSE cost END),0)::int AS n FROM connector_charge WHERE created>=date_trunc('day',clock_timestamp(),'UTC')",
+  )).rows[0].n;
+  await outboundLimit({ connectorCostPerDay: await dailyUsage() });
+  assert.equal((await limits()).remainingConnectorCost, 0);
+  const blocked = select("instance");
+  await allow(blocked);
+  assert.equal((await invoke(blocked, 429)).error, "CONNECTOR_DAILY_LIMIT");
+  assert.equal((await hotel.charges("instance")).accounts[0].held, 10);
   const resolved = await invoke(lost);
+  await outboundLimit(null);
   assert.equal(resolved.billing.state, "charged");
   assert.equal(resolved.replay, true);
   assert.deepEqual(
@@ -385,7 +468,7 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   const batch = Array.from({ length: 10 }, () => select("instance"));
   const subject = (i) => (i % 2 ? "bob" : "alice");
   for (const [i, op] of batch.entries())
-    await rpc("allowFunction", { ...actor, ...op, allow: true }, "traveler", 200, subject(i));
+    await allow(op, subject(i));
   const responses = await Promise.all(batch.map((op, i) => invoke(op, [200, 409], subject(i))));
   assert.equal(responses.filter((r) => r.billing?.state === "charged").length, 3);
   assert.equal(responses.filter((r) => r.error === "BUDGET_EXCEEDED").length, 7);
@@ -395,6 +478,31 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   assert.equal(ledger.accounts[0].held, 0);
   assert.equal(ledger.accounts[0].id, budget.key);
   await rpc("connectorCharges", { ...target, payer: "instance" }, "traveler", 403);
+  // Two people choose different funded keys. The shared ceiling allows
+  // exactly one new POST across the two otherwise independent accounts.
+  await hotel.revoke("instance", budget.key);
+  await hotel.grant("instance", 20, credentials.instance);
+  const independent = await creator.grant("creator", 20, credentials.creator);
+  const choices = [select("creator"), select("instance")];
+  const prior = attempts.length;
+  const usage = await dailyUsage();
+  await outboundLimit({ connectorCostPerDay: usage + 10 });
+  try {
+    for (const [i, op] of choices.entries()) await allow(op, subject(i));
+    const race = await Promise.all(choices.map((op, i) => invoke(op, [200, 429], subject(i))));
+    const winner = race.findIndex((r) => r.billing?.state === "charged");
+    assert.notEqual(winner, -1);
+    assert.equal(race[1 - winner].error, "CONNECTOR_DAILY_LIMIT");
+    assert.equal(race[winner].billing.payer, choices[winner].payer);
+    assert.equal((await invoke(choices[winner], 200, subject(winner))).replay, true);
+    assert.equal(attempts.length, prior + 1);
+    assert.equal(attempts.at(-1).payer, choices[winner].payer);
+    assert.equal(await dailyUsage(), usage + 10);
+    assert.equal((await limits()).remainingConnectorCost, 0);
+  } finally {
+    await outboundLimit(null);
+    await creator.revoke("creator", independent.key);
+  }
   await mode("approval");
   const pending = select("instance");
   await allow(pending);
@@ -434,7 +542,8 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   }, "studio");
   await publish(service, "51".repeat(32), undefined, { dream: other.id, source });
   for (const product of ["traveler", "studio", "admin"]) {
-    const original = await rpc("listConnectors", {}, product);
+    const original = await listConnectors(transport(product));
+    assert.deepEqual(await rpc("listConnectors", {}, product), { items: original });
     const page1 = await rpc("listConnectors", { pageSize: 1 }, product);
     assert.equal(page1.after, page1.items[0].dream);
     const page2 = await rpc("listConnectors", { pageSize: 1, after: page1.after }, product);
@@ -443,7 +552,7 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
     assert.equal(new Set(page2.items.map((item) => item.dream)).size, 1);
     assert.notEqual(page1.items[0].dream, page2.items[0].dream);
     const paged = [...page1.items, ...page2.items];
-    assert.deepEqual(paged, original.sort((a, b) => a.dream.localeCompare(b.dream)));
+    assert.deepEqual(paged, original);
   }
   await rpc("listConnectors", { pageSize: 0 }, "traveler", 400);
   console.log("PASS connector directory pagination, historical scopes and configuration refresh");
@@ -506,7 +615,8 @@ async function verifyCharges({ rpc, db, admin, publish, fixture, base, pkg }) {
   );
 }
 
-export async function verifyFunctions({ rpc, db, builder, instance, connectors }) {
+export async function verifyFunctions(loginArgs) {
+  const { rpc, db, builder, instance, connectors } = loginArgs;
   const admin = functionAdministration((name, data = {}) => rpc(name, data, "admin"));
   const settings = await admin.settings();
   assert.equal(settings.enabled, false);
@@ -525,7 +635,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
     "studio",
   );
   const pkg = JSON.parse(
-    readFileSync(new URL("./examples/points/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/points/dream.json", import.meta.url), "utf8"),
   );
   assert.equal(pkg.layers.issuer.kind, "wasm");
   const primary = { dream, source };
@@ -586,7 +696,13 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
       manifestVersion: 1,
       hostSdkVersion: "0.5.1",
     };
-    const listing = (await rpc("catalog")).find((v) => v.id === dream);
+    let listing;
+    for (let offset = 0; !listing; offset += 24) {
+      const list = await rpc("catalog", { limit: 24, offset, protocol: 5 });
+      listing = list.find((v) => v.id === dream);
+      if (list.length < 24) break;
+    }
+    assert.ok(listing);
     const managed = pkg.resources.some((r) => r.access === "owner");
     assert.equal(listing.manifest.managedRecords, managed);
     assert(!JSON.stringify(listing).includes(pkg.layers.issuer.body));
@@ -743,6 +859,9 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
   const replacement = structuredClone(pkg);
   replacement.version = "0.1.1";
   replacement.actions[0].version = 2;
+  replacement.layers.bridge = businessLayer(replacement, [{
+    intent: "visit.checkIn", operation: name, version: 2, source: "main", input: {}, display: "all",
+  }], { issuer: 1 });
   replacement.layers.viewer = { ...replacement.layers.main, allow: [] };
   const next = await publish(replacement, "4e".repeat(32), ctx.digest);
   const changed = { ...next, actionVersion: 2 };
@@ -809,7 +928,7 @@ export async function verifyFunctions({ rpc, db, builder, instance, connectors }
     0,
   );
   if (connectors)
-    await verifyCharges({ rpc, db, admin, publish, fixture: connectors, base: next.digest, pkg });
+    await verifyCharges({ rpc, db, admin, publish, fixture: connectors, base: next.digest, pkg, loginArgs });
   console.log(
     "Functions: signed hotel Wasm, default denial, package and frontend scope, two actors, concurrent daily claims, replay, grant revocation, generation, quota rollback and fuel audit",
   );

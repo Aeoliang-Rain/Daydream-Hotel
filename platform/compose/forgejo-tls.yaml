@@ -1,0 +1,18 @@
+# Optional certificate for the TLS stream inside an authenticated Studio
+# request. This does not publish the private repository or a Git port.
+services:
+  init:
+    environment:
+      DDH_FORGEJO_CERT: mounted
+  hotel:
+    volumes:
+      - type: bind
+        source: ${DDH_FORGEJO_CHAIN:?set path to community PEM chain}
+        target: /run/forge-tls/chain.pem
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${DDH_FORGEJO_KEY:?set path to community PEM key}
+        target: /run/forge-tls/key.pem
+        read_only: true
+        bind: { create_host_path: false }

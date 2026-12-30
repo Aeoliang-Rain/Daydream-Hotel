@@ -1,4 +1,4 @@
-import { attachments } from "./files.js";
+import { type UploadOptions, attachments } from "./files.js";
 import type { startCloudSession } from "./privacy.js";
 import { openMedia, packMedia } from "./private-media.js";
 // Trusted host APIs. Entries passed to device operations, including verified
@@ -28,7 +28,15 @@ type Delivery = { body: Packet["body"]; grant: Grant; author: Device; issuer: De
 type Actor = { instance: string; id: string };
 type Handle = { device: Device; generation: string };
 type Resize = (source: Uint8Array<ArrayBuffer>, edge: number) => Promise<Blob>;
+export type EncryptedUpload = Parameters<NonNullable<UploadOptions["beforeBegin"]>>[0] & {
+  dream: string;
+  folder: string;
+  vault: { item: string; revision: string; parent: string | null; device: string; digest: string };
+};
 type Host = {
+  /** Trusted picker and uploader make independent decisions. The ciphertext
+   * descriptor and target version never come from a guest. */
+  authorizeUpload?: (descriptor: EncryptedUpload, resource: Resource, file: File) => Promise<void>;
   check: () => void;
   current: (local: boolean) => Promise<Handle | null>;
   operation: <T>(op: string, generation: string, args: unknown) => Promise<T>;
@@ -283,14 +291,35 @@ export function storageHost(account: Actor, identity: RecordContext, host: Host)
         if (resource.kind === "folder") {
           if (!(value instanceof File)) throw invalid();
           const packed = await packMedia(value, host.resized);
+          const vault = {
+            item,
+            revision: context.revision,
+            parent,
+            device: here.device.deviceId,
+            digest: identity.digest,
+          };
           const channel = attachments({
             request: <T>(command: string, data: unknown) =>
-              send<T>(resource, here, command, data as object),
+              send<T>(
+                resource,
+                here,
+                command,
+                command === "fileBegin" ? { ...(data as object), vault } : (data as object),
+              ),
           });
           const request = crypto.randomUUID();
           context.file = await channel.upload(packed.body, {
             name: "sealed.bin",
             request,
+            beforeBegin: async (descriptor) => {
+              check();
+              await host.authorizeUpload?.(
+                { ...descriptor, vault, dream: identity.dream, folder: resource.id },
+                resource,
+                value,
+              );
+              check();
+            },
           });
           staged = { request, id: context.file };
           const hashes = [];

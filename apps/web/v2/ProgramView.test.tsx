@@ -2,8 +2,8 @@
 import { FluentProvider, webLightTheme } from "@fluentui/react-components";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import notes from "../../../platform/examples/notes/dream.json";
-import * as frontend from "../../../platform/examples/notes/frontend/main";
+import notes from "../../../platform/fixtures/programs/notes/dream.json";
+import * as frontend from "../../../platform/fixtures/programs/notes/frontend/main";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import type { Program } from "../../../platform/sdk/src/program";
 import { ProgramView } from "./ProgramView";
@@ -21,7 +21,13 @@ vi.mock("./connection", () => ({
   rpc,
   post: vi.fn(),
 }));
-vi.mock("./EditionStream", () => ({ watchEdition: () => () => {} }));
+const stream = vi.hoisted(() => vi.fn());
+vi.mock("./EditionStream", () => ({
+  watchEdition: (_binding: unknown, receive: (event: unknown) => void) => {
+    stream.mockImplementation(receive);
+    return () => stream.mockReset();
+  },
+}));
 
 afterEach(() => {
   cleanup();
@@ -32,7 +38,7 @@ afterEach(() => {
 });
 
 function openNotes() {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const rows = ["a", "b", "c", "d"];
   const methods: string[] = [];
   const reads: string[] = [];
@@ -107,6 +113,8 @@ function openNotes() {
         epoch: 1,
       }),
     );
+  const quit = vi.fn();
+  const renew = vi.fn(async (_draft?: string) => {});
   const mounted = render(
     <FluentProvider theme={webLightTheme}>
       <ProgramView
@@ -124,8 +132,8 @@ function openNotes() {
         backHandlers={new Map()}
         closers={new Map()}
         peerOpen={vi.fn()}
-        quit={vi.fn()}
-        renew={vi.fn()}
+        quit={quit}
+        renew={renew}
       />
     </FluentProvider>,
   );
@@ -135,7 +143,7 @@ function openNotes() {
     pending = undefined;
     await act(async () => finish(error));
   };
-  return { reply, methods, reads, routes, send, terminated, unmount: mounted.unmount };
+  return { reply, methods, reads, routes, send, terminated, quit, renew, unmount: mounted.unmount };
 }
 
 const opened = ["init", "connect", "receive", "view"];
@@ -312,4 +320,84 @@ it("keeps a draft editable across keyboard resizes while blocking actions until 
   await notes.reply();
   expect(save.disabled).toBe(false);
   expect(field().value).toBe("ab");
+});
+
+async function draftedNotes() {
+  const notes = openNotes();
+  await notes.reply();
+  await notes.reply();
+  const input = screen.getByRole<HTMLInputElement>("textbox", { name: "写一条便笺" });
+  fireEvent.input(input, { target: { value: "待保存的内容" } });
+  return { ...notes, input };
+}
+
+it("deduplicates upgrade notices, stops new guest actions and lets a revocation win", async () => {
+  const running = await draftedNotes();
+  const notice = { state: "UPDATE_AVAILABLE", epoch: 1, target: "b".repeat(64) };
+  act(() => {
+    stream(notice);
+    stream(notice);
+  });
+  expect(screen.getAllByText("有新版本，可稍后更新")).toHaveLength(1);
+  expect(running.terminated).not.toHaveBeenCalled();
+  expect(running.renew).not.toHaveBeenCalled();
+  act(() => {
+    stream({ ...notice, state: "UPDATE_REQUIRED" });
+    stream({ ...notice, state: "UPDATE_REQUIRED" });
+  });
+  expect(running.terminated).toHaveBeenCalledOnce();
+  expect(running.input.value).toBe("待保存的内容");
+  fireEvent.click(screen.getByRole("button", { name: "保存到本机" }));
+  expect(running.methods).toEqual(opened);
+  act(() => {
+    stream({ state: "VERSION_REVOKED" });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(31000);
+  });
+  expect(running.renew).not.toHaveBeenCalled();
+  expect(running.quit).toHaveBeenCalledOnce();
+  expect(running.reads).toEqual(["notes.list"]);
+});
+
+it("preserves an input through refusal and only retries after a new gesture", async () => {
+  const running = await draftedNotes();
+  running.renew.mockRejectedValueOnce(Error("DREAM_TERMS_REQUIRED"));
+  act(() => {
+    stream({ state: "UPDATE_REQUIRED" });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30001);
+  });
+  expect(running.renew).toHaveBeenCalledExactlyOnceWith("待保存的内容");
+  expect(screen.getByRole("alert").textContent).toMatch(/确认本版梦境协议/);
+  expect(running.input.value).toBe("待保存的内容");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30001);
+  });
+  expect(running.renew).toHaveBeenCalledOnce();
+  await act(async () => {
+    fireEvent.click(screen.getByText("重新打开"));
+  });
+  expect(running.renew).toHaveBeenNthCalledWith(2, "待保存的内容");
+  expect(running.methods).toEqual(opened);
+});
+
+it("wakes a server check at the deadline and never treats the local clock as authority", async () => {
+  const running = await draftedNotes();
+  const deadline = Math.floor(Date.now() / 1000) + 2;
+  const next = { state: "UPDATE_AVAILABLE", epoch: 1, target: "b".repeat(64), deadline };
+  const probe = vi.fn(async () => ({ state: "CURRENT", epoch: 1 }));
+  rpc.mockImplementationOnce(probe);
+  act(() => {
+    stream(next);
+  });
+  expect(running.terminated).not.toHaveBeenCalled();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2100);
+  });
+  expect(probe).toHaveBeenCalledOnce();
+  expect(screen.queryByText("重新打开")).toBeNull();
+  expect(running.terminated).not.toHaveBeenCalled();
+  expect(running.input.value).toBe("待保存的内容");
 });

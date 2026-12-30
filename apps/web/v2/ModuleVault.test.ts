@@ -6,7 +6,12 @@ import { processStep } from "./ServiceBridge";
 const host = vi.hoisted(() => ({ native: true, rpc: vi.fn() }));
 vi.mock("./connection", () => host);
 
-function fixture() {
+function fixture(
+  authorization: { ticket: string; dreamCall?: string } = {
+    ticket: "fresh",
+    dreamCall: "approved-call",
+  },
+) {
   const object = "22222222-2222-4222-8222-222222222222";
   const declaration = {
     action: "journal.read",
@@ -58,7 +63,7 @@ function fixture() {
   );
   const invoke = vi.fn(async (op: string, _d: Record<string, unknown>) => {
     if (op === "compute.step") return { access: challenge };
-    if (op === "compute.authorize") return { ticket: "fresh" };
+    if (op === "compute.authorize") return authorization;
     if (op === "compute.reply") return { result: { value: "done" } };
   });
   const ask = vi.fn(async () => true);
@@ -111,7 +116,8 @@ describe("protected records behind a module approval", () => {
     expect(ask).not.toHaveBeenCalled();
   });
   it("requires a fresh foreground approval on every step, independent of guest fields", async () => {
-    const { local, storage, challenge, data, run, ask, options, invoke, valid } = fixture();
+    const { local, storage, challenge, data, run, ask, options, invoke, execute, valid } =
+      fixture();
     await expect(data.read(challenge.call.input)).rejects.toThrow("VAULT_LOCKED");
     options.gesture = false;
     await expect(run()).rejects.toThrow("FOREGROUND_REQUIRED");
@@ -124,6 +130,9 @@ describe("protected records behind a module approval", () => {
     expect(local).not.toHaveBeenCalled();
     expect(storage.open).not.toHaveBeenCalled();
     expect(await run()).toEqual({ result: { value: "done" } });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledWith(challenge.call, "recorder", "approved-call");
+    expect(local).toHaveBeenCalledWith("vault", challenge.call.input.operation, true);
     expect(local).toHaveBeenCalledTimes(1);
     expect(storage.open).toHaveBeenCalledTimes(1);
     expect(invoke).toHaveBeenLastCalledWith(
@@ -138,6 +147,21 @@ describe("protected records behind a module approval", () => {
     expect(local).toHaveBeenCalledTimes(1);
     expect(storage.open).toHaveBeenCalledTimes(1);
   });
+  it.each([{ ticket: "fresh" }, { ticket: "one", dreamCall: "approved-call" }])(
+    "cancels incomplete or stale authorization %j before vault access",
+    async (approval) => {
+      const { run, invoke, execute, local, storage } = fixture(approval);
+      await expect(run()).rejects.toThrow("SESSION_CLOSED");
+      expect(invoke.mock.calls.map(([op]) => op)).toEqual([
+        "compute.step",
+        "compute.authorize",
+        "compute.cancel",
+      ]);
+      expect(execute).not.toHaveBeenCalled();
+      expect(local).not.toHaveBeenCalled();
+      expect(storage.open).not.toHaveBeenCalled();
+    },
+  );
   it("drops a read on revocation during decryption", async () => {
     const { data, storage, run, invoke } = fixture();
     storage.open.mockImplementationOnce(async () => {
@@ -145,6 +169,7 @@ describe("protected records behind a module approval", () => {
       return 42;
     });
     await expect(run()).rejects.toThrow("SESSION_CLOSED");
+    expect(storage.open).toHaveBeenCalledTimes(1);
     expect(invoke.mock.calls.at(-1)).toEqual(["compute.cancel", { id: "a" }]);
     expect(invoke.mock.calls.some(([op]) => op === "compute.reply")).toBe(false);
   });
@@ -152,6 +177,7 @@ describe("protected records behind a module approval", () => {
     const { local, storage, run, invoke } = fixture();
     local.mockRejectedValueOnce(new Error("VAULT_LOCKED"));
     await expect(run()).rejects.toThrow("VAULT_LOCKED");
+    expect(local).toHaveBeenCalledTimes(1);
     expect(storage.open).not.toHaveBeenCalled();
     expect(invoke.mock.calls.at(-1)).toEqual(["compute.cancel", { id: "a" }]);
   });

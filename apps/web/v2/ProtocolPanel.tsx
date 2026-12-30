@@ -22,17 +22,9 @@ import { useDialogFocusRestore } from "./dialogFocus";
 
 const states: Record<ProtocolStatus, string> = {
   default: "默认支持",
-  configured: "部署配置保留",
   held: "安全停用",
-  pinned: "手动保留",
-  disabled: "未开启",
-  unavailable: "当前宿主未提供适配器",
 };
 const titles: Record<ProtocolOperation, string> = {
-  rollover: "预览下一代升级影响",
-  pin: "保留此代协议",
-  disable: "关闭此代协议",
-  reset: "恢复部署默认值",
   hold: "安全停用",
   release: "解除安全停用",
 };
@@ -83,23 +75,13 @@ export function ProtocolPanel({ run, refresh }: Props) {
       await refresh();
     });
   }
-  const ops: ProtocolOperation[] = [];
-  if (row?.available) {
-    if (row.status === "held") ops.push("release");
-    else {
-      if (row.rolling) ops.push("rollover");
-      if (row.pin !== true) ops.push("pin");
-      if (row.pin !== null) ops.push("reset");
-      if (row.enabled) ops.push("disable");
-      ops.push("hold");
-    }
-  }
+  const op = row?.status === "held" ? "release" : "hold";
   return (
     <section className="stack" aria-label="梦境通信协议">
       <h2>梦境通信协议</h2>
       <p>
-        酒店默认支持当前和上一代协议。手动保留随升级延续，安全停用优先。协议代次与 SDK
-        包版本、清单格式分别管理。
+        酒店支持当前协议。协议代次、SDK 包版本与清单格式分别管理。
+        安全停用协议会影响使用它的所有梦境。
       </p>
       <div className="row">
         <Button
@@ -134,14 +116,11 @@ export function ProtocolPanel({ run, refresh }: Props) {
           </Select>
         </Field>
       )}
-      {row && !row.available && <p>请更新酒店服务，或请造梦者发布兼容版本。</p>}
       {row && (
         <div className="row">
-          {ops.map((op) => (
-            <Button disabled={busy} key={op} onClick={() => preview(op)}>
-              {titles[op]}
-            </Button>
-          ))}
+          <Button disabled={busy} onClick={() => preview(op)}>
+            {titles[op]}
+          </Button>
         </div>
       )}
       {msg && <output>{msg}</output>}
@@ -163,15 +142,9 @@ export function ProtocolPanel({ run, refresh }: Props) {
                 <p>
                   {states[review.from]} → {states[review.to]}
                 </p>
-                {review.operation === "rollover" ? (
-                  <p>
-                    升级到下一代协议后，此代将退出默认支持范围。可提前手动保留。本次预览不会修改设置。
-                  </p>
-                ) : (
-                  <p>
-                    操作需要最近两分钟内重新验证身份。停用后，在线梦境的后续请求会被拒绝。离线副本在重新联网时复核，原有离线许可仍受有效期限制。
-                  </p>
-                )}
+                <p>
+                  操作需要最近两分钟内重新验证身份。停用后，在线梦境的后续请求会被拒绝。离线副本在重新联网时复核，原有离线许可仍受有效期限制。
+                </p>
                 <p>
                   涉及 {review.versions} 个仍有效的版本，覆盖 {review.travelers}{" "}
                   位已获打开权限的旅者。同一旅者在总数中只计一次。
@@ -192,13 +165,11 @@ export function ProtocolPanel({ run, refresh }: Props) {
               </DialogContent>
               <DialogActions>
                 <Button disabled={busy} onClick={() => inspect(undefined)}>
-                  {review.operation === "rollover" ? "关闭" : "取消"}
+                  取消
                 </Button>
-                {review.operation !== "rollover" && (
-                  <Button disabled={busy} appearance="primary" onClick={() => apply(review)}>
-                    确认{titles[review.operation]}
-                  </Button>
-                )}
+                <Button disabled={busy} appearance="primary" onClick={() => apply(review)}>
+                  确认{titles[review.operation]}
+                </Button>
               </DialogActions>
             </DialogBody>
           )}

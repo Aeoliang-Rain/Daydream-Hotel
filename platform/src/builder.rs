@@ -2,115 +2,25 @@
 use super::*;
 use deadpool_postgres::Pool;
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Book {
-    title: String,
-    author: String,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Manifest {
-    format: String,
-    version: String,
-    sdk: i32,
-    #[serde(
-        rename = "protocolVersion",
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    protocol: Option<i32>,
-    #[serde(
-        rename = "manifestVersion",
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    manifest: Option<i32>,
-    #[serde(
-        rename = "sdkVersion",
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    developer_sdk: Option<String>,
-    books: Vec<Book>,
-}
-// Optional declarations may be absent but never null or coerced.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
 fn invalid() -> Fault {
     Fault(400, "INVALID_PACKAGE")
 }
-fn text(s: &str, max: usize) -> bool {
-    !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control)
-}
-pub(crate) fn compile(bytes: &[u8]) -> Res<Value> {
-    if bytes.len() > program::MAX {
-        return Err(invalid());
-    }
-    #[derive(Deserialize)]
-    struct Format {
-        format: String,
-    }
-    if serde_json::from_slice::<Format>(bytes).is_ok_and(|m| m.format == program::FORMAT) {
-        return program::compile(bytes);
-    }
-    if bytes.len() > 32768 {
-        return Err(invalid());
-    }
-    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if m.format != format!("daydream.library/{LIBRARY_MANIFEST}")
-        || m.manifest.is_some_and(|v| v != LIBRARY_MANIFEST)
-        || m.protocol.is_some_and(|v| v != m.sdk)
-        || m.developer_sdk
-            .as_deref()
-            .is_some_and(|v| v.len() > 128 || semver::Version::parse(v).is_err())
-        || !LIBRARY_PROTOCOLS.contains(&m.sdk)
-        || m.books.is_empty()
-        || m.books.len() > 100
-        || !m
-            .books
-            .iter()
-            .all(|b| text(&b.title, 240) && text(&b.author, 160))
-        || !text(&m.version, 48)
-        || !m
-            .version
-            .bytes()
-            .all(|v| v.is_ascii_alphanumeric() || b".-+".contains(&v))
-    {
-        return Err(invalid());
-    }
-    serde_json::to_value(m).map_err(|_| invalid())
-}
+pub(crate) use crate::program::compile;
 
 mod source;
 pub(crate) use source::{Publication, Sources};
-fn message(instance: Uuid, app: Uuid, revision: &str, source: &str, hash: &str) -> Vec<u8> {
-    format!("ddh-library-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}").into_bytes()
-}
 pub(crate) fn signed_message(
-    m: &Value,
     instance: Uuid,
     app: Uuid,
     revision: &str,
     source: &str,
     hash: &str,
 ) -> Vec<u8> {
-    if m["format"] == program::FORMAT {
-        return format!("ddh-program-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}")
-            .into_bytes();
-    }
-    message(instance, app, revision, source, hash)
+    format!("ddh-program-v1\n{instance}\n{app}\n{revision}\n{source}\n{hash}").into_bytes()
 }
 pub(crate) fn validate(public: &[u8], signature: &[u8], bytes: &[u8]) -> Res<()> {
     UnparsedPublicKey::new(&ED25519, public)
@@ -214,7 +124,7 @@ pub async fn verify(
     validate(
         pub_key,
         &sig.ok_or(invalid())?,
-        &signed_message(&m, instance, app, &rev, &source, h),
+        &signed_message(instance, app, &rev, &source, h),
     )?;
     if let Ok(mut cache) = verified_cache().lock() {
         if cache.len() >= MAX_VERIFIED_MANIFESTS {
@@ -238,13 +148,7 @@ pub async fn verify(
 mod isolated;
 pub(crate) mod rust;
 pub(crate) fn compile_source(bytes: &[u8]) -> Res<Value> {
-    if bytes.len() > program::MAX {
-        return Err(invalid());
-    }
-    if serde_json::from_slice::<Value>(bytes).is_ok_and(|v| v["format"] == program::FORMAT) {
-        return program::parse(bytes, true);
-    }
-    compile(bytes)
+    program::parse(bytes, true)
 }
 pub use isolated::compiler;
 const FORBIDDEN_ENV: &[&str] = &[
@@ -369,13 +273,13 @@ pub async fn start() {
 mod jobs;
 pub(crate) use jobs::{cancel, enqueue};
 // Every compute backend goes through the same Wasm ABI check. A local
-// forwarding policy may only contain the SDK's fixed adapter and two lists of
-// names. It cannot act as a compute backend. No guest code is executed here.
+// JS business rule may only contain the fixed constructor and canonical data. It cannot act as a compute backend. No guest code is executed here.
 async fn validate_modules(m: &Value) -> Res<()> {
     if m["format"] != program::FORMAT {
-        return Ok(());
+        return Err(invalid());
     }
     let mib = m["requirements"]["memoryMiB"].as_u64().unwrap_or_default();
+    crate::device_runtime::business::validate(m).map_err(|_| Fault(400,"INVALID_MODULE"))?;
     let mut policy_seen = false;
     for (id, layer) in m["layers"].as_object().ok_or_else(invalid)? {
         if layer["role"] == "frontend" {
@@ -408,7 +312,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn every_shipped_example_passes_offline_artifact_validation() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/programs");
         let mut checked = Vec::new();
         for folder in std::fs::read_dir(dir).unwrap() {
             let file = folder.unwrap().path().join("dream.json");
@@ -422,12 +326,12 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{file:?}: {}", e.1));
             checked.push(file);
         }
-        assert!(checked.len() >= 19);
+        assert!(checked.len() >= 18);
     }
 
     #[tokio::test]
-    async fn policy_is_a_fixed_adapter_with_declared_resource_names_only() {
-        let m = compile(include_bytes!("../examples/keepsake/dream.json")).unwrap();
+    async fn signed_policy_has_canonical_routes_resources_and_business_constructor() {
+        let m = compile(include_bytes!("../fixtures/programs/keepsake/dream.json")).unwrap();
         let bytes = URL_SAFE_NO_PAD
             .decode(m["layers"]["bridge"]["body"].as_str().unwrap())
             .unwrap();
@@ -435,7 +339,7 @@ mod tests {
         for changed in [
             source.replace("journal", "unknownResource"),
             source.replace("journal", "cycle"),
-            source.replace("return denied", "return null"),
+            source.replace("Hotel.local(", "Hotel.unchecked("),
             "var Dream = {};".to_owned(),
         ] {
             assert_ne!(source, changed);
@@ -454,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn signing_checks_the_abi_of_every_executable_backend() {
-        let m = compile(include_bytes!("../examples/relay/dream.json")).unwrap();
+        let m = compile(include_bytes!("../fixtures/programs/relay/dream.json")).unwrap();
         validate_modules(&m).await.unwrap();
         for name in ["notebook", "issuer"] {
             // A valid Wasm header and matching hash do not provide the hotel ABI.
@@ -470,87 +374,63 @@ mod tests {
         }
     }
     #[test]
-    fn signed_protocol_four_remains_byte_compatible() {
-        let f: Value =
-            serde_json::from_str(include_str!("../examples/library/protocol4.fixture.json"))
-                .unwrap();
-        let get = |key: &str| f[key].as_str().unwrap();
-        let m = compile(include_bytes!("../examples/library/dream.json")).unwrap();
-        assert_eq!(m, f["manifest"]);
-        assert_eq!(m["sdk"], 4);
-        let h = digest(&serde_json::to_vec(&m).unwrap());
-        assert_eq!(get("digest"), h);
-        let public = URL_SAFE_NO_PAD.decode(get("publicKey")).unwrap();
-        assert_eq!(get("signature").len(), 128);
-        let signature = get("signature")
-            .as_bytes()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
-            .collect::<Vec<_>>();
-        let msg = message(
-            get("instance").parse().unwrap(),
-            get("dream").parse().unwrap(),
-            get("revision"),
-            get("source"),
-            &h,
-        );
-        validate(&public, &signature, &msg).unwrap();
-        let mut changed = msg;
-        changed.push(0);
-        assert!(validate(&public, &signature, &changed).is_err());
+    fn current_signature_binds_origin_project_revision_and_contents() {
+        let m = compile(include_bytes!("../fixtures/programs/manual/dream.json")).unwrap();
+        let digest = program::package_digest(&m).unwrap();
+        let revision = "f".repeat(40);
+        let source = "https://github.com/owner/notes";
+        let instance = Uuid::new_v4();
+        let app = Uuid::new_v4();
+        let key = Ed25519KeyPair::from_seed_unchecked(&[1u8; 32]).unwrap();
+        let message = signed_message(instance, app, &revision, source, &digest);
+        let sig = key.sign(&message);
+        let verify = |data: &[u8]| validate(key.public_key().as_ref(), sig.as_ref(), data);
+        verify(&message).unwrap();
+        for changed in [
+            signed_message(app, instance, &revision, source, &digest),
+            signed_message(instance, app, &"a".repeat(40), source, &digest),
+            signed_message(instance, app, &revision, "https://github.com/owner/other", &digest),
+            signed_message(instance, app, &revision, source, &"0".repeat(64)),
+        ] {
+            assert!(verify(&changed).is_err());
+        }
         let release: Value = serde_json::from_str(include_str!("../release.json")).unwrap();
         assert_eq!(release["softwareVersion"], VERSION);
         assert_eq!(release["protocolVersion"], PROTOCOL);
-        assert_eq!(
-            release["formats"]["daydream.library"]["manifestVersion"],
-            LIBRARY_MANIFEST
-        );
-        assert_eq!(
-            release["formats"]["daydream.library"]["protocols"],
-            json!(LIBRARY_PROTOCOLS)
-        );
+        assert_eq!(release["defaultProtocols"], json!([PROTOCOL]));
+        assert_eq!(release["formats"], json!({
+            "daydream.dream": {"manifestVersion": PROGRAM_MANIFEST, "protocols": [PROTOCOL]}
+        }));
     }
+
     #[test]
-    fn data_only() {
-        let sample = include_bytes!("../examples/library/dream.json");
-        let mut m = compile(sample).unwrap();
-        let mut explicit = m.clone();
-        explicit["manifestVersion"] = json!(1);
-        explicit["protocolVersion"] = json!(4);
-        // A package API change by itself does not choose another wire protocol.
+    fn metadata_is_validated_independently_of_the_wire_protocol() {
+        let mut m = compile(include_bytes!("../fixtures/programs/manual/dream.json")).unwrap();
         for version in ["0.4.1", "1.0.0", "7.2.0-alpha.1+test"] {
-            explicit["sdkVersion"] = json!(version);
-            assert_eq!(
-                compile(&serde_json::to_vec(&explicit).unwrap()).unwrap(),
-                explicit
-            );
+            m["sdkVersion"] = json!(version);
+            assert_eq!(compile(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
         }
         for (field, bad) in [
-            ("protocolVersion", json!(5)),
-            ("manifestVersion", json!(4)),
+            ("sdk", json!(4)),
+            ("protocolVersion", json!(PROTOCOL + 1)),
+            ("manifestVersion", json!(PROGRAM_MANIFEST + 1)),
             ("manifestVersion", Value::Null),
             ("sdkVersion", json!(4)),
             ("sdkVersion", json!("1.0")),
+            ("script", json!("no")),
+            ("format", json!("daydream.dream/2")),
         ] {
-            let mut invalid = explicit.clone();
+            let mut invalid = m.clone();
             invalid[field] = bad;
-            assert!(compile(&serde_json::to_vec(&invalid).unwrap()).is_err());
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            assert!(compile(&bytes).is_err());
+            assert!(compile_source(&bytes).is_err());
         }
-        m["sdk"] = json!(3);
-        assert_eq!(compile(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
-        for field in [json!(5), json!(0), json!("0.4.1")] {
-            m["sdk"] = field;
-            assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
-        }
-        m["sdk"] = json!(4);
-        m["format"] = json!("daydream.library/2");
-        assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
-        m["format"] = json!("daydream.library/1");
-        m["script"] = json!("no");
-        assert!(compile(&serde_json::to_vec(&m).unwrap()).is_err());
-        assert!(compile(&[0; 32769]).is_err());
+        assert!(compile(&vec![b' '; program::MAX + 1]).is_err());
+    }
+
+    #[test]
+    fn only_fixed_repository_sources_are_accepted() {
         for repo in [
             "https://other.test/a/b",
             "https://github.com/a%2fb/c",
@@ -566,12 +446,12 @@ mod tests {
         assert_eq!(
             source::raw_url(
                 None,
-                "https://github.com/owner/name/tree/HEAD/examples/library",
+                "https://github.com/owner/name/tree/HEAD/fixtures/programs/manual",
                 &rev
             )
             .unwrap(),
             format!(
-                "https://raw.githubusercontent.com/owner/name/{rev}/examples/library/dream.json"
+                "https://raw.githubusercontent.com/owner/name/{rev}/fixtures/programs/manual/dream.json"
             )
         );
     }

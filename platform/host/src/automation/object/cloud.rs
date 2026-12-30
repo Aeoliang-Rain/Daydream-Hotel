@@ -7,6 +7,7 @@ async fn call(s: &Shared, a: &Action, command: &str, data: &Value) -> Outcome<Va
         let lock = s.connection.lock().await;
         let c = lock.as_ref().ok_or_else(stale)?;
         valid(c, a)?;
+        c.binding.services.require(crate::Service::Identity)?;
         let cookie = c.session.as_ref().ok_or_else(stale)?;
         let privacy = c.privacy.as_ref().ok_or_else(denied)?;
         let mut body = data.clone();

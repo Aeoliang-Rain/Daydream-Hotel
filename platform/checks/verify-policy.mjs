@@ -155,6 +155,17 @@ export async function verifyPolicy(args) {
   assert.equal(compute.computeMemoryMiB, 8);
   assert.equal(compute.computeTimeMs, 1250);
   assert.equal(compute.computeIdleMs, 2000);
+  await budget("instance", null, { computeMemoryMiB: 6, computeTimeMs: 980, recordsPerMinute: 0 });
+  const instance = (await call(users[0])("capabilities", { dream })).runtime;
+  assert.equal(instance.computeMemoryMiB, 6);
+  assert.equal(instance.computeTimeMs, 980);
+  assert.equal(instance.computeBuffer, 10000);
+  assert.equal(instance.computeOutput, 900);
+  assert.equal(instance.remainingRecordUnits, 0);
+  await assert.rejects(a.list(selection), /RECORD_RATE_LIMIT/);
+  await assert.rejects(b.list(selection), /RECORD_RATE_LIMIT/);
+  await budget("instance", null, null);
+  await a.list(selection);
   console.log("Compute limits combine the hotel, traveler, dream and member rules");
   await budget("dream", dream, { subscriptions: 1 }, "studio", 403);
   await budget("member", person, { subscriptions: 1 }, "studio", 403);
@@ -184,6 +195,12 @@ export async function verifyPolicy(args) {
   );
   await clients[winner].unsubscribe(race[winner].value.cursor);
   assert.equal((await liveLimits()).remainingSubscriptions, 1);
+  const active = await clients[winner].subscribe(selection);
+  const tightened = await budget("dream", dream, { subscriptions: 0 });
+  assert.equal(tightened.stopped.closedSubscriptions, 1);
+  assert.equal((await liveLimits()).remainingSubscriptions, 0);
+  await clients[winner].unsubscribe(active.cursor);
+  await budget("dream", dream, { subscriptions: 1, intervalMs: 1100, uploadBytes: 8192 });
   await assert.rejects(
     call(users[0])("check", { ...ctx, epoch: ctx.epoch + 1, limits: true }),
     /DATA_GENERATION_CHANGED/,
@@ -210,6 +227,60 @@ export async function verifyPolicy(args) {
   await budget("member", principal, null, "studio");
   await budget("person", person, null);
   await budget("dream", dream, null);
+  // No user or dream is individually at its limit. Each accepted cloud
+  // merge must nevertheless spend one slot from the single hotel meter.
+  const second = await signedExample(args, "tandem", "共同预算", "policybudget");
+  await call(users[1])("allowProgram", {
+    dream: second.dream, digest: second.digest, allow: ["localCompute", "read", "write"],
+  });
+  second.epoch = (await call(users[1])("open", second)).epoch;
+  const contenders = [ctx, second].map((project, i) => {
+    const send = call(users[i]);
+    return {
+      records: cloudRecords(send, project, "itinerary"),
+      limits: async () => (await send("check", { ...project, limits: true })).result,
+      approve: () => functionApproval(send, project, "main")("journey.advance", 1, true),
+      invoke: (row) => cloudFunctions(send, project).merge("journey.advance", 1, row, {}),
+    };
+  });
+  revision = (await settings()).revision;
+  try {
+    const live = (await db.query(
+      "SELECT count(*)::int AS n FROM managed_subscription WHERE generation=(SELECT epoch FROM hotel_instance) AND touched>=clock_timestamp()-interval '5 minutes'",
+    )).rows[0].n;
+    await budget("instance", null, { subscriptions: live + 1 });
+    const results = await Promise.allSettled(contenders.map((p) => p.records.subscribe(selection)));
+    const held = results.findIndex((entry) => entry.status === "fulfilled");
+    assert.notEqual(held, -1);
+    assert.equal(results[1 - held].reason.message, "SUBSCRIPTION_LIMIT");
+    assert.equal((await contenders[1 - held].limits()).remainingSubscriptions, 0);
+    await contenders[held].records.unsubscribe(results[held].value.cursor);
+    assert.equal((await contenders[1 - held].limits()).remainingSubscriptions, 1);
+    const rows = await Promise.all(contenders.map(async (p) => {
+      await p.approve();
+      return (await p.records.commit([
+        { kind: "create", table, values: { title: "预算内行程", steps: 0 } },
+      ])).changes[0];
+    }));
+    const offset = Date.now() % 60000;
+    if (offset > 50000) await delay(60100 - offset);
+    const baseline = (await db.query(
+      "SELECT coalesce(sum(units),0)::int AS n FROM function_meter WHERE operation='' AND minute=floor(extract(epoch from clock_timestamp())/60)::bigint",
+    )).rows[0].n;
+    await budget("instance", null, { functionsPerMinute: baseline + 1 });
+    const actions = await Promise.allSettled(contenders.map((p, i) => p.invoke(rows[i])));
+    const done = actions.findIndex((x) => x.status === "fulfilled");
+    assert.notEqual(done, -1);
+    assert.equal(actions[1 - done].reason.message, "FUNCTION_RATE_LIMIT");
+    for (const p of contenders) {
+      assert.equal((await p.limits()).remainingFunctions, 0);
+      await p.records.list(selection);
+    }
+    await budget("instance", null, null);
+    await contenders[1 - done].invoke(rows[1 - done]);
+  } finally {
+    await budget("instance", null, null);
+  }
   await rpc("setFunctionPolicy", { ...policy, revision: changed.revision }, "admin");
   const report = await settings("studio");
   assert(report.audit.some((e) => e.action === "setQuota"));
@@ -255,6 +326,7 @@ export async function verifyPolicy(args) {
   await delegate("setMembership", { person: principal, roles: [], groups: [] }, 403);
   await delegate("setSdkPolicy", { cap, rules: [] }, 403);
   await delegate("setQuota", { scope: "person", target: person, runtime: null }, 403);
+  await delegate("setQuota", { scope: "instance", target: null, runtime: null }, 403);
   const limited = { scope: "member", target: principal, runtime: { functionsPerMinute: 0 } };
   revision = (await delegate("setQuota", limited)).revision;
   await grant(["policy"]);

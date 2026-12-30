@@ -1,0 +1,12 @@
+# Optional root used by the server-side account connection to the TLS edge.
+# The installer accepts a single public CA certificate, never a private key.
+services:
+  init:
+    environment:
+      DDH_WEB_CA: mounted
+    volumes:
+      - type: bind
+        source: ${DDH_WEB_CA_FILE:?set path to public channel CA certificate}
+        target: /run/channel/ca.pem
+        read_only: true
+        bind: { create_host_path: false }

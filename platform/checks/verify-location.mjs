@@ -65,10 +65,14 @@ export async function verifyLocation(args) {
     },
     409,
   );
+  const coarse = (await probe("once", "coarse")).result.revision;
+  const precise = (await probe("once", "precise")).result.revision;
   await set("locationPrecise", "disabled");
   await probe("once", "coarse");
   await probe("once", "precise", 403);
   await set("locationPrecise", "open");
+  assert.equal((await probe("once", "coarse")).result.revision, coarse);
+  assert.notEqual((await probe("once", "precise")).result.revision, precise);
   await set("locationForeground", "disabled");
   await probe("once", "coarse");
   await probe("foreground", "coarse", 403);

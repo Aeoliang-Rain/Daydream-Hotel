@@ -8,6 +8,8 @@ pub(crate) struct Merge {
     pub resource: String,
     table: String,
     fields: Vec<String>,
+    #[serde(default)]
+    elevate: Vec<Access>,
 }
 #[derive(Clone)]
 pub(crate) struct PreparedMerge {
@@ -20,6 +22,7 @@ pub(crate) struct PreparedMerge {
 impl Merge {
     pub(crate) fn validate(&self, db: &Value, action: &Value) -> Res<()> {
         direct_access(db)?;
+        function::validate_effects(&self.elevate, &[Access::Read, Access::Update])?;
         let (_, schema) = contract(db)?;
         let table = schema.table(&self.table)?;
         if db["id"] != self.resource
@@ -35,7 +38,7 @@ impl Merge {
             return Err(BAD);
         }
         for key in &self.fields {
-            table.public(key)?;
+            table.scalar(key)?;
         }
         Ok(())
     }
@@ -61,7 +64,8 @@ impl Merge {
         manifest: &Value,
         envelope: Value,
     ) -> Res<PreparedMerge> {
-        self.prepare_inner(t, scope, manifest, envelope, false).await
+        self.prepare_inner(t, scope, manifest, envelope, false)
+            .await
     }
 
     async fn prepare_inner(
@@ -72,29 +76,21 @@ impl Merge {
         mut envelope: Value,
         meter: bool,
     ) -> Res<PreparedMerge> {
-        let identity = &envelope["identity"];
-        let bound =
-            json!({"resource":self.resource,"epoch":identity["epoch"],"digest":identity["digest"]});
-        let ctx = context(t, uid, app, epoch, manifest, &bound).await?;
-        let table = ctx.table(&self.table)?;
+        let bound = function::binding(&self.resource, &envelope);
+        let ctx = function::function_context(t, (uid, app, epoch), manifest, &bound, false).await?;
         let id = crate::hotel::id(&envelope["input"], "id")?;
         let base = envelope["input"]["revision"].as_str().ok_or(BAD)?;
         if meter {
             ctx.meter(t, 2).await?;
         }
         let item = Item::load(t, &ctx, &self.table, id).await?;
-        if item.owner != ctx.actor
-            && (table.share != Sharing::Write
-                || !item.writers.contains(&ctx.member)
-                || !item.readers.contains(&ctx.member))
-        {
-            return Err(DENY);
-        }
+        ctx.require(&self.table, Access::Read, item.owner == ctx.actor)?;
+        ctx.require(&self.table, Access::Update, item.owner == ctx.actor)?;
         let (rev, mut projection) = item.fetch(t, &ctx).await?;
         if projection.is_null() {
             return Err(DENY);
         }
-        let current = revision(id, rev, item.acl);
+        let current = revision(id, rev);
         let conflict = current != base;
         if conflict {
             let bases = t
@@ -104,10 +100,7 @@ impl Merge {
                     &[&item.owner, &ctx.app, &item.ledger],
                 )
                 .await?;
-            if !bases
-                .iter()
-                .any(|row| revision(id, row.get(0), item.acl) == base)
-            {
+            if !bases.iter().any(|row| revision(id, row.get(0)) == base) {
                 return Err(Fault(409, "WRITE_CONFLICT"));
             }
         }
@@ -139,9 +132,10 @@ impl Merge {
         {
             return Err(Fault(422, "FUNCTION_RESULT_DENIED"));
         }
-        let ctx = context(t, uid, app, epoch, manifest, &prep.bound).await?;
+        let ctx =
+            function::function_context(t, (uid, app, epoch), manifest, &prep.bound, true).await?;
         let table = ctx.table(&self.table)?;
-        table.validate(&patch, false, false)?;
+        table.validate(&patch, false)?;
         let valid = t
             .query_opt(
                 "SELECT 1 FROM edition WHERE dream_id=$1 AND digest=$2 AND NOT revoked
@@ -173,7 +167,7 @@ mod tests {
     #[test]
     fn merge_is_restricted_to_published_visible_columns() {
         let manifest: Value =
-            serde_json::from_slice(include_bytes!("../../../examples/tandem/manifest.json"))
+            serde_json::from_slice(include_bytes!("../../../fixtures/programs/tandem/manifest.json"))
                 .unwrap();
         let database = &manifest["resources"][0];
         let action = &manifest["actions"][0];
@@ -181,7 +175,12 @@ mod tests {
             resource: "itinerary".into(),
             table: "routes".into(),
             fields: vec!["steps".into()],
+            elevate: vec![],
         };
+        assert!(spec.validate(database, action).is_ok());
+        spec.elevate = vec![Access::Delete];
+        assert!(spec.validate(database, action).is_err());
+        spec.elevate = vec![Access::Update, Access::Read];
         assert!(spec.validate(database, action).is_ok());
         for (key, value) in [
             ("location", json!("local")),

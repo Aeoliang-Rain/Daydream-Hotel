@@ -109,16 +109,19 @@ fn sync_revision(vault: &offline::Vault, instance: &str, owner: &str, cold: bool
         .seal_item(scope, &serde_json::to_vec(&revision).unwrap())
         .unwrap();
     let pull = |cache: &mut SyncKeyCache| {
-        cache.observe_rpc(
-            instance,
-            Some(owner),
-            "syncPull",
-            &json!({"dream":dream,"resource":"notes","epoch":2}),
-            &json!({"dream":dream,"epoch":2,"objects":[{
-                "objectId":"diary","resource":"notes","localDigest":"edition",
+        let result = cache.accept_pull(
+            instance, owner,
+            &json!({"dream":dream,"resource":"notes","epoch":2,"digest":"pkg","pullId":"p"}),
+            &json!({"dream":dream,"epoch":2,"digest":"pkg","objects":[{
+                "objectId":"diary","resource":"notes","localDigests":["edition"],"kind":"database",
                 "keyVersion":2,"items":[item]
             }]}),
         );
+        if cold {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result, Ok(true));
+        }
     };
     let read = |cache: &mut SyncKeyCache| {
         cache.open_cached_object(
@@ -148,9 +151,10 @@ fn sync_revision(vault: &offline::Vault, instance: &str, owner: &str, cold: bool
         instance,
         Some(owner),
         "privacyRead",
-        &json!({"dream":dream,"resource":"notes","run":run}),
+        &json!({"dream":dream,"resource":"notes","run":run,"epoch":2,"digest":"pkg","issuingModule":"bridge","request":"q"}),
         &json!({"state":"approved","syncKey":{"mode":"running","objectId":"diary",
-            "localDigest":"edition","version":2,"keyB64":STANDARD.encode(key.as_bytes())}}),
+            "epoch":2,"digest":"pkg","expires":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+3600,
+            "issuingModule":"bridge","localDigest":"edition","version":2,"keyB64":STANDARD.encode(key.as_bytes())}}),
     );
     let latest = read(&mut cache).unwrap();
     assert_eq!(

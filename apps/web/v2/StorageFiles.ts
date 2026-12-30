@@ -19,6 +19,7 @@ function encode(buf: ArrayBuffer) {
 }
 export type StoragePrompt = { kind: "storage"; resource: Resource; object: string } & (
   | { action: "pick"; choose: (file: File) => void }
+  | { action: "upload"; name: string; bytes: number }
   | { action: "preview"; file: PrivateFile }
   | { action: "share"; revision: string; member?: string }
   | { action: "remove"; revision: string }

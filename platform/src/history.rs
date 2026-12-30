@@ -90,21 +90,6 @@ pub(super) fn verified(hash: &str, a: Vec<u8>, b: Vec<u8>) -> Res<Vec<u8>> {
         Err(Fault(503, "BLOB_CORRUPT"))
     }
 }
-pub async fn record(
-    t: &Transaction<'_>,
-    user: Uuid,
-    app: Uuid,
-    cmd: &str,
-    data: &Value,
-) -> Res<Value> {
-    if data["key"]
-        .as_str()
-        .is_some_and(|k| k.starts_with("@sealed/") || k.starts_with("@record/") || k.starts_with("@content/") || k.starts_with("@member/"))
-    {
-        return Err(Fault(400, "INVALID_KEY"));
-    }
-    apply(t, user, app, cmd, data).await
-}
 pub(super) async fn sealed(
     t: &Transaction<'_>,
     user: Uuid,
@@ -113,15 +98,22 @@ pub(super) async fn sealed(
     k: &str,
     value: &Value,
 ) -> Res<Value> {
-    if !k.starts_with("@sealed/") {
+    let id = k
+        .strip_prefix("@sealed/")
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .ok_or(Fault(400, "INVALID_KEY"))?;
+    if k != format!("@sealed/{id}")
+        || (cmd == "write" && value != &json!({"delivery": id}))
+        || !matches!(cmd, "write" | "read" | "delete")
+    {
         return Err(Fault(400, "INVALID_KEY"));
     }
     let mut data = json!({"key":k,"value":value,"request":Uuid::new_v4(),"revision":0});
     if cmd == "delete" {
-        let current = apply(t, user, app, "read", &data).await?;
+        let current = apply_inner(t, user, app, "read", &data, true).await?;
         data["revision"] = current["revision"].clone();
     }
-    apply(t, user, app, cmd, &data).await
+    apply_inner(t, user, app, cmd, &data, true).await
 }
 pub(super) async fn apply(
     t: &Transaction<'_>,
@@ -130,10 +122,23 @@ pub(super) async fn apply(
     cmd: &str,
     data: &Value,
 ) -> Res<Value> {
+    apply_inner(t, user, app, cmd, data, false).await
+}
+async fn apply_inner(
+    t: &Transaction<'_>,
+    user: Uuid,
+    app: Uuid,
+    cmd: &str,
+    data: &Value,
+    delivery_reference: bool,
+) -> Res<Value> {
     let k = data["key"]
         .as_str()
         .filter(|s| !s.is_empty() && !s.starts_with("@file/") && s.len() <= 128)
         .ok_or(Fault(400, "INVALID_KEY"))?;
+    if !delivery_reference && k.starts_with("@sealed/") && !k.starts_with("@sealed/storage/") {
+        return Err(Fault(400, "INVALID_KEY"));
+    }
     let read = cmd == "read";
     if read {
         let stmt = t
@@ -204,19 +209,23 @@ pub(super) async fn apply(
         return Err(Fault(409, "WRITE_CONFLICT"));
     }
     if let Some(h) = &hash {
-        let limit = control::limits(t, user, app, true).await?;
-        if b.len() > limit.record as usize {
-            return Err(Fault(413, "RECORD_TOO_LARGE"));
-        }
-        let prior = latest
-            .as_ref()
-            .and_then(|r| r.get::<_, Option<i32>>(1))
-            .map_or(0, |n| n.max(0) as usize);
-        if limit
-            .remaining
-            .is_some_and(|free| b.len().saturating_sub(prior) as i64 > free)
-        {
-            return Err(Fault(409, "QUOTA_EXCEEDED"));
+        // The authenticated MLS delivery already consumed the byte and record
+        // budgets. This fixed-size rollback pointer cannot carry another body.
+        if !delivery_reference {
+            let limit = control::limits(t, user, app, true).await?;
+            if b.len() > limit.record as usize {
+                return Err(Fault(413, "RECORD_TOO_LARGE"));
+            }
+            let prior = latest
+                .as_ref()
+                .and_then(|r| r.get::<_, Option<i32>>(1))
+                .map_or(0, |n| n.max(0) as usize);
+            if limit
+                .remaining
+                .is_some_and(|free| b.len().saturating_sub(prior) as i64 > free)
+            {
+                return Err(Fault(409, "QUOTA_EXCEEDED"));
+            }
         }
         let blob_stmt = t
             .prepare_cached("INSERT INTO record_blob VALUES($1,$2,$2) ON CONFLICT DO NOTHING")

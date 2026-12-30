@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash, sign } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { currentProgram, stageProgram, notebook } from "./checks/program-fixture.mjs";
 import { readFileSync } from "node:fs";
 import init from "./device/dist/device/device.js";
 import { client, manage as clientPolicy } from "./sdk/dist/client.js";
@@ -39,45 +40,17 @@ export function clipboardStatus(rpc, ctx, format, status = 200) {
   );
 }
 
-async function library({ rpc, db, builder, instance }) {
-  const source = fixtureSource(db, "matrix-library");
-  const { id: dream } = await rpc(
-    "create",
-    {
-      slug: "matrix-library",
-      title: "分层授权示例",
-      category: "阅读",
-      summary: "旅者个人笔记",
-      source,
-    },
-    "studio",
-  );
-  const version = "1.0.0";
-  const manifest = {
-    books: [{ author: "作者", title: "书" }],
-    format: "daydream.library/1",
-    sdk: 4,
-    version,
-  };
-  const digest = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
-  const revision = "dc".repeat(20);
-  const signature = sign(
-    null,
-    Buffer.from(["ddh-library-v1", instance, dream, revision, source, digest].join("\n")),
-    builder.privateKey,
-  );
-  await rpc("queue", { dream, revision }, "studio");
-  await db.query(
-    "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,$3,$4,4,$5,$6)",
-    [dream, digest, version, revision, manifest, signature],
-  );
-  await db.query(
-    "UPDATE build_job SET status='verified',digest=$1 WHERE dream_id=$2 AND revision=$3",
-    [digest, dream, revision],
-  );
-  await rpc("publish", { dream, digest, policy: "compatible" }, "studio");
-  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
-  return { dream, digest, version, sdk: 4 };
+async function matrixProgram(args) {
+  const { rpc, db } = args;
+  const source = fixtureSource(db, "matrix-notes");
+  const { id: dream } = await rpc("create", {
+    slug: "matrix-notes", title: "分层授权示例", category: "阅读", summary: "旅者个人笔记", source,
+  }, "studio");
+  const ctx = await stageProgram(args, {dream, source, revision: "dc".repeat(20), pkg: currentProgram()});
+  await rpc("publish", { dream, digest: ctx.digest, policy: "compatible" }, "studio");
+  await notebook(rpc, ctx).admit();
+  ctx.epoch = (await rpc("open", ctx)).epoch;
+  return ctx;
 }
 
 async function scopeTest(args, ctx) {
@@ -103,7 +76,7 @@ async function scopeTest(args, ctx) {
   const expected = await admin.preview(...preview);
   assert.equal(expected.revision, userState.revision);
   const seen = [];
-  const book = await library(args);
+  const book = await matrixProgram(args);
   const host = bindHost(
     book,
     {},
@@ -130,22 +103,24 @@ async function scopeTest(args, ctx) {
       await assert.rejects(host.bridge.request(forbidden, {}), /DENIED/);
     }
     assert.equal(seen.length, 0);
-    const saved = await app.records.write("own", "matrix", 0);
-    assert(Number.isSafeInteger(saved.revision) && saved.revision > 0);
-    const read = await app.records.read("own");
-    assert.equal(read.value, "matrix");
-    assert.equal(read.revision, saved.revision);
-    assert.deepEqual(
-      seen.map((s) => s.cmd),
-      ["check", "write", "read"],
-    );
-    const payload = seen.at(-1).data;
-    assert.equal(payload.protocolVersion, 4);
+    for (const forbidden of ["records", "fileList", "sealed"]) {
+      await assert.rejects(host.bridge.request(forbidden, {}), /DENIED/);
+    }
+    await app.app.checkUpdate();
+    assert.deepEqual(seen.map((s) => s.cmd), ["check"]);
+    const payload = seen[0].data;
+    assert.equal(payload.protocolVersion, 5);
     assert.equal(payload.hostSdkVersion, ctx.hostSdkVersion);
     assert.equal(payload.dream, book.dream);
-    for (const product of ["admin", "studio"]) await rpc("read", payload, product, 403);
+    const db = notebook(rpc, book);
+    const {changes: [saved]} = await db.set({ key: "own", value: "matrix", request: randomUUID() });
+    assert.ok(saved.revision);
+    const read = await db.read("own");
+    assert.equal(read.value, "matrix");
+    assert.equal(read.revision, saved.revision);
+    for (const product of ["admin", "studio"]) await db.read("own", 403, "alice", product);
     await rpc("revoke", { dream: book.dream, cap: "read" });
-    await rpc("read", payload, "traveler", 403);
+    await db.read("own", 403);
   } finally {
     host.close();
   }

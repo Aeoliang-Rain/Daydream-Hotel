@@ -2,6 +2,31 @@
 //! State explicitly returned by the module is retained by the host.
 //! The module cannot keep handles into another call's memory.
 pub use serde_json::{self, Value, json};
+/// Authorize the private journal read for a specific validated local action.
+/// A module may refuse this phase before the hotel asks for disclosure.
+pub fn request_state(resource: &str) -> Value {
+    json!({"stateRead":resource})
+}
+
+/// Issue one SDK call from a signed local module's dispatch phase.
+/// The hotel binds the returned descriptor to this invocation and verifies
+/// the exact operation, input, scope and currently active grants.
+pub fn issue(name: &str, version: u32, input: Value) -> Value {
+    json!({"call":{"name":name,"version":version,"input":input}})
+}
+
+/// Deliver only the selected reply fields to the frontend. An application may
+/// instead return {"value":...} itself, including unmodified display text.
+pub fn present_fields(call: &Value, fields: &[&str]) -> Value {
+    let mut value = json!({});
+    for key in fields.iter().copied().chain(["error"]) {
+        if let Some(item) = call["value"].get(key) {
+            value[key] = item.clone();
+        }
+    }
+    json!({"value":value})
+}
+
 /// Return this descriptor from a session or stream step to ask the installed
 /// host for one declared SDK call. The step is invoked again with a result
 /// only after the host checks the current lease and the user has approved.

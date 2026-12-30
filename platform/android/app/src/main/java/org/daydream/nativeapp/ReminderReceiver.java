@@ -14,6 +14,10 @@ import org.json.JSONObject;
 /** Private, inexact local alarms. No network, guest code or account secret
  * is needed to wake up. The launcher still verifies the sealed shortcut. */
 public final class ReminderReceiver extends BroadcastReceiver {
+    static final int REQUEST=64;
+    private static final java.util.concurrent.atomic.AtomicReference<HotelActivity> pending =
+        new java.util.concurrent.atomic.AtomicReference<>();
+    static void finishRequest(HotelActivity c){pending.compareAndSet(c,null);}
     private static final String CHANNEL="dream-reminders";
     private static final String ALARM="org.daydream.nativeapp.REMINDER";
     private static final int FLAGS=PendingIntent.FLAG_IMMUTABLE|PendingIntent.FLAG_UPDATE_CURRENT;
@@ -52,9 +56,22 @@ public final class ReminderReceiver extends BroadcastReceiver {
             .setContentText("酒店 · 旅者 · 梦境　"+item.getString("origin"))
             .setVisibility(Notification.VISIBILITY_PRIVATE).setPublicVersion(summary)
             .setAutoCancel(true).setContentIntent(click).build();
-        String tag=item.getString("owner")+":"+item.getString("app")+":"+id;
+        String tag=item.getString("owner")+":"+item.getString("app")+":"+item.getString("category")
+            +":"+item.getString("kind")+":"+item.getString("basis")+":"+id;
         c.getSystemService(NotificationManager.class).notify(tag,1,notice);
         return true;
+    }
+    private static boolean matches(JSONObject query,String owner,String app,String category,String kind,String basis,String id) {
+        if(!owner.equals(query.optString("owner"))||
+           query.has("app")&&!app.equals(query.optString("app"))||
+           query.has("category")&&!category.equals(query.optString("category"))||
+           query.has("basis")&&!basis.equals(query.optString("basis"))||
+           query.has("id")&&!id.equals(query.optString("id")))return false;
+        if(!query.has("kinds"))return true;
+        JSONArray kinds=query.optJSONArray("kinds");
+        for(int index=0;kinds!=null&&index<kinds.length();index++)
+            if(kind.equals(kinds.optString(index)))return true;
+        return false;
     }
     static synchronized String execute(HotelActivity c,String raw)throws Exception {
         if(!"traveler".equals(BuildConfig.PRODUCT)||c==null)return null;
@@ -62,21 +79,32 @@ public final class ReminderReceiver extends BroadcastReceiver {
         String op=j.getString("op");
         if(op.equals("permission")||op.equals("status")){
             boolean allowed=permitted(c);
-            if(!allowed&&op.equals("permission")&&Build.VERSION.SDK_INT>=33&&
-                c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){
-                c.runOnUiThread(()->c.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},64));
+            boolean missing = !allowed && Build.VERSION.SDK_INT>=33 &&
+                c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED;
+            SharedPreferences prompts=c.getSharedPreferences("notification-prompts",Context.MODE_PRIVATE);
+            if(missing&&op.equals("permission")&&pending.compareAndSet(null,c)){
+                c.runOnUiThread(()->{
+                    if(pending.get()!=c||c.isFinishing()||c.isDestroyed()){finishRequest(c);return;}
+                    try {
+                        prompts.edit().putBoolean("requested",true).apply();
+                        c.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},REQUEST);
+                    }catch(RuntimeException denied){finishRequest(c);}
+                });
             }
-            String status=allowed?"AUTHORIZED":"SYSTEM_DENIED";
+            String status=allowed?"AUTHORIZED":pending.get()==c?"SYSTEM_PENDING":
+                missing&&(!prompts.getBoolean("requested",false)||
+                    c.shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))?
+                    "SYSTEM_PROMPT":"SYSTEM_DENIED";
             return new JSONObject().put("instant",status).put("scheduled",status).toString();
         }
         SharedPreferences prefs=store(c);
-        String owner=j.getString("owner"),app=j.optString("app");
         if(op.equals("clear")||op.equals("cancel")||op.equals("listScheduled")){
             JSONArray items=new JSONArray();
             for(Map.Entry<String,?> pair:prefs.getAll().entrySet()){
                 JSONObject row=new JSONObject((String)pair.getValue());
-                if(!owner.equals(row.getString("owner"))||(!app.isEmpty()&&!app.equals(row.getString("app"))))continue;
                 String id=pair.getKey();
+                if(!matches(j,row.getString("owner"),row.getString("app"),row.getString("category"),
+                        row.getString("kind"),row.getString("basis"),id))continue;
                 if(op.equals("listScheduled")){
                     items.put(new JSONObject().put("id",id).put("at",row.getLong("at")));
                 }else if(op.equals("clear")||id.equals(j.getString("id"))){
@@ -84,11 +112,14 @@ public final class ReminderReceiver extends BroadcastReceiver {
                     c.getSystemService(AlarmManager.class).cancel(alarm(c,id));
                 }
             }
-            if(op.equals("clear")){
+            if(op.equals("clear")||op.equals("cancel")){
                 NotificationManager manager=c.getSystemService(NotificationManager.class);
-                String prefix=owner+":"+(app.isEmpty()?"":app+":");
-                for(StatusBarNotification n:manager.getActiveNotifications())
-                    if(n.getTag()!=null&&n.getTag().startsWith(prefix))manager.cancel(n.getTag(),n.getId());
+                for(StatusBarNotification n:manager.getActiveNotifications()){
+                    if(n.getTag()==null)continue;
+                    String[] parts=n.getTag().split(":",-1);
+                    if(parts.length==6&&matches(j,parts[0],parts[1],parts[2],parts[3],parts[4],parts[5]))
+                        manager.cancel(n.getTag(),n.getId());
+                }
             }
             return new JSONObject().put("items",items).toString();
         }

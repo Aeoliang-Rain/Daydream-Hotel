@@ -178,7 +178,7 @@ function Checks({
   );
 }
 const checked = (f: FormData, k: string) => f.getAll(k).map(String);
-export function Directory({ api, data, execute }: Workspace) {
+export function Directory({ api, data, execute, dream }: Workspace & { dream?: string }) {
   const [kind, set] = useState<"role" | "group">("role");
   const [key, choose] = useState("");
   const [person, pick] = useState("");
@@ -227,9 +227,23 @@ export function Directory({ api, data, execute }: Workspace) {
           onSubmit={(e) => {
             e.preventDefault();
             const f = new FormData(e.currentTarget);
+            const fixed =
+              dream && kind === "role" && !key
+                ? String(f.get("roleId") ?? "")
+                    .trim()
+                    .toLowerCase()
+                : "";
+            if (fixed && roles.some((role) => role.id === fixed)) {
+              const input = e.currentTarget.elements.namedItem("roleId");
+              if (input instanceof HTMLInputElement) {
+                input.setCustomValidity("这个角色编号已存在，请在编辑对象中选择已有角色。");
+                input.reportValidity();
+              }
+              return;
+            }
             execute(() =>
               api.directory(data.revision, {
-                id: key || crypto.randomUUID(),
+                id: key || fixed || crypto.randomUUID(),
                 kind,
                 label: String(f.get("label")),
                 roles: checked(f, "roles"),
@@ -240,6 +254,23 @@ export function Directory({ api, data, execute }: Workspace) {
           <Field label="名称">
             <Input name="label" required maxLength={96} defaultValue={current?.label ?? ""} />
           </Field>
+          {dream &&
+            kind === "role" &&
+            (key ? (
+              <small>角色编号 {key}</small>
+            ) : (
+              <Field
+                label="角色编号（可选）"
+                hint="云函数按编号识别角色。可填写开发者提供的 UUID，留空会自动生成。"
+              >
+                <Input
+                  name="roleId"
+                  maxLength={36}
+                  pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                  onInput={(event) => event.currentTarget.setCustomValidity("")}
+                />
+              </Field>
+            ))}
           {kind === "group" && (
             <fieldset>
               <legend>整组分配角色</legend>
@@ -339,12 +370,14 @@ const fields: [keyof RuntimeBudget, string, number, number][] = [
   ["computeOutput", "每步输出上限（字节）", 0, 65536],
   ["recordsPerMinute", "每分钟记录操作数", 0, 10000000],
   ["functionsPerMinute", "每分钟云函数次数", 0, 10000000],
+  ["connectorCallsPerMinute", "每分钟云端外联次数（含对账）", 0, 10000000],
+  ["connectorCostPerDay", "每日外联费用总额（服务计费单位，UTC）", 0, Number.MAX_SAFE_INTEGER],
   ["locationIntervalMs", "最短定位间隔（毫秒）", 1000, 600000],
   ["clipboardBytes", "单次剪贴板上限（字节）", 0, 8388608],
   ["uploadBytes", "单个附件上限（字节）", 0, 1073741824],
-  ["connections", "并发网络连接", 0, 4096],
+  ["connections", "并发设备网络连接", 0, 4096],
   ["streams", "其中持续连接", 0, 4096],
-  ["traffic", "每分钟收发总量（字节）", 0, 1073741824],
+  ["traffic", "设备每分钟收发总量（字节）", 0, 1073741824],
 ];
 export function Budget({
   api,
@@ -368,6 +401,12 @@ export function Budget({
       }}
     >
       <strong>运行额度</strong>
+      {scope === "instance" && (
+        <small>
+          订阅、记录操作、云函数、云端外联和设备联网按全酒店合计。每次操作和每台设备的限制仍单独生效。
+          外联费用包括已结算金额和待结算预留，按发起日期计入。
+        </small>
+      )}
       <small>
         {own ? "已单独设置" : base ? "继承默认额度" : "本层未设置"}
         。保存将替换此范围的整组额度，留空表示本层不限制该项。其他层与平台各自的限制仍有效。收紧后将中止超额上传，订阅需重新核验。
@@ -393,7 +432,11 @@ export function Budget({
             type="button"
             onClick={() => execute(() => api.runtime(data.revision, scope, target, null))}
           >
-            {target ? "恢复继承运行额度" : "移除默认运行额度"}
+            {scope === "instance"
+              ? "移除全酒店运行额度"
+              : target
+                ? "恢复继承运行额度"
+                : "移除默认运行额度"}
           </Button>
         )}
       </div>

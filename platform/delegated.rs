@@ -11,7 +11,11 @@ impl Running {
             .filter(move |a| {
                 a["layer"].as_str().is_some_and(|id| self.modules.contains_key(id))
                     && self.protected.is_none()
-                    && self.journal.is_none()
+                    // Only ordinary declared data may back delegated actions.
+                    // Peer calls can read a computed result, never write it.
+                    && (self.journal.is_none()
+                        || (a["permission"] == "compute"
+                            && (audience == "ai" || a["sideEffect"] == "none")))
                     && a["risk"] == "low"
                     && matches!(audience, "ai" | "dream")
                     && includes(&a["audience"], audience)
@@ -37,7 +41,14 @@ impl Sessions {
         if !r.is_live() {
             return Err(CLOSED);
         }
-        let actions: Vec<_> = r.delegated(audience).collect();
+        let actions: Vec<_> = r.delegated(audience).cloned().map(|mut action| {
+            if audience == "ai" && r.journal.is_some() {
+                // The binding shown in the independent review is supplied
+                // by the verified local runtime, never the tool or its page.
+                action["localState"] = r.package["requirements"]["localState"].clone();
+            }
+            action
+        }).collect();
         Ok(
             json!({"dream":app,"session":r.session,"digest":r.hash,"version":r.package["version"],
           "epoch":r.epoch,"sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":r.host_sdk,
@@ -79,7 +90,7 @@ impl Sessions {
                 call["request"] = json!(key());
                 r.execute(&call, &action, &valid)?
             };
-            if !runs
+            if !valid() || !runs
                 .0
                 .lock()
                 .map_err(|_| CLOSED)?
@@ -516,7 +527,7 @@ mod tests {
         let dream = key();
         let context = json!({"dream":dream,"digest":"bound","version":"1","hostSdkVersion":"0.5.1","epoch":3});
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let mut result = json!({"result":radio,"epoch":3});
         runs.accepted("open", &context, &mut result).await.unwrap();
         let old = runs.0.lock().unwrap()[&dream].run.clone();
@@ -542,7 +553,11 @@ mod tests {
         );
         assert_ne!(runs.exposed(&dream, "ai").unwrap()["session"], session);
         let replaced = runs.0.lock().unwrap()[&dream].run.clone();
-        runs.accepted("open", &context, &mut result).await.unwrap();
+        assert_eq!(runs.accepted("open", &context, &mut result).await, Err("ALREADY_RUNNING"));
+        assert!(replaced.lock().unwrap().is_live());
+        let mut restart = context.clone();
+        restart["restart"] = json!({"session":result["local"]["session"],"digest":"bound","epoch":3});
+        runs.accepted("open", &restart, &mut result).await.unwrap();
         assert!(!replaced.lock().unwrap().is_live());
         let mut changed = json!({"epoch":4});
         assert_eq!(
@@ -556,13 +571,18 @@ mod tests {
 
     #[tokio::test]
     async fn version_switch_discards_late_reply_without_stalling_other_runs() {
-        async fn open_radio(runs: &Sessions, id: &str, version: &str) -> Value {
+        async fn open_radio(runs: &Sessions, id: &str, version: &str, restart: Option<Value>) -> Value {
             let mut radio: Value =
-                serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+                serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
             radio["version"] = json!(version);
             let hash = digest(radio.to_string().as_bytes());
-            let ctx = json!({"dream":id,"digest":hash,"version":version,"epoch":3,"hostSdkVersion":"0.5.1"});
+            let mut ctx = json!({"dream":id,"digest":hash,"version":version,"epoch":3,"hostSdkVersion":"0.5.1"});
             let mut result = json!({"result":radio,"epoch":3});
+            if let Some(binding) = restart {
+                assert_eq!(runs.accepted("open", &ctx, &mut result).await, Err("ALREADY_RUNNING"));
+                ctx["restart"] = binding;
+            }
+            runs.preflight("open", &ctx).unwrap();
             runs.accepted("open", &ctx, &mut result).await.unwrap();
             assert_eq!(runs.exposed(id, "ai").unwrap()["version"], version);
             json!({"dream":id,"session":result["local"]["session"],"digest":hash,"epoch":3,
@@ -571,23 +591,29 @@ mod tests {
 
         let runs = Sessions::default();
         let (dream, other) = (key(), key());
-        let old = open_radio(&runs, &dream, "0.1.0").await;
-        let other_work = open_radio(&runs, &other, "0.1.0").await;
+        let old = open_radio(&runs, &dream, "0.1.0", None).await;
+        let other_work = open_radio(&runs, &other, "0.1.0", None).await;
         let old_session = old["session"].clone();
+        let restart = json!({"session":old_session,"digest":old["digest"],"epoch":old["epoch"]});
         let (ready, mut prepared) = tokio::sync::mpsc::channel(1);
         let (resume, wait) = std::sync::mpsc::channel();
         let (worker, id) = (runs.clone(), dream.clone());
         const WAIT: Duration = Duration::from_secs(10);
         let pending = tokio::spawn(async move {
             let entered = std::cell::Cell::new(false);
+            let released = std::cell::OnceCell::new();
             worker
                 .perform(id, "ai", old, move || {
                     // Allow admission. Pause at execute's post-Wasm check with the reply ready.
                     if !entered.replace(true) {
                         return true;
                     }
-                    ready.try_send(()).unwrap();
-                    wait.recv_timeout(WAIT).is_ok()
+                    // Execution and the broker both recheck the lease. Only
+                    // pause once, even if another check runs before return.
+                    *released.get_or_init(|| {
+                        ready.try_send(()).unwrap();
+                        wait.recv_timeout(WAIT).is_ok()
+                    })
                 })
                 .await
         });
@@ -596,7 +622,7 @@ mod tests {
                 .recv()
                 .await
                 .expect("old reply must reach the final check");
-            let current = open_radio(&runs, &dream, "0.1.1").await;
+            let current = open_radio(&runs, &dream, "0.1.1", Some(restart)).await;
             assert_ne!(current["session"], old_session);
             for (id, request) in [(dream, current), (other, other_work)] {
                 let reply = runs.perform(id, "ai", request, || true).await.unwrap();
@@ -615,7 +641,7 @@ mod tests {
         let id = key();
         let context = json!({"dream":id,"digest":"bound","hostSdkVersion":"0.5.1","epoch":3});
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let mut result = json!({"result":radio,"epoch":3});
         runs.accepted("open", &context, &mut result).await.unwrap();
         let actor = runs.exposed(&id, "ai").unwrap();
@@ -670,13 +696,13 @@ mod tests {
     }
     #[tokio::test]
     async fn peer_ticket_file_lifetime_and_single_hop() {
-        let runs = Sessions::default();
+        let runs = Sessions::for_site(true,Arc::new(Budget::default()));
         let source = json!({"dream":key(),"digest":"app","epoch":3,"version":"0.1.0","layer":"main","hostSdkVersion":"0.5.1"});
         let target = json!({"dream":key(),"digest":"report","epoch":3,"version":"0.1.0","hostSdkVersion":"0.5.1"});
         let sg: Value =
-            serde_json::from_slice(include_bytes!("examples/conductor/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/conductor/dream.json")).unwrap();
         let rpt: Value =
-            serde_json::from_slice(include_bytes!("examples/report/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/report/dream.json")).unwrap();
         runs.accepted("open", &source, &mut json!({"result":sg,"epoch":3}))
             .await
             .unwrap();
@@ -768,7 +794,7 @@ mod tests {
     async fn perform_drops_global_registry_mutex_before_locking_dream_or_running_wasm() {
         let runs = Sessions::default();
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let dream_a = key();
         let dream_b = key();
         for app in [&dream_a, &dream_b] {

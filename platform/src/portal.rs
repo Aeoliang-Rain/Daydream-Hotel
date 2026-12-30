@@ -12,7 +12,7 @@ const COOKIE: &str = "__Host-ddh-community";
 const HANDOFF: &str = "/.daydream-community";
 pub(super) struct Portal {
     bind: SocketAddr,
-    origin: String,
+    pub(super) origin: String,
     grants: Mutex<HashMap<String, Grant>>,
 }
 #[derive(Clone)]
@@ -29,9 +29,11 @@ fn live(s: &Site, id: &str) -> Res<(Uuid, Session)> {
     if !browser.web || !browser.expire() {
         return Err(DENIED);
     }
+    let actor = browser.active.as_ref().ok_or(DENIED)?;
+    actor.auth.web_access.as_ref().ok_or(DENIED)?.studio()?;
     Ok((
         browser.context,
-        browser.active.as_ref().ok_or(DENIED)?.auth.clone(),
+        actor.auth.clone(),
     ))
 }
 impl Grant {
@@ -142,6 +144,9 @@ pub(super) async fn control(
     s.source(&h)?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let (context, session) = live(&s, &id)?;
+    if session.web_access.as_ref().is_none_or(|a| a.expired_visit(&s,&h)) {
+        return Err(DENIED);
+    }
     check(&h, "x-daydream-context", &context.to_string())?;
     let Some(p) = &s.portal else {
         return Ok(Json(json!({"configured":false})));
@@ -152,11 +157,8 @@ pub(super) async fn control(
             .unwrap()
             .retain(|_, g| g.login != session.push);
     } else if body["action"] == "status" {
-        let response = p
-            .hotel(&s, &session)?
-            .header("x-hotel-site-check", "1")
-            .send()
-            .await?;
+        let req = p.hotel(&s, &session)?.header("x-hotel-site-check", "1");
+        let response = web::execute(&s,session.web_route.as_ref(),req).await?;
         let configured =
             response.status() == 200 && response.json::<Value>().await?["origin"] == p.origin;
         return Ok(Json(json!({"configured":configured})));
@@ -189,6 +191,9 @@ pub(super) async fn open(
     check(&h, "sec-fetch-user", "?1")?;
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
     let (context, session) = live(&s, &id)?;
+    if session.web_access.as_ref().is_none_or(|a| a.expired_visit(&s,&h)) {
+        return Err(DENIED);
+    }
     let expected_ctx = context.to_string();
     if !args
         .get("context")
@@ -196,7 +201,7 @@ pub(super) async fn open(
     {
         return Err(DENIED);
     }
-    let response = p.hotel(&s, &session)?.send().await?;
+    let response = web::execute(&s,session.web_route.as_ref(),p.hotel(&s, &session)?).await?;
     if response.status() != 200 || response.json::<Value>().await?["origin"] != p.origin {
         return Err(DENIED);
     }
@@ -337,9 +342,15 @@ async fn forward(State(s): State<Shared>, mut request: Request) -> Res<Response>
     .await
     .map_err(|_| DENIED)?
     .map_err(|_| Fault(413, "COMMUNITY_LIMIT"))?;
-    let stream = tls_channel::open(p.hotel(&s, &session)?)
-        .await
-        .ok_or(DENIED)?;
+    let outbound = p.hotel(&s, &session)?
+        .version(axum::http::Version::HTTP_11)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, tls_channel::PROTOCOL);
+    let upgrade = web::execute(&s,session.web_route.as_ref(),outbound).await?;
+    if upgrade.status() != StatusCode::SWITCHING_PROTOCOLS || !tls_channel::accepts(upgrade.headers()) {
+        return Err(DENIED);
+    }
+    let stream = upgrade.upgrade().await.map_err(|_|DENIED)?;
     p.current(&key, &s)?;
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await

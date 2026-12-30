@@ -16,6 +16,7 @@ export interface NetworkService {
 export interface NetworkRoute
   extends Pick<NetworkService, "purpose" | "data" | "method" | "protocol"> {
   service: string;
+  dreamName?: string;
   provider: NetworkProvider;
   url: string;
   approval: string;
@@ -43,8 +44,9 @@ export interface NetworkContext extends RecordContext {
 export function networkStatus(call: Transport, scope: NetworkContext) {
   return call<NetworkRoute>("network", { ...scope, op: "status" });
 }
-/** A guest returns one of these descriptors from interact(). The host owns
- * destination selection, user approval, credentials, and active lease tokens.
+/** A local dream module chooses its service and provider explicitly.
+ * The hotel validates each target for the current run and network.
+ * Guest code sees a channel identifier, never the device lease.
  * IO payloads are UTF-8 text; a chunk cannot exceed 16 KiB. */
 function command(name: string, input: Record<string, unknown>): Invocation {
   return { name, version: 1, input };

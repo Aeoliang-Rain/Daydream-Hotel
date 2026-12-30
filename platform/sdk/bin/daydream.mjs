@@ -3,13 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 // Project sources are inputs to an isolated, fixed compiler. Never import
 // project configs, plugins or npm scripts into this process.
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   realpathSync,
   renameSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { join, posix, relative, resolve, sep } from "node:path";
@@ -18,12 +20,15 @@ import { validBackground } from "../dist/background.js";
 import { validCapture } from "../dist/capture.js";
 import { validClipboard } from "../dist/clipboard.js";
 import { validDataMigrations } from "../dist/data-rules.js";
+import { localPolicySource, verifyLocalBusinesses } from "../dist/local-business.js";
 import { validLocation } from "../dist/location.js";
 import { validMembers } from "../dist/members.js";
 import { validModuleServices } from "../dist/module-services.js";
 import { validPeerManifest } from "../dist/peer.js";
 import { validResourcePrivacy, validVerification } from "../dist/privacy-declaration.js";
 import { validOwnRead } from "../dist/program.js";
+import { validRecordFunctions, validRecordResource } from "../dist/record-contract.js";
+import { validWindowRules } from "../dist/windows.js";
 
 const digest = (b) => createHash("sha256").update(b).digest("hex");
 const version = JSON.parse(
@@ -47,34 +52,47 @@ function summary(pkg) {
   );
   return digest(JSON.stringify(sorted({ ...pkg, layers })));
 }
-function readProject(root, path) {
+function readProject(root, path, limit = 384 * 1024) {
   demand(
     /^[a-zA-Z][a-zA-Z0-9._/-]{0,199}$/.test(path) &&
       path.split("/").every((p) => p !== "" && p !== "." && p !== ".."),
     "INVALID_SOURCE_PATH",
   );
   const full = resolve(root, path);
+  const meta = lstatSync(full, { bigint: true });
   demand(
     !relative(root, full).startsWith(`..${sep}`) &&
       full === realpathSync(full) &&
-      !lstatSync(full).isSymbolicLink(),
+      meta.isFile() &&
+      meta.nlink === 1n,
     "INVALID_SOURCE_PATH",
   );
-  const meta = statSync(full);
-  demand(meta.isFile() && meta.size > 0 && meta.size <= 384 * 1024, "INVALID_SOURCE_SIZE");
-  const bytes = readFileSync(full);
-  demand(bytes.byteLength === meta.size, "SOURCE_CHANGED");
-  return bytes;
+  demand(meta.size > 0n && meta.size <= BigInt(limit), "INVALID_SOURCE_SIZE");
+  const fd = openSync(full, "r");
+  try {
+    const unchanged = () => {
+      const stat = fstatSync(fd, { bigint: true });
+      demand(
+        stat.isFile() &&
+          stat.nlink === 1n &&
+          stat.dev === meta.dev &&
+          stat.ino === meta.ino &&
+          stat.size === meta.size &&
+          stat.mtimeNs === meta.mtimeNs &&
+          stat.ctimeNs === meta.ctimeNs,
+        "SOURCE_CHANGED",
+      );
+    };
+    unchanged();
+    const bytes = readFileSync(fd);
+    unchanged();
+    demand(BigInt(bytes.byteLength) === meta.size, "SOURCE_CHANGED");
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
 }
-// A policy is data. Local host services still check their own per-call grants.
-// Keep this canonical representation in sync with the isolated signing worker.
-const [policyPrefix, policySuffix] = readFileSync(
-  new URL("./local-policy.js.in", import.meta.url),
-  "utf8",
-)
-  .replaceAll("\r\n", "\n")
-  .trim()
-  .split("__POLICY__");
+// Only the signed SDK template may supply JS business routes.
 function parsePolicy(text) {
   try {
     return JSON.parse(text);
@@ -83,43 +101,7 @@ function parsePolicy(text) {
   }
 }
 function policyBytes(policy, manifest) {
-  demand(policy && typeof policy === "object" && !Array.isArray(policy), "INVALID_LOCAL_POLICY");
-  const { operations, resources = [], ...rest } = policy;
-  const names = (items) =>
-    Array.isArray(items) &&
-    items.length <= 64 &&
-    new Set(items).size === items.length &&
-    items.every(
-      (name) =>
-        typeof name === "string" &&
-        name.length <= 64 &&
-        name
-          .split(".")
-          .every(
-            (part) =>
-              /^[A-Za-z][A-Za-z0-9_-]*$/.test(part) &&
-              part !== "constructor" &&
-              part !== "prototype",
-          ),
-    );
-  demand(
-    Object.keys(rest).length === 0 &&
-      names(operations) &&
-      operations.length > 0 &&
-      names(resources) &&
-      operations.includes("records.request") === resources.length > 0 &&
-      resources.every((id) => manifest.resources?.some((item) => item.id === id)),
-    "INVALID_LOCAL_POLICY",
-  );
-  return Buffer.from(policyPrefix + JSON.stringify([operations, resources]) + policySuffix);
-}
-function checkPolicy(bytes, manifest) {
-  const body = bytes.toString("utf8");
-  demand(body.startsWith(policyPrefix) && body.endsWith(policySuffix), "INVALID_LOCAL_POLICY");
-  const data = parsePolicy(body.slice(policyPrefix.length, -policySuffix.length));
-  demand(Array.isArray(data) && data.length === 2, "INVALID_LOCAL_POLICY");
-  const [operations, resources] = data;
-  demand(policyBytes({ operations, resources }, manifest).equals(bytes), "INVALID_LOCAL_POLICY");
+  return Buffer.from(localPolicySource(policy, manifest));
 }
 function describe(pkg) {
   demand(
@@ -156,7 +138,6 @@ function describe(pkg) {
         "INVALID_LOCAL_POLICY",
       );
       policySeen = true;
-      checkPolicy(bytes, pkg);
     }
     for (const [id, n] of Object.entries(layer.requires)) {
       const target = pkg.layers[id];
@@ -168,8 +149,10 @@ function describe(pkg) {
       );
     }
   }
+  verifyLocalBusinesses(pkg);
   demand(validModuleServices(pkg), "INVALID_MODULE_ACCESS");
-  demand(validOwnRead(pkg), "INVALID_FUNCTION");
+  demand(pkg.resources.every(validRecordResource), "INVALID_RECORD");
+  demand(validOwnRead(pkg) && validRecordFunctions(pkg), "INVALID_FUNCTION");
   demand(
     validMembers(pkg) && !pkg.actions.some((a) => a.name.startsWith("members.")),
     "INVALID_MEMBERS",
@@ -197,38 +180,8 @@ function describe(pkg) {
     "INVALID_ACTION",
   );
   const ids = new Set();
-  const { offline, localState, windowRules = [], platforms, devices, windows } = pkg.requirements;
-  const shapes = new Set();
-  demand(Array.isArray(windowRules) && windowRules.length <= 9, "WINDOW_RULES");
-  for (const rule of windowRules) {
-    demand(
-      rule &&
-        Object.keys(rule).every((k) => ["device", "platform", "windows", "preferred"].includes(k)),
-      "WINDOW_RULES",
-    );
-    const { platform, device, windows: modes, preferred } = rule;
-    const key = [platform, device].join("/");
-    demand(
-      !shapes.has(key) &&
-        ["android", "windows", "web"].includes(platform) &&
-        ["phone", "tablet", "desktop"].includes(device) &&
-        platforms.includes(platform) &&
-        devices.includes(device) &&
-        Array.isArray(modes) &&
-        modes.length > 0 &&
-        modes.length === new Set(modes).size &&
-        modes.every(
-          (mode) =>
-            windows.includes(mode) &&
-            (mode === "fullscreen" ||
-              (mode === "window" && device === "desktop") ||
-              (mode === "split" && device !== "phone")),
-        ) &&
-        (preferred === undefined || modes.includes(preferred)),
-      "WINDOW_RULES",
-    );
-    shapes.add(key);
-  }
+  const { offline, localState } = pkg.requirements;
+  demand(validWindowRules(pkg.requirements), "WINDOW_RULES");
   demand(
     offline === undefined || ["online", "verified", "unlimited"].includes(offline),
     "OFFLINE_POLICY",
@@ -363,7 +316,7 @@ export async function compileProject(project, compiler, rustInput) {
                 if (args.namespace === "guest") {
                   demand(
                     args.kind === "import-statement" &&
-                      /^\.\/(?:program|compute|background|capture|clipboard|members|attachment-access|record-cache|mls-guest|sync-guest|module-services|location|peer|push|network|data-rules|privacy-declaration)\.js$/.test(
+                      /^\.\/(?:program|compute|background|capture|clipboard|members|attachment-access|record-cache|record-contract|mls-guest|sync-guest|module-services|local-business|location|peer|push|network|data-rules|privacy-declaration|windows)\.js$/.test(
                         args.path,
                       ),
                     "UNDECLARED_IMPORT",
@@ -472,8 +425,9 @@ function write(root, name, data) {
   writeFileSync(tmp, JSON.stringify(data), { flag: "wx" });
   renameSync(tmp, join(root, name));
 }
-export function verifyProject(root) {
-  const pkg = JSON.parse(readFileSync(join(root, "dream.json"), "utf8"));
+export function verifyProject(project) {
+  const root = realpathSync(project);
+  const pkg = JSON.parse(readProject(root, "dream.json", 768 * 1024).toString("utf8"));
   const report = describe(pkg);
   const lock = JSON.parse(readProject(root, "dream.lock.json").toString("utf8"));
   demand(

@@ -1,13 +1,7 @@
 import type { Transport } from "./host.js";
 
-export type ProtocolStatus =
-  | "held"
-  | "unavailable"
-  | "default"
-  | "configured"
-  | "pinned"
-  | "disabled";
-export type ProtocolOperation = "rollover" | "pin" | "reset" | "disable" | "hold" | "release";
+export type ProtocolStatus = "held" | "default";
+export type ProtocolOperation = "hold" | "release";
 export interface ProtocolPolicy {
   current: number;
   revision: number;
@@ -16,8 +10,6 @@ export interface ProtocolPolicy {
     status: ProtocolStatus;
     enabled: boolean;
     available: boolean;
-    pin: boolean | null;
-    rolling: boolean;
   }[];
 }
 export interface ProtocolReview {
@@ -50,7 +42,6 @@ export function protocolPolicy(call: Transport) {
         ...(offset ? { offset } : {}),
       }),
     confirm: ({ protocol, revision, operation, confirmation }: ProtocolReview) => {
-      if (operation === "rollover") throw Error("INVALID_PROTOCOL_CHANGE");
       return call<ProtocolPolicy>("setProtocol", {
         protocol,
         revision,

@@ -26,6 +26,19 @@ pub(crate) fn closes_run(cap: &Value) -> bool {
 const CLOSED: &str = "SESSION_CLOSED";
 const LIMIT: &str = "COMPUTE_LIMIT";
 const FUEL: u64 = 2_000_000;
+// Restart and close bear a client-only session handle. It does not
+// participate in hotel authorization or travel to the cloud.
+pub(crate) fn remote_data(cmd: &str, data: &Value) -> Value {
+    let mut result = data.clone();
+    if let Some(fields) = result.as_object_mut() {
+        if cmd == "open" {
+            fields.remove("restart");
+        } else if cmd == "close" {
+            fields.remove("session");
+        }
+    }
+    result
+}
 fn key() -> String {
     Uuid::new_v4().to_string()
 }
@@ -215,6 +228,7 @@ fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 // An implementation is scoped to one signed-in profile by the native host.
 // Never derive the storage namespace from identifiers supplied by guest code.
 pub(crate) trait Journal: Send + Sync {
+    fn validate_package(&self, _program:&Value)->Result<()> {Ok(())}
     fn read(&self, key: &str) -> Result<(u64, Value)>;
     fn commit(&self, key: &str, previous: u64, value: &Value) -> Result<()>;
     // Durable implementations repeat the check after staging, just before
@@ -243,6 +257,11 @@ pub(crate) trait Journal: Send + Sync {
         Err("LOCAL_STORAGE_UNAVAILABLE")
     }
 }
+#[path = "temporary_journal.rs"]
+#[allow(dead_code)]
+mod temporary_journal;
+#[path = "device_grants.rs"]
+mod device_grants;
 #[path = "local_attachments.rs"]
 mod local_attachments;
 #[path = "vault_rules.rs"]
@@ -250,12 +269,23 @@ mod local_attachments;
 pub(crate) mod vault_rules;
 #[path = "local_objects.rs"]
 mod local_objects;
+pub(crate) use local_objects::available as has_local_objects;
 // The registry owns the lifetime, including all outstanding clones queued
 // behind the per-dream lock. Replacing or removing a slot retires the old run.
 type Live = Arc<std::sync::atomic::AtomicBool>;
 struct RunSlot {
     run: Arc<Mutex<Running>>,
     live: Live,
+    session: String,
+    digest: String,
+    epoch: i64,
+}
+impl RunSlot {
+    fn can_replace(&self, restart: &Value) -> bool {
+        restart["session"] == self.session
+            && restart["digest"] == self.digest
+            && restart["epoch"] == self.epoch
+    }
 }
 impl std::ops::Deref for RunSlot {
     type Target = Arc<Mutex<Running>>;
@@ -281,6 +311,8 @@ struct Running {
     _capacity: Option<OwnedSemaphorePermit>,
     modules: BTreeMap<String, LocalModule>,
     tasks: computation::Tasks,
+    business: business::Business,
+    device_grants: device_grants::Grants,
     choices: BTreeSet<String>,
     objects: Option<Arc<dyn Journal>>,
     transfer: Option<local_attachments::Transfer>,
@@ -297,6 +329,8 @@ struct Running {
     hash: String,
     epoch: i64,
     selected: String,
+    #[cfg(windows)]
+    window_detached: bool,
     checked: Instant,
     last_active: Instant,
     rates: BTreeMap<String, (Instant, u64)>,
@@ -313,12 +347,14 @@ impl Running {
         storage: Option<Arc<dyn Journal>>,
         budget: &Budget,
     ) -> Result<Self> {
-        let objects = if local_objects::available(&meta) {
+        if let Some(store)=storage.as_ref(){store.validate_package(&meta)?;}
+        let objects = if has_local_objects(&meta) {
             Some(storage.clone().ok_or("LOCAL_STORAGE_UNAVAILABLE")?)
         } else {
             None
         };
         module_calls::validate(&meta)?;
+        let business = business::Business::compile(&meta)?;
         let mut modules = BTreeMap::new();
         let mut has_js_local = false;
         let has_wasm_local = meta["layers"]
@@ -365,7 +401,12 @@ impl Running {
             )?;
             modules.insert(id.clone(), LocalModule { machine, state: json!({}), revision: 0 });
         }
-        if (modules.is_empty() && !has_js_local && objects.is_none())
+        // A display-only package still has a single owner, regardless of which
+        // host surface is showing it. It never acquires a compute permit.
+        let has_view = meta["layers"].as_object().is_some_and(|layers| {
+            layers.values().any(|layer| layer["role"] == "frontend")
+        });
+        if (modules.is_empty() && !has_js_local && objects.is_none() && !has_view)
             || (meta["requirements"]["localState"].is_string() && modules.len() != 1)
         {
             return Err(INVALID);
@@ -436,7 +477,9 @@ impl Running {
             objects,
             transfer: None,
             tasks: computation::Tasks::new(&body["computeLimits"]),
+            business,
             choices: BTreeSet::new(),
+            device_grants: device_grants::Grants::default(),
             completed: BTreeSet::new(),
             session: key(),
             owner: key(),
@@ -446,6 +489,8 @@ impl Running {
             hash,
             epoch,
             selected: String::new(),
+            #[cfg(windows)]
+            window_detached: false,
             journal,
             protected,
             running: false,
@@ -526,14 +571,23 @@ impl Running {
         if self.completed.contains(&id) {
             return Ok(None);
         }
+        // Validate a real, state-free module decision before requesting any
+        // private bytes or displaying a consent dialog for this action.
+        let local = text(action, "layer")?;
+        let decision = self.execute_business(local, &json!({
+            "phase":"openState","source":self.selected,"resource":resource["id"],
+            "action":{"name":action["name"],"version":action["version"],"input":v["input"]}
+        }))?;
+        if decision != json!({"stateRead":resource["id"]}) {
+            return Err(DENIED);
+        }
         if self.running {
             return Ok(None);
         }
         let ui = &self.package["layers"][&self.selected];
-        let local = text(action, "layer")?;
         let module = &self.package["layers"][local];
         Ok(Some(json!({
-            "resource":resource,"dream":v["dream"],"epoch":self.epoch,
+            "resource":resource,"dream":v["dream"],"epoch":self.epoch,"digest":self.hash,
             "frontend":self.selected,"local":local,"interfaceLabel":ui["label"],
             "frontendDigest":ui["sha256"],"localDigest":module["sha256"],
             "channel":self.channel,"session":self.session,"request":id.to_string()
@@ -551,8 +605,10 @@ impl Running {
                 self.channel = key();
                 self.selected = id.into();
                 self.choices.clear();
+                self.device_grants.clear();
                 self.transfer = None;
                 self.tasks.clear_surface();
+                self.business.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
@@ -565,13 +621,17 @@ impl Running {
                 self.channel = key();
                 self.selected.clear();
                 self.choices.clear();
+                self.device_grants.clear();
                 self.transfer = None;
                 self.tasks.clear_surface();
+                self.business.clear();
                 self.running = false;
                 self.completed.clear();
                 self.history.clear();
                 Ok(json!({}))
             }
+            "dispatch" if v["channel"] == self.channel && !self.selected.is_empty() => self.dispatch_business(v),
+            "present" | "cancel" if v["channel"] == self.channel && !self.selected.is_empty() => self.present_business(v),
             "compute" if v["channel"] == self.channel && !self.selected.is_empty() => self.compute(v),
             "resource" => self.access_object(v, permit),
             "invoke" if v["channel"] == self.channel && !self.selected.is_empty() => {
@@ -642,9 +702,13 @@ impl Running {
         }
         let id_layer = text(a, "layer")?;
         let m = self.modules.get_mut(id_layer).ok_or(DENIED)?;
-        if self.protected.is_some() {
-            let (key, store) = self.journal.as_ref().ok_or(DENIED)?;
+        // A manual and an authorized tool action may use different live
+        // sessions of the same account. Read the latest published revision
+        // and let commit_checked reject any concurrent change before writing.
+        if let Some((key, store)) = self.journal.as_ref() {
+            if !valid() { return Err(DENIED); }
             let (revision, state) = store.read(key)?;
+            if !valid() { return Err(DENIED); }
             if !state.is_object() || revision > 9_007_199_254_740_990 {
                 return Err("INVALID_LOCAL_DATA");
             }
@@ -756,9 +820,12 @@ impl Sessions {
                     active.channel=key();
                     active.owner=key();
                     active.selected.clear();
+                    active.window_detached = true;
                     active.choices.clear();
+                    active.device_grants.clear();
                     active.transfer = None;
                     active.tasks.clear_surface();
+                    active.business.clear();
                     active.running=false;
                     active.completed.clear();
                     active.history.clear();
@@ -779,9 +846,11 @@ impl Sessions {
             return false;
         };
         let Ok(mut active)=run.lock() else {return false};
-        if !active.selected.is_empty() || request["digest"]!=active.hash ||
+        if !active.is_live() || !active.window_detached || !active.selected.is_empty() ||
+           request["digest"]!=active.hash ||
            request["hostSdkVersion"]!=active.host_sdk || response["epoch"]!=active.epoch ||
            response["result"]!=active.package { return false }
+        active.window_detached = false;
         active.tasks.sync(&response["computeLimits"]);
         let now = Instant::now();
         active.checked = now;
@@ -791,21 +860,24 @@ impl Sessions {
         if let Ok(mut broker)=self.2.lock(){broker.opened(request,response);}
         true
     }
-    // Capture refusals share their HTTP status with revocation of local
+    // Device refusals share their HTTP status with revocation of local
     // compute. Return a clean, session-derived base check to disambiguate.
     #[allow(dead_code)]
-    pub(crate) fn revoke_capture(&self, request: &Value) -> Option<Value> {
+    pub(crate) fn revoke_device_probe(&self, request: &Value) -> Option<Value> {
         let id = canonical_dream_opt(&request["dream"])?;
         let run = self.0.lock().ok()?.get(&id).map(|r| r.run.clone())?;
         let mut run = run.lock().ok()?;
-        let probe = request.get("captureProbe")?;
         if request["digest"] != run.hash || request["epoch"] != run.epoch
-            || probe["source"] != run.selected || run.selected.is_empty()
-            || !matches!(probe["device"].as_str(), Some("microphone" | "camera" | "screen"))
+            || request["validationOnly"] != true || run.selected.is_empty()
         {
             return None;
         }
-        run.tasks.revoke_capture(probe);
+        let selected=run.selected.clone();
+        run.device_grants.retire(request,&selected)?;
+        if let Some(probe)=request.get("captureProbe") {
+            if !matches!(probe["device"].as_str(), Some("microphone" | "camera" | "screen")) { return None; }
+            run.tasks.revoke_capture(probe);
+        }
         Some(json!({
             "dream":id,"digest":run.hash,"epoch":run.epoch,"version":run.package["version"],
             "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk,
@@ -825,6 +897,85 @@ impl Sessions {
             }
         }
     }
+    /// Reject duplicate launches before forwarding operations that could
+    /// update hotel activity or change local offline state. Installation is
+    /// separate from opening a window. accepted() rechecks after any await.
+    pub(crate) fn preflight(&self, cmd: &str, request: &Value) -> Result<()> {
+        if !matches!(cmd, "open" | "close") || (cmd == "open" && request["download"] == true) {
+            return Ok(());
+        }
+        let id = canonical_dream_opt(&request["dream"]).ok_or(INVALID)?;
+        if cmd == "open" {
+            self.prune_idle(IDLE_TTL);
+            // The native host bypasses preflight for active background work.
+            // Once the renderer has gone and the task has ended there is no
+            // window left to focus. A mere frontend detach never sets this bit.
+            #[cfg(windows)]
+            if request.get("restart").is_none() {
+                let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+                if sessions.get(&id).is_some_and(|slot| {
+                    slot.try_lock().is_ok_and(|run| run.window_detached)
+                }) {
+                    sessions.remove(&id);
+                    self.2.lock().map_err(|_| CLOSED)?.close(&id);
+                }
+            }
+        }
+        let sessions = self.0.lock().map_err(|_| CLOSED)?;
+        if let Some(slot) = sessions.get(&id) {
+            if cmd == "open" && !slot.can_replace(&request["restart"]) {
+                return Err("ALREADY_RUNNING");
+            }
+            if cmd == "close" && request["session"] != slot.session {
+                return Err(CLOSED);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[allow(dead_code)] // Only the native Windows host owns a view in this shared module.
+    pub(crate) fn owns_view(&self, request: &Value) -> bool {
+        let Some(id) = canonical_dream_opt(&request["dream"]) else { return false };
+        self.0.lock().is_ok_and(|sessions| {
+            sessions.get(&id).is_none_or(|slot| {
+                if let Some(restart) = request.get("restart") {
+                    slot.can_replace(restart)
+                } else {
+                    request["session"] == slot.session
+                }
+            })
+        })
+    }
+    // A delayed failure of an old probe or a refused *new* package must
+    // never retire a different release already running under the same UUID.
+    pub(crate) fn forget_checked(&self, request: &Value) {
+        let Some(id) = canonical_dream_opt(&request["dream"]) else { return };
+        if let Ok(mut sessions) = self.0.lock()
+            && sessions.get(&id).is_some_and(|slot| {
+                request["digest"] == slot.digest
+                    && request.get("epoch").is_none_or(|epoch| *epoch == slot.epoch)
+            })
+        {
+            sessions.remove(&id);
+            if let Ok(mut peers) = self.2.lock() {
+                peers.close(&id);
+            }
+        }
+    }
+    /// Closing the viewer always ends its local authority, even when the
+    /// hotel is unreachable. Never release a replacement on a late reply.
+    pub(crate) fn close_view(&self, request: &Value) -> Result<()> {
+        let id = canonical_dream_opt(&request["dream"]).ok_or(INVALID)?;
+        let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+        if sessions.get(&id).is_some_and(|slot| request["session"] != slot.session) {
+            return Err(CLOSED);
+        }
+        sessions.remove(&id);
+        self.2.lock().map_err(|_| CLOSED)?.close(&id);
+        Ok(())
+    }
+
     pub(crate) async fn accepted(
         &self,
         cmd: &str,
@@ -845,16 +996,20 @@ impl Sessions {
         let Some(raw_id) = request["dream"].as_str() else {
             return Ok(());
         };
+        if cmd == "revoke" {
+            let app = canonical_dream(raw_id)?;
+            let run = self.0.lock().map_err(|_| CLOSED)?.get(&app).map(|r|r.run.clone());
+            if let Some(run) = run { run.lock().map_err(|_|CLOSED)?.business.clear(); }
+        }
         if cmd == "revoke" && closes_run(&request["cap"]) {
             let dream = Uuid::parse_str(raw_id).map_err(|_| INVALID)?;
             self.forget(&json!(dream.to_string()));
             return Ok(());
         }
-        if cmd == "close" {
-            self.forget(&request["dream"]);
-            return Ok(());
-        }
         let id = canonical_dream(raw_id)?;
+        if cmd == "close" {
+            return self.close_view(request);
+        }
         if cmd == "check" {
             let run = self
                 .0
@@ -898,24 +1053,22 @@ impl Sessions {
             }
             return Ok(());
         }
-        if cmd != "open" {
+        if cmd != "open" || request["download"] == true {
             return Ok(());
         }
         self.prune_idle(IDLE_TTL);
-        let meta = &response["result"];
-        if !local_objects::available(meta)
-            && !meta["layers"]
-                .as_object()
-                .is_some_and(|o| o.values().any(|v| v["role"] == "local"))
-        {
-            let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
-            let mut broker = self.2.lock().map_err(|_| CLOSED)?;
-            if sessions.remove(&id).is_some() {
-                broker.close(&id);
+        // Reject a duplicate without even compiling the requested package.
+        // A forced-update rejection may already have retired the prior run.
+        // Any live run may only be replaced by its own explicit restart.
+        let prior = {
+            let sessions = self.0.lock().map_err(|_| CLOSED)?;
+            match sessions.get(&id) {
+                None => None,
+                Some(slot) if slot.can_replace(&request["restart"]) => Some(slot.run.clone()),
+                Some(_) => return Err("ALREADY_RUNNING"),
             }
-            broker.opened(request, response);
-            return Ok(());
-        }
+        };
+        let meta = &response["result"];
         let mut context = request.clone();
         context["dream"] = json!(id);
         context["epoch"] = response["epoch"].clone();
@@ -932,15 +1085,28 @@ impl Sessions {
         .await
         .map_err(|_| INVALID)??;
         let mut sessions = self.0.lock().map_err(|_| CLOSED)?;
+        // Compilation and verification yield. Compare owners again before
+        // publishing so a late response cannot steal another host's run.
+        match (prior, sessions.get(&id)) {
+            (None, None) => {}
+            (Some(previous), Some(slot)) if Arc::ptr_eq(&previous, &slot.run) => {}
+            (_, Some(_)) => return Err("ALREADY_RUNNING"),
+            _ => return Err(CLOSED),
+        }
         if sessions.len() >= 8 && !sessions.contains_key(&id) {
             return Err("SESSION_LIMIT");
         }
         response["local"] = json!({"session":run.session,"owner":run.owner});
-        let live = run.live.clone();
-        let run = Arc::new(Mutex::new(run));
-        computation::collect_idle(Arc::downgrade(&run));
+        let slot = RunSlot {
+            live: run.live.clone(),
+            session: run.session.clone(),
+            digest: run.hash.clone(),
+            epoch: run.epoch,
+            run: Arc::new(Mutex::new(run)),
+        };
+        computation::collect_idle(Arc::downgrade(&slot.run));
         let mut broker = self.2.lock().map_err(|_| CLOSED)?;
-        if sessions.insert(id.clone(), RunSlot { run, live }).is_some() {
+        if sessions.insert(id.clone(), slot).is_some() {
             broker.close(&id);
         }
         broker.opened(request, response);
@@ -949,7 +1115,7 @@ impl Sessions {
     // Derive the online policy probe from the installed artifact. Never
     // forward local arguments, action names, channel IDs or selections.
     pub(crate) fn probe(&self, v: &Value) -> Result<Option<Value>> {
-        if matches!(v["method"].as_str(), Some("release" | "detach")) {
+        if matches!(v["method"].as_str(), Some("release" | "detach" | "cancel" | "present")) {
             return Ok(None);
         }
         let id = canonical_dream(text(v, "dream")?)?;
@@ -964,7 +1130,7 @@ impl Sessions {
         run.identity(v)?;
         match v["method"].as_str() {
             Some("attach") if v["owner"] == run.owner => {}
-            Some("invoke" | "resource" | "compute")
+            Some("invoke" | "resource" | "compute" | "dispatch" | "present" | "cancel")
                 if v["channel"] == run.channel && !run.selected.is_empty() => {}
             _ => return Err(DENIED),
         }
@@ -972,6 +1138,7 @@ impl Sessions {
             "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":run.host_sdk});
         if v["method"]=="compute" && let Some(scope)=run.capture_scope(v)? {
             probe["epoch"]=json!(run.epoch);
+            probe["validationOnly"]=json!(true);
             probe["captureProbe"]=scope;
         }
         Ok(Some(probe))
@@ -1066,6 +1233,8 @@ impl Sessions {
     }
 }
 
+#[path = "business.rs"]
+pub(crate) mod business;
 #[path = "module_calls.rs"]
 pub(crate) mod module_calls;
 #[path = "computation.rs"]
@@ -1080,7 +1249,7 @@ mod module_tests {
     async fn legal_withdraw_stops_only_the_affected_runs() {
         let runs = Sessions::default();
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let (one, two) = (key(), key());
         for app in [&one, &two] {
             let ctx = json!({"dream":app,"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
@@ -1101,7 +1270,7 @@ mod module_tests {
     async fn change_surface_keep_one_running_session() {
         let runs = Sessions::default();
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let mut reply = json!({"result":radio,"epoch":1});
         let mut ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
@@ -1127,6 +1296,11 @@ mod module_tests {
         }
         let played = runs.call(v.clone()).await.unwrap();
         assert_eq!(played["value"], json!({"playing":true,"plays":1}));
+        let mut duplicate = json!({"result":radio,"epoch":1});
+        assert_eq!(runs.accepted("open", &ctx, &mut duplicate).await, Err("ALREADY_RUNNING"));
+        assert!(duplicate.get("local").is_none());
+        // Reusing the very same channel and request must still hit the
+        // existing task's result, not dispatch again after another open.
         assert_eq!(played["media"], "play");
         assert!(played["fuel"].as_u64().unwrap() > 0);
         assert!(runs.call(v.clone()).await.unwrap().get("media").is_none());
@@ -1171,6 +1345,60 @@ mod module_tests {
         runs.forget(&ctx["dream"]);
         assert_eq!(runs.call(v).await.unwrap_err(), CLOSED);
     }
+    #[tokio::test]
+    async fn concurrent_opens_and_restarts_use_a_single_session_per_account() {
+        let runs = Sessions::default();
+        let ctx = json!({"dream":key(), "digest":"a", "hostSdkVersion":"0.5.1"});
+        let reply = || json!({"epoch":1,"result":{
+            "sdk":5, "layers":{"main":{"role":"frontend","kind":"js","requires":{}}},
+            "resources":[], "actions":[], "requirements":{"memoryMiB":1}
+        }});
+        let (mut a, mut b) = (reply(), reply());
+        let (one, two) = tokio::join!(
+            runs.accepted("open", &ctx, &mut a),
+            runs.accepted("open", &ctx, &mut b)
+        );
+        assert!(matches!((one, two),
+            (Ok(()), Err("ALREADY_RUNNING")) | (Err("ALREADY_RUNNING"), Ok(()))));
+        let owner = if one.is_ok() { a } else { b };
+        let mut other = reply();
+        Sessions::default().accepted("open", &ctx, &mut other).await.unwrap();
+        assert_ne!(owner["local"]["session"], other["local"]["session"]);
+        assert_eq!(runs.preflight("open", &ctx), Err("ALREADY_RUNNING"));
+        let mut download = ctx.clone();
+        download["download"] = json!(true);
+        runs.preflight("open", &download).unwrap();
+        let mut install = reply();
+        runs.accepted("open", &download, &mut install).await.unwrap();
+        assert!(install.get("local").is_none());
+        let mut next = ctx.clone();
+        next["digest"] = json!("b");
+        let mut out = reply();
+        assert_eq!(runs.accepted("open", &next, &mut out).await, Err("ALREADY_RUNNING"));
+        next["restart"] = json!({"session":other["local"]["session"], "digest":"a", "epoch":1});
+        assert_eq!(runs.accepted("open", &next, &mut out).await, Err("ALREADY_RUNNING"));
+        next["restart"]["session"] = owner["local"]["session"].clone();
+        runs.preflight("open", &next).unwrap();
+        assert!(remote_data("open", &next).get("restart").is_none());
+        assert_eq!(remote_data("open", &next)["digest"], "b");
+        runs.accepted("open", &next, &mut out).await.unwrap();
+        assert_ne!(owner["local"]["session"], out["local"]["session"]);
+        assert_eq!(runs.accepted("open", &next, &mut reply()).await, Err("ALREADY_RUNNING"));
+        let late = json!({"dream":ctx["dream"],"session":owner["local"]["session"]});
+        assert_eq!(runs.preflight("close", &late), Err(CLOSED));
+        assert_eq!(runs.close_view(&ctx), Err(CLOSED));
+        assert_eq!(runs.preflight("close", &ctx), Err(CLOSED));
+        assert!(remote_data("close", &late).get("session").is_none());
+        assert_eq!(runs.accepted("close", &late, &mut json!({})).await, Err(CLOSED));
+        runs.forget_checked(&ctx);
+        assert_eq!(runs.0.lock().unwrap().len(), 1);
+        runs.forget_checked(&next);
+        assert!(runs.0.lock().unwrap().is_empty());
+        // Offline closure needs no upstream response and leaves no stale lock.
+        runs.accepted("open", &ctx, &mut out).await.unwrap();
+        runs.close_view(&json!({"dream":ctx["dream"],"session":out["local"]["session"]})).unwrap();
+        runs.preflight("open", &ctx).unwrap();
+    }
     #[test]
     fn no_ambient_imports_or_oversized_module() {
         assert!(Machine::compile(b"\0asm\x01\0\0\0", 8).is_err());
@@ -1179,7 +1407,7 @@ mod module_tests {
         assert_eq!(Machine::compile(start, 8).err(), Some("START_DENIED"));
         let import = b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x02\x07\x01\x01m\x01f\0\0";
         assert_eq!(Machine::compile(import, 8).err(), Some("IMPORT_DENIED"));
-        let module = include_bytes!("examples/radio/local/radio.wasm");
+        let module = include_bytes!("fixtures/programs/radio/local/radio.wasm");
         assert!(Machine::compile(module, 17).is_err());
         assert!(Machine::compile(module, 1).is_err());
     }
@@ -1187,7 +1415,7 @@ mod module_tests {
     async fn non_canonical_dream_uuid_is_canonicalized_and_evicted_on_revoke() {
         let runs = Sessions::default();
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let lower = key();
         let upper = lower.to_uppercase();
         let mut reply = json!({"result":radio,"epoch":1});
@@ -1204,7 +1432,7 @@ mod module_tests {
     #[tokio::test]
     async fn per_tenant_budget_isolates_capacity_and_js_local_does_not_hold_wasm_permit() {
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let budget_a = Arc::new(Budget::new(1, 2, 4));
         let budget_b = Arc::new(Budget::new(1, 2, 4));
         let tenant_a = Sessions::with_budget(budget_a.clone());
@@ -1230,7 +1458,7 @@ mod module_tests {
             .await
             .unwrap();
         // JS-only local layer does not consume a WASM capacity permit even when budget_a has 0 left.
-        let js_body = b"export default {};";
+        let js_body = br#"var Dream = Hotel.local({"routes":[{"display":"all","input":{},"intent":"sample.limits","operation":"env.getLimits"}]});"#;
         let js_pkg = json!({
             "sdk": 5,
             "layers": {
@@ -1261,7 +1489,7 @@ mod module_tests {
     #[tokio::test]
     async fn shared_reaper_handles_multiple_dreams_and_stops_when_all_close() {
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         // Part 1: verify a single shared reaper tracks multiple dreams and exits cleanly
         // when all registered dreams drop.
         let mut live = Vec::new();

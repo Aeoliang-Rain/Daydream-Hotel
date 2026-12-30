@@ -1,0 +1,38 @@
+.ddh-confirm {
+  font: 1rem / 1.55 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+  padding: clamp(1rem, 4vw, 2rem);
+  max-inline-size: min(32rem, calc(100vw - 3rem));
+  margin: 5vh auto;
+  border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+  border-radius: 1rem;
+  overflow-wrap: anywhere;
+}
+.ddh-confirm::backdrop {
+  background: rgb(0 0 0 / 36%);
+}
+.ddh-confirm h1 {
+  font-size: 1.3rem;
+}
+.ddh-confirm h2 {
+  font-size: 1.15rem;
+}
+.ddh-confirm strong {
+  color: light-dark(#9a3212, #ffac8a);
+}
+.ddh-confirm a,
+.ddh-confirm button {
+  cursor: pointer;
+  margin: .4rem .8rem .4rem 0;
+  display: inline-block;
+  font: inherit;
+  padding: .6rem .9rem;
+  background: ButtonFace;
+  color: ButtonText;
+  border: 1px solid color-mix(in srgb, CanvasText 32%, transparent);
+  border-radius: .5rem;
+}
+.ddh-confirm details {
+  margin-top: 1rem;
+}

@@ -96,7 +96,7 @@ public final class LocalConsentActivity extends Activity {
         {"backgroundRun", "后台运行"},
         {"foregroundCamera", "前台摄像"},
         {"foregroundMicrophone", "前台麦克风"},
-        {"singleLocation", "单次定位"},
+        {"singleLocation", "单次粗略定位"},
         {"clipboardWrite", "写入剪贴板"},
     };
     private static final String[][] HIGH_RISK_LOCAL_PERMS = new String[][] {
@@ -104,7 +104,7 @@ public final class LocalConsentActivity extends Activity {
         {"backgroundCamera", "后台摄像"},
         {"backgroundMicrophone", "后台麦克风"},
         {"screenCapture", "屏幕采集"},
-        {"continuousLocation", "连续定位"},
+        {"continuousLocation", "前台连续粗略定位"},
         {"clipboardRead", "读取剪贴板"},
         {"lanAndLocalhost", "局域网与本机服务"},
         {"plaintextNetwork", "明文 HTTP/WS 网络"},
@@ -121,7 +121,10 @@ public final class LocalConsentActivity extends Activity {
     };
 
     public static final String MODE_READ = "read";
+    public static final String MODE_CONFIRM = "confirm";
+    public static final String MODE_NETWORK = "network";
     public static final String MODE_LOGIN = "login";
+    public static final String MODE_ROUTE = "route";
     public static final String MODE_MANAGE = "manage";
     public static final String MODE_PASSWORD_CREATE = "password_create";
     public static final String MODE_PASSWORD_UNLOCK = "password_unlock";
@@ -138,6 +141,9 @@ public final class LocalConsentActivity extends Activity {
     private long deadlineElapsedMs;
     private String requestId;
     private boolean loginMode;
+    private boolean routeMode;
+    private boolean confirmMode;
+    private boolean networkMode;
     private boolean manageMode;
     private boolean passwordCreateMode;
     private boolean passwordUnlockMode;
@@ -199,12 +205,15 @@ public final class LocalConsentActivity extends Activity {
         Intent incoming = getIntent();
         String mode = incoming != null ? incoming.getStringExtra(EXTRA_MODE) : null;
         loginMode = MODE_LOGIN.equals(mode);
+        routeMode = MODE_ROUTE.equals(mode);
+        confirmMode = MODE_CONFIRM.equals(mode);
+        networkMode = MODE_NETWORK.equals(mode);
         manageMode = MODE_MANAGE.equals(mode);
         passwordCreateMode = MODE_PASSWORD_CREATE.equals(mode);
         passwordUnlockMode = MODE_PASSWORD_UNLOCK.equals(mode);
         requestId = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_ID) : null;
 
-        int cancelChoice = (loginMode || manageMode) ? -1 : 0;
+        int cancelChoice = (loginMode || manageMode || routeMode) ? -1 : 0;
         setResult(RESULT_CANCELED, buildResultIntent(cancelChoice));
 
         if (savedInstanceState != null) {
@@ -226,7 +235,7 @@ public final class LocalConsentActivity extends Activity {
 
         JSONObject reqObj = null;
         String productSlug = BuildConfig.PRODUCT;
-        if (loginMode || manageMode) {
+        if (loginMode || manageMode || routeMode) {
             String requestJson = incoming != null ? incoming.getStringExtra(EXTRA_REQUEST_JSON) : null;
             reqObj = parseJsonObject(requestJson);
             if (reqObj == null) {
@@ -281,12 +290,16 @@ public final class LocalConsentActivity extends Activity {
 
         if (passwordCreateMode || passwordUnlockMode) {
             buildPasswordContent(bodyBox, footer, sanitizeSummary(summaryText, productSlug));
+        } else if (routeMode) {
+            buildRouteContent(bodyBox, footer, reqObj);
         } else if (loginMode) {
             buildLoginContent(bodyBox, footer, reqObj, summaryText, productSlug);
         } else if (manageMode) {
             buildManageContent(bodyBox, footer, reqObj, productSlug);
         } else {
-            buildReadContent(bodyBox, footer, sanitizeSummary(summaryText, productSlug));
+            // Network summaries contain an exact address. Removing UUIDs from
+            // its path could change what the user is asked to approve.
+            buildReadContent(bodyBox, footer, networkMode ? summaryText : sanitizeSummary(summaryText, productSlug));
         }
 
         LinearLayout.LayoutParams scrollLp =
@@ -349,10 +362,16 @@ public final class LocalConsentActivity extends Activity {
         if (manageMode) {
             return "独立本机权限与隐私管理";
         }
+        if (networkMode) return "确认梦境联网";
         return loginMode ? "本次登录的本机权限确认" : "即将读取本地隐私数据";
     }
 
     private String resolveTrustPill() {
+        if (routeMode) {
+            return "连接安全";
+        }
+        if (confirmMode) return "独立本人确认";
+        if (networkMode) return "本机联网确认";
         if (loginMode) {
             return "第二段本机确认";
         }
@@ -426,6 +445,34 @@ public final class LocalConsentActivity extends Activity {
         header.addView(countdownBadge, new LinearLayout.LayoutParams(-2, -2));
 
         return header;
+    }
+
+    private void buildRouteContent(LinearLayout bodyBox, LinearLayout footer, JSONObject request) {
+        String summary = request.optString("summary", "");
+        if (summary.isEmpty()) {
+            finishWithResult(RESULT_CANCELED, -1);
+            return;
+        }
+        TextView body = new TextView(this);
+        body.setText(summary);
+        body.setTextSize(14f);
+        body.setTextColor(DaydreamUi.text(night));
+        body.setLineSpacing(dp(3), 1f);
+        bodyBox.addView(body, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button cancel = createFooterButton("暂不信任", ButtonStyle.SECONDARY);
+        cancel.setOnClickListener(v -> finishWithResult(RESULT_CANCELED, -1));
+        LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1f);
+        left.setMarginEnd(dp(FOOTER_BUTTON_GAP_DP));
+        row.addView(cancel, left);
+
+        Button confirm = createFooterButton("确认并继续", ButtonStyle.PRIMARY);
+        primarySubmitButton = confirm;
+        confirm.setOnClickListener(v -> finishWithLoginDecision("approve"));
+        row.addView(confirm, new LinearLayout.LayoutParams(0, -2, 1f));
+        footer.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void buildLoginContent(
@@ -943,6 +990,26 @@ public final class LocalConsentActivity extends Activity {
         LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, -2, 1f);
         cLp.setMarginEnd(dp(8));
         primaryRow.addView(cancel, cLp);
+
+        if (confirmMode) {
+            Button confirm = createFooterButton("仅确认本次", ButtonStyle.PRIMARY);
+            primarySubmitButton = confirm;
+            confirm.setFilterTouchesWhenObscured(true);
+            confirm.setOnClickListener(v -> finishWithChoice(1));
+            primaryRow.addView(confirm, new LinearLayout.LayoutParams(0, -2, 1f));
+            footer.addView(primaryRow, new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
+
+        if (networkMode) {
+            Button approve = createFooterButton("允许本次运行", ButtonStyle.PRIMARY);
+            primarySubmitButton = approve;
+            approve.setFilterTouchesWhenObscured(true);
+            approve.setOnClickListener(v -> finishWithChoice(1));
+            primaryRow.addView(approve, new LinearLayout.LayoutParams(0, -2, 1f));
+            footer.addView(primaryRow, new LinearLayout.LayoutParams(-1, -2));
+            return;
+        }
 
         Button once = createFooterButton("单次", ButtonStyle.SECONDARY);
         once.setOnClickListener(v -> finishWithChoice(1));
@@ -1601,6 +1668,7 @@ public final class LocalConsentActivity extends Activity {
 
     static String cloudPermLabel(String wire) {
         for (String[] e : CLOUD_PERMS) {
+            // Format the verified receipt only. LoginPolicy controls which product may request it.
             if (e[0].equals(wire)) {
                 return e[1];
             }
@@ -1761,7 +1829,7 @@ public final class LocalConsentActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        finishWithResult(RESULT_CANCELED, (loginMode || manageMode) ? -1 : 0);
+        finishWithResult(RESULT_CANCELED, (loginMode || manageMode || routeMode) ? -1 : 0);
     }
 
     @Override

@@ -3,6 +3,8 @@ services:
   init:
     environment:
       DDH_FORGEJO: "1"
+      DDH_FORGEJO_UI_DOMAIN: ${DDH_FORGEJO_UI_DOMAIN-}
+      DDH_FORGEJO_WEB: ${DDH_FORGEJO_WEB:-0}
     volumes:
       - forge:/install/forge
 

@@ -1,0 +1,18 @@
+# For native internal sign-in through an account-specific route.
+# Use both Compose files from first installation through restart.
+services:
+  init:
+    environment:
+      DDH_IDENTITY_CERT: mounted
+  identity:
+    volumes:
+      - type: bind
+        source: ${DDH_IDENTITY_CHAIN:?set path to gateway PEM chain}
+        target: /run/tls/chain.pem
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${DDH_IDENTITY_KEY:?set path to gateway PEM key}
+        target: /run/tls/key.pem
+        read_only: true
+        bind: { create_host_path: false }

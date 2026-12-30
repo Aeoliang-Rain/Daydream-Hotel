@@ -4,8 +4,12 @@ use super::*;
 use serde_json::Value;
 #[path = "account_access.rs"]
 mod account_access;
+#[path = "catalog.rs"]
+mod catalog;
 #[path = "directory.rs"]
 mod directory;
+#[path = "device_authorization.rs"]
+mod device_authorization;
 #[path = "profile.rs"]
 mod profile;
 impl Account {
@@ -21,8 +25,10 @@ pub(super) struct Account {
     subject: Option<String>,
     access: account_access::Review,
     admin: directory::Admin,
+    review: Option<catalog::Review>,
     profile: Option<profile::Review>,
     pending: Option<Pending>,
+    device: Option<device_authorization::Review>,
 }
 struct Pending {
     handle: String,
@@ -53,6 +59,13 @@ enum Action {
         names: Option<profile::Names>,
         password: Option<profile::PasswordChange>,
     },
+    Tools {
+        scope: String,
+    },
+    Tool {
+        form: catalog::Form,
+        confirmation: Option<String>,
+    },
     Directory {
         section: directory::Section,
     },
@@ -71,6 +84,16 @@ enum Action {
         id: String,
     },
     Access {},
+    ReviewDevice {
+        code: String,
+        proof: String,
+    },
+    DecideDevice {
+        id: String,
+        accept: bool,
+        check: String,
+        proof: String,
+    },
     Revoke {
         id: String,
     },
@@ -392,6 +415,55 @@ fn close(g: &Gateway, l: &Login, ui: &mut Screen, result: &str) -> Option<Respon
     )
 }
 
+async fn end_provider(caller: &Caller<'_>) -> Res<()> {
+    let path = "/auth/v1/oidc/logout";
+    let url = url::Url::parse(&format!("{}{path}", caller.g.origin)).map_err(|_| bad())?;
+    let jar = caller.l.jar.cookies(&url).ok_or_else(bad)?;
+    let response = caller.g.http.post(format!("{}{path}", caller.g.private))
+        .header(header::HOST, &caller.g.origin[8..])
+        .header("x-forwarded-proto", "https")
+        .header(header::ORIGIN, &caller.g.origin)
+        .header(header::COOKIE, jar)
+        .header("x-csrf-token", &caller.csrf)
+        .header(header::CONTENT_TYPE,"application/x-www-form-urlencoded")
+        .header(header::CONTENT_LENGTH, "0")
+        .timeout(Duration::from_secs(4))
+        .send().await?;
+    match response.status() {
+        StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::FOUND => Ok(()),
+        _ => Err(bad()),
+    }
+}
+
+pub(super) async fn proof_token(
+    g: &Gateway, l: &Login, h: &HeaderMap, account: &mut Account,
+) -> Res<HeaderValue> {
+    Ok(Caller::identity(g, l, h, account).await?.csrf)
+}
+
+// Link operations stay in the same authenticated account, independently
+// of the identity that the upstream provider might return.
+pub(super) async fn link_actor(
+    g: &Gateway, l: &Login, h: &HeaderMap, account: &mut Account,
+    expected_provider: Option<&str>,
+) -> Res<(HeaderValue, String, String)> {
+    account.review = None;
+    account.device = None;
+    account.pending = None;
+    account.profile = None;
+    account.access = Default::default();
+    account.admin.clear();
+    let caller = Caller::identity(g, l, h, account).await?;
+    let me = caller.get("").await?;
+    if me["id"] != caller.uid.as_str() || me["enabled"] != true
+        || me["auth_provider_id"].as_str() != expected_provider
+    {
+        return Err(bad());
+    }
+    let actor = digest(json!([caller.uid, text(&me, "email")?]).to_string().as_bytes());
+    Ok((caller.csrf, actor, text(&me, "email")?.to_owned()))
+}
+
 pub(super) async fn run(
     g: &Gateway,
     l: &Login,
@@ -399,10 +471,21 @@ pub(super) async fn run(
     ui: &mut Screen,
     body: &[u8],
 ) -> Res<Option<Response>> {
-    let action: Action = serde_json::from_slice(body).map_err(|_| bad())?;
     let account = ui.account.as_mut().ok_or_else(bad)?;
+    let review = account.review.take();
+    let device = account.device.take();
+    let action: Action = serde_json::from_slice(body).map_err(|_| bad())?;
+    if body.len() > 65536 && !matches!(action, Action::Tool { .. }) {
+        return Err(bad());
+    }
     if matches!(action, Action::End {}) {
-        return Ok(close(g, l, ui, "closed"));
+        let confirmed = match Caller::identity(g, l, h, account).await {
+            Ok(caller) => end_provider(&caller).await.is_ok(),
+            Err(_) => false,
+        };
+        // Always destroy the local jar and authorization window. A failed
+        // upstream close is visible, with no automatic retry or redirect.
+        return Ok(close(g, l, ui, if confirmed { "closed" } else { "closedLocally" }));
     }
     let caller = Caller::identity(g, l, h, account).await?;
     let pending_action = account.pending.take();
@@ -420,6 +503,16 @@ pub(super) async fn run(
     }
     account.admin.clear();
     match action {
+        Action::Tools { scope } => return catalog::list(&caller, &scope, account.admin.verified).await,
+        Action::Tool { form, confirmation } => {
+            let close_after = confirmation.is_some() && form.closes_window(&caller.uid);
+            let (response, review) = catalog::run(&caller, account.admin.verified, form, confirmation, review).await?;
+            account.review = review;
+            if close_after {
+                return Ok(close(g, l, ui, "closed"));
+            }
+            return Ok(response);
+        }
         Action::Edit { password } => return caller.review_profile(account, password).await,
         Action::Save {
             id,
@@ -433,6 +526,12 @@ pub(super) async fn run(
             } else {
                 Ok(out(json!({"result":"saved"})))
             };
+        }
+        Action::ReviewDevice { code, proof } => {
+            return device_authorization::review(&caller, account, code, proof).await;
+        }
+        Action::DecideDevice { id, accept, check, proof } => {
+            return device_authorization::decide(&caller, device, id, accept, check, proof).await;
         }
         Action::Access {} => return account.access.list(&caller).await,
         Action::Revoke { id } => {
@@ -554,7 +653,7 @@ pub(super) async fn run(
         .filter(|name| !can_remove(&me, keys, name))
         .collect();
     Ok(out(
-        json!({"result":"profile","canConvert":conversion_allowed(&me,keys),"protected":protected,"canChangePassword":profile::password_account(&me),"operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
+        json!({"result":"profile","linked":me["auth_provider_id"].is_string(),"canConvert":conversion_allowed(&me,keys),"protected":protected,"canChangePassword":profile::password_account(&me),"operator":l.admin_client && directory::role(&me),"verifiedFactor":account.admin.verified,"email":text(&me,"email")?,"verified":me["email_verified"]==true,
        "given":me["given_name"].as_str(),"family":me["family_name"].as_str(),"created":me["created_at"].as_i64(),
        "otpAvailable":available,"otp":email.is_some(),"keys":names,"remaining":l.expires.saturating_sub(now())}),
     ))

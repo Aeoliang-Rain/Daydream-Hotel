@@ -150,13 +150,26 @@ pub(super) async fn endpoint_with(
     }
     Ok(next)
 }
+pub(super) fn validate_initial(route: &Value, data: &str) -> Result<()> {
+    if data.len() > 16384 {
+        return Err(LIMIT);
+    }
+    if !data.is_empty() && (route["protocol"] != "request" || route["method"] != "POST") {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 pub(super) fn required_permissions(
     route: &Value,
 ) -> Result<Vec<crate::login_policy::LoginPermission>> {
     let protocol = route["protocol"].as_str().ok_or(INVALID)?;
+    match (protocol, route["method"].as_str()) {
+        ("request" | "stream", Some("GET" | "POST")) | ("sse" | "socket", Some("GET")) => {}
+        _ => return Err(INVALID),
+    }
     let socket = protocol == "socket";
-    let (url, zone) =
-        target::address(route["url"].as_str().ok_or(INVALID)?, socket).ok_or(DENY)?;
+    let (url, zone) = target::address(route["url"].as_str().ok_or(INVALID)?, socket).ok_or(DENY)?;
     let cleartext = matches!(url.scheme(), "ws" | "http");
     if route["zone"] != zone || route["cleartext"] != cleartext {
         return Err(DENY);
@@ -174,14 +187,25 @@ pub(super) fn required_permissions(
 }
 
 impl Transport {
+    #[cfg(test)]
     pub(super) async fn open(route: &Value, data: String, port: u16, hotel: &str) -> Result<Self> {
-        Self::connect(route, data, port, hotel, Client::builder(), None).await
+        Self::connect(
+            route,
+            data,
+            port,
+            hotel,
+            Client::builder(),
+            None,
+            &super::environment::Link::testing(),
+        )
+        .await
     }
     pub(super) async fn open_authorized<F>(
         route: &Value,
         data: String,
         port: u16,
         hotel: &str,
+        link: &super::environment::Link,
         allows: F,
     ) -> Result<Self>
     where
@@ -192,7 +216,7 @@ impl Transport {
                 return Err("LOCAL_PERMISSION_DENIED");
             }
         }
-        Self::open(route, data, port, hotel).await
+        Self::connect(route, data, port, hotel, Client::builder(), None, link).await
     }
     async fn connect(
         route: &Value,
@@ -201,12 +225,11 @@ impl Transport {
         hotel: &str,
         builder: reqwest::ClientBuilder,
         connector: Option<tokio_tungstenite::Connector>,
+        link: &super::environment::Link,
     ) -> Result<Self> {
         let protocol = route["protocol"].as_str().ok_or(INVALID)?;
         let post = route["method"] == "POST";
-        if (!post || protocol == "stream") && !data.is_empty() {
-            return Err(INVALID);
-        }
+        validate_initial(route, &data)?;
         let socket = protocol == "socket";
         let (url, zone) =
             target::address(route["url"].as_str().ok_or(INVALID)?, socket).ok_or(DENY)?;
@@ -214,8 +237,10 @@ impl Transport {
             return Err(DENY);
         }
         let dest = endpoint(&url, zone, port, hotel).await?;
+        link.check()?;
         if socket {
             let tcp = TcpStream::connect(dest).await.map_err(|_| FAILED)?;
+            link.check()?;
             let config = WebSocketConfig::default()
                 .max_message_size(Some(16384))
                 .max_frame_size(Some(16384));
@@ -245,6 +270,7 @@ impl Transport {
                 let body = stream::unfold(rx, |mut rx| async move {
                     rx.recv().await.map(|b| (Ok::<_, std::io::Error>(b), rx))
                 });
+                link.check()?;
                 let sending = tokio::spawn(request.body(reqwest::Body::wrap_stream(body)).send());
                 return Ok(Self(Pipe::Send(Upload {
                     writer: Some(tx),
@@ -257,13 +283,23 @@ impl Transport {
         } else {
             client.get(url)
         };
+        link.check()?;
         let response = request.send().await.map_err(|_| FAILED)?;
         Ok(Self(Pipe::Receive(Download::new(
             response,
             protocol == "sse",
         )?)))
     }
+    pub(super) fn check_write(&self, finish: bool) -> Result<()> {
+        match &self.0 {
+            Pipe::Socket(_) if !finish => Ok(()),
+            Pipe::Send(upload) if upload.writer.is_some() => Ok(()),
+            Pipe::Send(_) => Err(CLOSED),
+            _ => Err(INVALID),
+        }
+    }
     pub(super) async fn write(&mut self, data: String, finish: bool) -> Result<()> {
+        self.check_write(finish)?;
         match &mut self.0 {
             Pipe::Socket(ws) if !finish => ws
                 .send(Message::Text(data.into()))

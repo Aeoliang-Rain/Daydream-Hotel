@@ -1,13 +1,16 @@
 import { type DataMigration, validDataMigrations } from "./data-rules.js";
+import { validRecordFunctions, validRecordResource } from "./record-contract.js";
 
 import { validBackground } from "./background.js";
 import { validCapture } from "./capture.js";
 import { validClipboard } from "./clipboard.js";
+import { verifyLocalBusinesses } from "./local-business.js";
 import { validLocation } from "./location.js";
 import { validMembers } from "./members.js";
 import { validModuleServices } from "./module-services.js";
 import { validPeerManifest } from "./peer.js";
 import { validResourcePrivacy, validVerification } from "./privacy-declaration.js";
+import { validWindowRules } from "./windows.js";
 export interface Layer {
   role: "frontend" | "local" | "cloud";
   version: string;
@@ -17,6 +20,7 @@ export interface Layer {
   allow?: string[];
   services?: import("./module-services.js").ModuleService[];
   imports?: string[];
+  intents?: import("./local-business.js").BusinessIntent[];
   secure?: ("read" | "send" | "media" | "members")[];
   label?: string;
   sha256: string;
@@ -78,11 +82,23 @@ export interface Program {
   clipboard?: import("./clipboard.js").ClipboardDeclaration[];
   notifications?: import("./push.js").NotificationCategory[];
   requirements: {
+    /** When set, only platform/device pairs in windowRules are supported. */
+    onlyDeclaredHosts?: boolean;
     windowRules?: {
       platform: "windows" | "android" | "web";
       device: "phone" | "tablet" | "desktop";
       windows: ("fullscreen" | "split" | "window")[];
       preferred?: "fullscreen" | "split" | "window";
+      /** Web may further distinguish the location of the hotel client backend. */
+      backend?: "browser" | "remote";
+      inputAny?: ("touch" | "pointer" | "pen")[];
+      orientation?: ("portrait" | "landscape")[];
+      minWidth?: number;
+      minHeight?: number;
+      preferredWidth?: number;
+      preferredHeight?: number;
+      /** A subset of the package's declared required and optional capabilities. */
+      required?: string[];
     }[];
     platforms: string[];
     devices: string[];
@@ -98,6 +114,8 @@ export interface Program {
     memoryMiB: number;
     offline?: "online" | "verified" | "unlimited";
     localState?: string;
+    /** The creator permits a temporary session ledger on limited web sites. */
+    temporaryState?: boolean;
   };
 }
 export type LocalBinding = { session: string; owner: string };
@@ -128,7 +146,7 @@ export type ViewModel = {
   text: string;
   actions: { id: string; label: string }[];
 };
-export function supportsProgram(m: Record<string, unknown>, allowed: readonly number[] = [5, 4]) {
+export function supportsProgram(m: Record<string, unknown>, allowed: readonly number[] = [5]) {
   return (
     m.format === "daydream.dream/1" &&
     m.protocolVersion === 5 &&
@@ -205,7 +223,11 @@ function validResourceEncryption(r: Resource) {
 }
 
 export async function verifyProgram(program: Program, digest: string) {
-  if (!supportsProgram({ ...program }) || Object.keys(program.layers).length > 10)
+  if (
+    !supportsProgram({ ...program }) ||
+    !validWindowRules(program.requirements) ||
+    Object.keys(program.layers).length > 10
+  )
     throw Error("INVALID_PACKAGE");
   if (
     program.requirements.localState !== undefined &&
@@ -251,7 +273,8 @@ export async function verifyProgram(program: Program, digest: string) {
   if (!validCapture(program)) throw Error("INVALID_CAPTURE");
   if (!validLocation(program)) throw Error("INVALID_LOCATION");
   if (!validModuleServices(program)) throw Error("INVALID_MODULE_ACCESS");
-  if (!validOwnRead(program)) throw Error("INVALID_FUNCTION");
+  if (!program.resources.every(validRecordResource)) throw Error("INVALID_RECORD");
+  if (!validOwnRead(program) || !validRecordFunctions(program)) throw Error("INVALID_FUNCTION");
   if (!validMembers(program)) throw Error("INVALID_MEMBERS");
   if (!validClipboard(program)) throw Error("INVALID_CLIPBOARD");
   if (!validPeerManifest(program)) throw Error("INVALID_DELEGATION");
@@ -271,6 +294,7 @@ export async function verifyProgram(program: Program, digest: string) {
     )
   )
     throw Error("INVALID_PACKAGE");
+  verifyLocalBusinesses(program);
   const descriptors = structuredClone(program);
   for (const layer of Object.values(descriptors.layers)) {
     if (layer.role === "cloud") {

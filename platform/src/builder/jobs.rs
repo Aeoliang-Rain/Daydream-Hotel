@@ -315,7 +315,7 @@ async fn execute(
     let status = match fetched {
         Ok((m, raw)) => {
             let h = program::package_digest(&m)?;
-            let sig = key.sign(&signed_message(&m, instance, app, rev, source, &h));
+            let sig = key.sign(&signed_message(instance, app, rev, source, &h));
             let added=t.execute("INSERT INTO edition(dream_id,digest,revision,sdk,version,manifest,signature) VALUES($1,$2,$3,$7,$4,$5,$6) ON CONFLICT DO NOTHING",
                 &[&app,&h,&rev,&m["version"].as_str().ok_or(invalid())?,&m,&sig.as_ref(),&i32::try_from(m["sdk"].as_i64().ok_or(invalid())?).map_err(|_|invalid())?]).await?;
             // Re-authorizing a private job may reuse an identical, unpublished,

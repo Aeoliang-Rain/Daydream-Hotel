@@ -34,7 +34,7 @@ export function agreement(record) {
 export async function issue(rpc, scope = {}, custom = false) {
   const role = scope.dream ? "studio" : "admin";
   const first = await rpc("legalEditor", scope, role);
-  const draft = reviewed(first, role === "studio" ? "书库" : "白日梦酒店");
+  const draft = reviewed(first, role === "studio" ? "旅途手记" : "白日梦酒店");
   if (custom)
     Object.assign(draft, {
       mode: "custom",
@@ -211,7 +211,7 @@ export const syntheticPolicy = {
 // Standalone build suites use a restricted signing role. Prepare terms from
 // committed editions as the fixture owner, never through a privileged trigger
 // on signer writes. This function is only used on isolated test databases.
-export async function prepareEditionTerms(db) {
+export async function prepareEditionTerms(db, accept = true) {
   await db.query(`
     WITH packages AS (
       SELECT e.dream_id, e.dream_id::text||'@'||e.digest AS scope
@@ -232,8 +232,8 @@ export async function prepareEditionTerms(db) {
     )
     INSERT INTO legal_event(account,issue,action)
     SELECT t.id,p.digest,x FROM published p CROSS JOIN traveler t
-    CROSS JOIN unnest(ARRAY['informed','accepted']) x
-  `);
+    CROSS JOIN unnest(ARRAY['informed','accepted']) x WHERE $1::boolean
+  `, [accept]);
 }
 export async function readyAccounts(db, fixtures = true) {
   // Existing test account and first published test hotel policy. Transfer tests build

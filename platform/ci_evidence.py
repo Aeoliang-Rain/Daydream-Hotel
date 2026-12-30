@@ -174,7 +174,7 @@ def expected_files(stem):
                 for ext in ("exe", "msi")}
     require(stem == "platform-candidates", "Unrecognized package group")
     names = {"daydream-sdk-0.5.1.tgz", "daydream-guest-0.5.1.zip", "daydream-guest-0.5.1.json",
-             "runtime-dependencies.txt",
+             "daydream-templates-0.1.0.zip", "runtime-dependencies.txt",
              "daydream-deploy-linux-0.3.1-candidate.tar.gz",
              "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz",
              "daydream-studio-rust-windows-x64-0.5.1.zip"}
@@ -246,25 +246,20 @@ def reconcile(folder, key, repo, head, result):
     apk_hashes = {item["file"]: item["sha256"] for job in result["jobs"]
                   for item in job["tests"] if item["suite"] == ANDROID}
     expected = {f"{stem}-{attempt}" for stem in artifacts}
-    optional = {f"{p}-preview-{attempt}" for p in ("android", "windows")} if key == "desktop-ci" else set()
     for artifact in page(folder, "artifacts"):
         if not artifact["name"].endswith(f"-{attempt}"):
             continue
         name = artifact["name"]
-        require(name in expected or name in optional, "Unexpected artifact for this attempt")
+        require(name in expected, "Unexpected artifact for this attempt")
         expected.discard(name)
-        optional.discard(name)
         require(artifact["id"] > 0 and not artifact["expired"] and artifact["size_in_bytes"] > 0
                 and re.fullmatch("sha256:[0-9a-f]{64}", artifact["digest"])
                 and artifact["workflow_run"]["id"] == run["id"]
                 and artifact["workflow_run"]["head_sha"] == head, "Unavailable or unrelated artifact")
         entry = {k: artifact[k] for k in ("name", "id", "size_in_bytes", "digest")}
         result["artifacts"].append(entry)
-        if name.startswith("platform-"):
-            entry["files"] = inspect_zip(folder / (name + ".zip"), name.rsplit("-", 1)[0],
-                                         artifact["digest"], apk_hashes)
-        else:
-            entry["scope"] = "legacy-metadata-only"
+        entry["files"] = inspect_zip(folder / (name + ".zip"), name.rsplit("-", 1)[0],
+                                     artifact["digest"], apk_hashes)
     require(not expected, "Missing artifacts: " + ", ".join(sorted(expected)))
 
 

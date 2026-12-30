@@ -68,11 +68,13 @@ pub(super) async fn admit(
       SELECT delivery FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3
       AND delivery>to_timestamp($4::bigint)-interval '1 hour' AND delivery<to_timestamp($4::bigint)+interval '1 hour'
       UNION ALL SELECT to_timestamp($4::bigint))
-    SELECT frequency,
+    SELECT coalesce(frequency,6),
       (SELECT count(*) FROM push_meter WHERE sender=$1 AND dream=$2 AND category=$3 AND stamp>now()-interval '1 hour'),
       (SELECT max(used) FROM (SELECT count(*) OVER (ORDER BY delivery RANGE BETWEEN interval '59 minutes 59.999999 seconds' PRECEDING AND CURRENT ROW) AS used FROM nearby) windows)
-    FROM push_setting WHERE actor=$1 AND dream=$2 AND category=$3 AND NOT muted
-      AND NOT push_quiet(quiet_from,quiet_to,utc_offset,to_timestamp($4::bigint))",
+    FROM (SELECT 1) required LEFT JOIN push_setting
+      ON actor=$1 AND dream=$2 AND category=$3
+    WHERE actor IS NULL OR (NOT muted
+      AND NOT push_quiet(quiet_from,quiet_to,utc_offset,to_timestamp($4::bigint)))",
       &[&sender,&app,&spec.id,&at]).await?.ok_or(Fault(403,"QUIET_HOURS"))?;
     let limit = i64::from(quota.get::<_, i32>(0));
     if quota.get::<_, i64>(1) >= limit || quota.get::<_, i64>(2) > limit {
@@ -113,7 +115,10 @@ pub(crate) async fn secure(
  SELECT $1,p.digest,h.epoch,m.account,$2,'secure',$3,$4,$5 FROM secure_member m
  JOIN push_setting p ON p.dream=$1 AND p.actor=m.account AND p.category='secure'
  CROSS JOIN hotel_instance h WHERE m.room=$4 AND m.account<>$2
- AND ((m.admitted AND $5::bigint IS NOT NULL) OR (NOT m.admitted AND m.account=$6))
+ AND EXISTS(SELECT 1 FROM secure_room r WHERE r.id=m.room AND r.dream=$1 AND r.data_epoch=h.epoch)
+ AND (($5::bigint IS NOT NULL AND EXISTS(SELECT 1 FROM secure_live_reader live
+        WHERE live.room=m.room AND live.n=$5 AND live.account=m.account))
+      OR ($5 IS NULL AND NOT m.admitted AND m.account=$6))
  AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
  AND (SELECT count(*) FROM push_notice n WHERE n.actor=m.account AND n.dream=$1 AND n.category='secure' AND n.created>now()-interval '1 hour')<p.frequency
  ON CONFLICT DO NOTHING RETURNING actor",&[&app,&sender,&request,&room,&message,&invitee]).await?;
@@ -150,8 +155,12 @@ pub(super) async fn pending(
  AND 'remote'=ANY(p.kinds) AND NOT p.muted AND NOT push_quiet(p.quiet_from,p.quiet_to,p.utc_offset)
  AND EXISTS(SELECT 1 FROM build_job b WHERE b.dream_id=n.dream AND b.digest=n.digest AND b.revision=e.revision AND b.status='verified' AND b.published)
  AND ((n.room IS NULL AND (n.actor=n.sender OR EXISTS(SELECT 1 FROM app_member a WHERE a.dream=n.dream AND a.account=n.sender AND a.member=ANY(p.senders))))
- OR (n.room IS NOT NULL AND EXISTS(SELECT 1 FROM secure_member m WHERE m.room=n.room AND m.account=n.actor AND
- ((NOT m.admitted AND n.message IS NULL) OR (m.admitted AND EXISTS(SELECT 1 FROM secure_message sm WHERE sm.room=n.room AND sm.n=n.message AND NOT sm.retracted AND sm.n>m.since))))))
+ OR (n.room IS NOT NULL AND EXISTS(SELECT 1 FROM secure_room room
+    JOIN secure_member m ON m.room=room.id AND m.account=n.actor
+    WHERE room.id=n.room AND room.dream=n.dream AND room.data_epoch=n.epoch
+      AND ((NOT m.admitted AND n.message IS NULL) OR EXISTS(
+        SELECT 1 FROM secure_live_reader live JOIN secure_message sm ON sm.n=live.n
+        WHERE live.room=n.room AND live.n=n.message AND live.account=n.actor AND sm.message_id=n.request)))))
  ORDER BY n.created DESC,n.id LIMIT 64",&[&uid,&visit,&click,&external]).await?;
     let mut out = vec![];
     let mut checks = std::collections::BTreeMap::new();
@@ -160,6 +169,8 @@ pub(super) async fn pending(
         let sender: Uuid = r.get(4);
         let category: &str = r.get(2);
         let mut ok = true;
+        // The recipient opted into this notification category above.
+        // No message content is included or decrypted on this path.
         for (u, c) in [
             (uid, "open"),
             (uid, "notifyRemote"),
@@ -168,14 +179,6 @@ pub(super) async fn pending(
                 sender,
                 if category == "secure" {
                     "e2eeSend"
-                } else {
-                    "notifyRemote"
-                },
-            ),
-            (
-                uid,
-                if category == "secure" {
-                    "e2eeView"
                 } else {
                     "notifyRemote"
                 },

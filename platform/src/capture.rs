@@ -113,11 +113,10 @@ pub(crate) async fn check(
     if let Some(background) = extra {
         control::allowed(t, uid, Some(app), background).await?;
     }
-    let revision: i64 = t
-        .query_one("SELECT policy_revision FROM hotel_instance", &[])
-        .await?
-        .get(0);
-    Ok(json!({"allowed":true,"revision":revision.to_string()}))
+    let mut caps = vec![start];
+    if let Some(background) = extra { caps.push(background); }
+    let revision = control::device_revision(t, uid, app, &caps, 0).await?;
+    Ok(json!({"allowed":true,"revision":revision}))
 }
 
 #[cfg(test)]

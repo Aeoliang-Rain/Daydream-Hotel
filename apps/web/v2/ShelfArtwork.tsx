@@ -185,7 +185,7 @@ function Pictogram({ shape }: { shape: ReturnType<typeof motif> }) {
   }
 }
 
-export function Icon({ item }: { item: Dream }) {
+export function Icon({ item }: { item: Pick<Dream, "title" | "category" | "icon"> }) {
   const [broken, fail] = useState("");
   const shape = motif(`${item.title} ${item.category}`);
   return (

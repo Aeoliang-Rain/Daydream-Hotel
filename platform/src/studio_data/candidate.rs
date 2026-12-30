@@ -407,8 +407,8 @@ pub(super) async fn apply(
         guard = history::capture(t, false).await?;
         let point = guard.ok_or(CORRUPT)?;
         t.execute(
-            "INSERT INTO recovery_guard(point,actor,source) VALUES($1,$2,$3)",
-            &[&point, &a.actor, &task.id],
+            "INSERT INTO recovery_guard(point,actor,source,dream,kind) VALUES($1,$2,$3,$4,$5)",
+            &[&point, &a.actor, &task.id, &a.app, &task.kind],
         )
         .await?;
         if let Some(h) = package {

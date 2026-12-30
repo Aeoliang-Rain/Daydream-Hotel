@@ -8,12 +8,10 @@ const service = vi.mocked(rpc);
 const active = {
   current: 5,
   revision: 8,
-  items: [
-    { protocol: 4, status: "default", available: true, pin: null, rolling: true, enabled: true },
-  ],
+  items: [{ protocol: 5, status: "default", available: true, enabled: true }],
 };
 const preview = {
-  protocol: 4,
+  protocol: 5,
   revision: 8,
   from: "default",
   to: "held",
@@ -49,23 +47,23 @@ async function setup() {
     />,
   );
   fireEvent.click(screen.getByText("查看协议范围"));
-  fireEvent.change(await screen.findByRole("combobox"), { target: { value: "4" } });
+  fireEvent.change(await screen.findByRole("combobox"), { target: { value: "5" } });
 }
-test("upgrade preview and dismiss do not change the hotel", async () => {
+test("preview and dismiss do not change the hotel", async () => {
   await setup();
-  service.mockResolvedValueOnce({ ...preview, operation: "rollover", to: "disabled" });
-  fireEvent.click(screen.getByText("预览下一代升级影响"));
+  service.mockResolvedValueOnce(preview);
+  fireEvent.click(screen.getByText("安全停用"));
   expect(await screen.findByText(/蓝鲸/)).toBeTruthy();
-  expect(screen.queryByText(/确认预览/)).toBeNull();
-  fireEvent.click(screen.getByText("关闭"));
+  expect(screen.getByText("确认安全停用")).toBeTruthy();
+  fireEvent.click(screen.getByText("取消"));
   expect(service.mock.calls.map((c) => c[0])).toEqual(["protocolPolicy", "previewProtocol"]);
 });
-test("an explicit review is required and a held adapter cannot be pinned", async () => {
+test("holds the current protocol after explicit review and offers release", async () => {
   await setup();
   service.mockResolvedValueOnce(preview).mockResolvedValueOnce({
     current: 5,
     revision: 9,
-    items: [{ protocol: 4, status: "held", available: true, enabled: false, pin: null }],
+    items: [{ protocol: 5, status: "held", available: true, enabled: false }],
   });
   fireEvent.click(screen.getByText("安全停用"));
   const confirm = await screen.findByText("确认安全停用");
@@ -73,13 +71,13 @@ test("an explicit review is required and a held adapter cannot be pinned", async
   fireEvent.click(confirm);
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   expect(service).toHaveBeenLastCalledWith("setProtocol", {
-    protocol: 4,
+    protocol: 5,
     revision: 8,
     operation: "hold",
     confirmation: "proof",
     confirm: true,
   });
-  expect(screen.queryByText("保留此代协议")).toBeNull();
+  expect(screen.queryByText("安全停用")).toBeNull();
   expect(screen.getByText("解除安全停用")).toBeTruthy();
 });
 test("a different cohort on page two invalidates the review", async () => {

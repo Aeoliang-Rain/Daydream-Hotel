@@ -46,10 +46,13 @@ impl Store {
         let account = scope["account"].as_str().ok_or(())?.to_owned();
         let at = job["at"].as_u64().unwrap_or_else(stamp);
         let name = format!(
-            "{ticket}.{}.{}.{}.{}",
+            "{ticket}.{}.{}.{}.{}.{}.{}.{}",
             at.checked_add(86400).ok_or(())?,
             job["owner"].as_str().ok_or(())?,
             job["app"].as_str().ok_or(())?,
+            job["category"].as_str().ok_or(())?,
+            job["kind"].as_str().ok_or(())?,
+            job["basis"].as_str().ok_or(())?,
             job["id"].as_str().ok_or(())?
         );
         let meta = json!({"name":name,"at":at,"scope":scope});
@@ -73,10 +76,14 @@ impl Store {
         Ok(path)
     }
     fn clean(&self, job: Option<&Value>) -> Result<usize, ()> {
+        self.scan(job, true).map(|(count, _)| count)
+    }
+    fn scan(&self, job: Option<&Value>, delete: bool) -> Result<(usize, Vec<String>), ()> {
         let mut count = 0;
+        let mut ids = vec![];
         let entries = match fs::read_dir(&self.root) {
             Ok(x) => x,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, ids)),
             Err(_) => return Err(()),
         };
         for entry in entries {
@@ -87,18 +94,18 @@ impl Store {
             let name = item.file_name();
             let Some(name) = name.to_str() else { continue };
             let parts: Vec<_> = name.split('.').collect();
-            let [ticket, expires, account, app, id] = parts.as_slice() else {
+            let [ticket, expires, account, app, category, kind, basis, id] = parts.as_slice() else {
                 continue;
             };
             if parse_ticket(ticket).is_none() {
                 continue;
             }
-            let clear = job.is_some_and(|j| {
-                j["owner"] == *account
-                    && (j["app"].is_null() || j["app"] == *app)
-                    && (j["op"] == "clear" || j["op"] == "cancel" && j["id"] == *id)
-            });
-            if clear || expires.parse::<u64>().is_ok_and(|ts| ts <= stamp()) {
+            let selected = job.is_some_and(|j| matches_scope(j, &json!({
+                "owner": account, "app": app, "category": category,
+                "kind":kind, "basis":basis, "id":id
+            })));
+            if selected { ids.push((*id).to_owned()); }
+            if delete && (selected || expires.parse::<u64>().is_ok_and(|ts| ts <= stamp())) {
                 if let Err(e) = fs::remove_file(item.path())
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -108,7 +115,7 @@ impl Store {
                 count += 1;
             }
         }
-        Ok(count)
+        Ok((count,ids))
     }
     fn load(&self, ticket: Uuid, consume_for: Option<(&str, &str)>) -> Option<Value> {
         let start = format!("{ticket}.");
@@ -158,13 +165,22 @@ impl Store {
 }
 
 pub(super) fn register(job: &mut Value) -> Result<Option<PathBuf>, ()> {
-    if matches!(job["op"].as_str(), Some("cancel" | "clear")) {
-        Store::local()?.clean(Some(job))?;
+    if matches!(job["op"].as_str(), Some("cancel" | "clear" | "listScheduled")) {
+        // Resolve opaque IDs before touching the OS, then retire the claims
+        // only once the device accepted cleanup. Failed cleanup can be retried.
+        let (_, ids) = Store::local()?.scan(Some(job), false)?;
+        job["ids"] = json!(ids);
     }
     if let Some(scope) = job.as_object_mut().and_then(|m| m.remove("_activation")) {
         return Store::local()?.save(job, scope).map(Some);
     }
     Ok(None)
+}
+pub(super) fn retire(job: &Value) -> Result<(), ()> {
+    if matches!(job["op"].as_str(), Some("cancel" | "clear")) {
+        Store::local()?.clean(Some(job))?;
+    }
+    Ok(())
 }
 pub(super) fn discard(path: &Path) {
     let _ = fs::remove_file(path);
@@ -266,7 +282,8 @@ mod tests {
         let entry = "https://hotel.invalid";
         let app = Uuid::new_v4();
         let issue = |user: &str, at: u64| {
-            let mut job = json!({"owner":compact(user),"app":compact(&app.to_string()),"id":"a-test-id","at":at});
+            let mut job = json!({"owner":compact(user),"app":compact(&app.to_string()),"category":compact("timer"),
+                "kind":"scheduled","basis":"once","id":"a-test-id","at":at});
             let scope = json!({"account":user,"entry":entry,"item":{"dream":app.to_string(),"category":"timer","digest":"a".repeat(64),"epoch":1}});
             let path = store.save(&mut job, scope.clone()).unwrap();
             let cipher = fs::read(&path).unwrap();
@@ -291,6 +308,23 @@ mod tests {
         assert_eq!(store.load(one, Some((&account, entry))), Some(scope));
         assert!(store.load(one, None).is_none());
         assert!(!path.exists());
+        let (other_kind, _, _) = issue(&account, stamp());
+        let filter = json!({"op":"clear","owner":compact(&account),"app":compact(&app.to_string()),
+            "category":compact("timer"),"kinds":["instant"]});
+        store.clean(Some(&filter)).unwrap();
+        assert!(store.load(other_kind,None).is_some());
+        let mut other = filter.clone();
+        other["kinds"]=json!(["scheduled"]);
+        other["category"]=json!(compact("bills"));
+        store.clean(Some(&other)).unwrap();
+        assert!(store.load(other_kind,None).is_some());
+        other["category"]=json!(compact("timer"));
+        other["basis"]=json!("login");
+        store.clean(Some(&other)).unwrap();
+        assert!(store.load(other_kind,None).is_some());
+        other["basis"]=json!("once");
+        store.clean(Some(&other)).unwrap();
+        assert!(store.load(other_kind,None).is_none());
         let (future, _, _) = issue(&account, stamp() + 3600);
         assert!(store.load(future, None).is_none());
         let (expired, _, _) = issue(&account, stamp() - 86401);

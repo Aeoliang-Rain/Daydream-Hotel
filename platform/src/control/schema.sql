@@ -22,15 +22,19 @@ CREATE TABLE IF NOT EXISTS sdk_dream_rule (
     rules jsonb NOT NULL,
     PRIMARY KEY(dream,cap)
 );
--- Runtime ceilings are independent of storage quotas and never reservations.
+-- A null instance target is one shared ceiling. A null person or dream target
+-- is a default for each individual person or dream.
 CREATE TABLE IF NOT EXISTS sdk_budget (
-    scope text NOT NULL CHECK(scope IN ('person','dream','member')),
+    scope text NOT NULL CHECK(scope IN ('instance','person','dream','member')),
     target uuid,
     subscriptions int CHECK(subscriptions BETWEEN 0 AND 1000000),
     interval_ms int CHECK(interval_ms BETWEEN 250 AND 60000),
     records_per_minute int CHECK(records_per_minute BETWEEN 0 AND 10000000),
     functions_per_minute int CHECK(functions_per_minute BETWEEN 0 AND 10000000),
     upload_bytes int CHECK(upload_bytes BETWEEN 0 AND 1073741824),
+    connector_calls_per_minute int CHECK(connector_calls_per_minute BETWEEN 0 AND 10000000),
+    connector_cost_per_day bigint CHECK(connector_cost_per_day BETWEEN 0 AND 9007199254740991),
+    CHECK(scope<>'instance' OR target IS NULL),
     CHECK(scope<>'member' OR target IS NOT NULL),
     UNIQUE NULLS NOT DISTINCT(scope,target)
 );
@@ -77,4 +81,14 @@ CREATE TABLE IF NOT EXISTS background_execution (
  PRIMARY KEY(actor,dream), FOREIGN KEY(actor,dream) REFERENCES background_choice ON DELETE CASCADE
 );
 
+-- Only active capability combinations get a row. A denied scope is deleted
+-- in the same policy transaction and can never reuse its serial after reopening.
+CREATE TABLE IF NOT EXISTS device_scope (
+    actor uuid REFERENCES traveler ON DELETE CASCADE,
+    dream uuid REFERENCES dream ON DELETE CASCADE,
+    caps text[] NOT NULL,
+    ceiling int NOT NULL,
+    revision bigserial PRIMARY KEY,
+    UNIQUE(actor,dream,caps)
+);
 COMMIT;

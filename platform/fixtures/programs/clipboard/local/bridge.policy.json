@@ -1,0 +1,104 @@
+{
+  "routes": [
+    {
+      "intent": "paste.text",
+      "operation": "clipboard.read",
+      "input": {
+        "format": "text"
+      },
+      "display": [
+        "bytes",
+        "format"
+      ]
+    },
+    {
+      "intent": "paste.rich",
+      "operation": "clipboard.read",
+      "input": {
+        "format": "rich"
+      },
+      "display": [
+        "bytes",
+        "format"
+      ]
+    },
+    {
+      "intent": "paste.image",
+      "operation": "clipboard.read",
+      "input": {
+        "format": "image"
+      },
+      "display": [
+        "bytes",
+        "format",
+        "handle"
+      ]
+    },
+    {
+      "intent": "paste.file",
+      "operation": "clipboard.read",
+      "input": {
+        "format": "file"
+      },
+      "display": [
+        "bytes",
+        "format",
+        "handle"
+      ]
+    },
+    {
+      "intent": "paste.write",
+      "operation": "clipboard.write",
+      "input": {
+        "format": "text",
+        "text": "旅者，愿今晚有个好梦。"
+      },
+      "display": [
+        "bytes",
+        "format"
+      ]
+    },
+    {
+      "intent": "paste.release",
+      "operation": "clipboard.release",
+      "input": {
+        "handle": {
+          "$": "handle"
+        }
+      },
+      "display": "all"
+    },
+    {
+      "intent": "upload.image",
+      "operation": "clipboard.upload",
+      "input": {
+        "format": "image",
+        "resource": "pastes",
+        "handle": {
+          "$": "handle"
+        }
+      },
+      "display": [
+        "id",
+        "bytes",
+        "format"
+      ]
+    },
+    {
+      "intent": "upload.file",
+      "operation": "clipboard.upload",
+      "input": {
+        "format": "file",
+        "resource": "pastes",
+        "handle": {
+          "$": "handle"
+        }
+      },
+      "display": [
+        "id",
+        "bytes",
+        "format"
+      ]
+    }
+  ]
+}

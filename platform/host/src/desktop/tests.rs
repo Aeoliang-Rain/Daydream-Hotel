@@ -1,4 +1,28 @@
 use super::*;
+
+#[test]
+fn cold_window_uses_only_the_books_default_and_does_not_force_sign_in() {
+    let mut book = json!({"profiles":[
+        {"id":"first", "default":true, "saved":false},
+        {"id":"second", "default":false, "saved":true}
+    ]});
+    assert_eq!(initial_profile(&book).as_deref(), Some("first"));
+    book["profiles"][0]["default"] = json!(false);
+    book["profiles"][1]["default"] = json!(true);
+    assert_eq!(initial_profile(&book).as_deref(), Some("second"));
+    assert_eq!(initial_profile(&json!({"profiles":[]})), None);
+    assert_eq!(initial_profile(&Value::Null), None);
+}
+
+#[test]
+fn last_window_prompts_until_a_choice_is_remembered_and_again_after_reset() {
+    assert_eq!(remembered_exit(&json!({})), None);
+    assert_eq!(remembered_exit(&json!({"exit":"stay"})), Some(false));
+    assert_eq!(remembered_exit(&json!({"exit":"quit"})), Some(true));
+    assert_eq!(remembered_exit(&json!({"exit":"ask"})), None);
+    assert_eq!(remembered_exit(&json!({"exit":true})), None);
+}
+
 #[test]
 fn shortcut_binds_the_exact_hotel_and_traveler() {
     let first = Uuid::new_v4();

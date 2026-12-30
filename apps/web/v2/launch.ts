@@ -2,7 +2,9 @@ import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { desktopTarget, hostPlatform, native, post, windowsClient } from "./connection";
 
 export type Launcher = {
-  open: (entry: Listing, notes: boolean, grants?: string[]) => Promise<void>;
+  /** The active login's storage choice. The backend still checks the package and grants. */
+  readonly retainLocalData?: boolean;
+  open: (entry: Listing, grants?: string[], temporary?: string[]) => Promise<void>;
   close: (id: string) => void;
 };
 
@@ -27,18 +29,21 @@ export async function reserve(
   const held = new Promise<void>((release) => {
     unlock = release;
   });
+  if (!navigator.locks || typeof BroadcastChannel !== "function") throw Error("LOCKS_UNAVAILABLE");
   const channel = new BroadcastChannel(key);
   channel.onmessage = (e) => {
     if (e.data === "focus") focus();
   };
   local.set(key, focus);
+  let released = false;
   const release = () => {
+    if (released) return;
+    released = true;
     if (local.get(key) === focus) local.delete(key);
     channel.close();
     unlock();
   };
   try {
-    if (!navigator.locks) throw Error("LOCKS_UNAVAILABLE");
     const acquired = await new Promise<boolean>((done, fail) => {
       navigator.locks
         .request(key, { ifAvailable: true }, (lock) => {

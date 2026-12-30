@@ -60,6 +60,7 @@ fn allowed(c: &Connection) -> bool {
             .allows_local_permission(crate::login_policy::LoginPermission::BackgroundRun)
 }
 fn query(c: &Connection, cmd: &str, data: &Value) -> Outcome<reqwest::RequestBuilder> {
+    c.binding.services.require(crate::Service::Business)?;
     let cookie = c.session.as_ref().ok_or_else(signed_out)?;
     Ok(c.http
         .post(format!("{}/client/rpc", c.entry))
@@ -215,13 +216,12 @@ pub(crate) async fn manage(
     }
     if op == "status" {
         let task = job(c, &app, &id)?;
-        if !c
-            .runs
-            .host_readable(&v, text(&task.request["target"], "source")?)
-            || task.request["session"] != v["session"]
-        {
+        if task.request["session"] != v["session"] {
             return Err(stopped());
         }
+        c.runs
+            .host_status(&v, &task.request["target"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
         return Ok(Json(
             json!({"phase":"running","steps":task.step,"value":task.value}),
         ));
@@ -235,9 +235,11 @@ pub(crate) async fn manage(
     for key in ["epoch", "session", "channel", "input"] {
         task[key] = v[key].clone()
     }
+    let ticket = v["dreamCall"].as_str()
+        .ok_or_else(|| fail(StatusCode::FORBIDDEN, "LOCAL_BACKEND_REQUIRED"))?;
     let local = c
         .runs
-        .host_session(&task)
+        .host_session(&task, &id, ticket)
         .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
     c.automation.jobs.0.insert(
         app.clone(),

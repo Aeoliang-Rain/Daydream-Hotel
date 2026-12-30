@@ -1,28 +1,29 @@
-// Use a fixed allowlist of project sources, never a directory glob or local account files.
 import license from "../../../LICENSE?raw";
-import manualPackage from "../../../platform/examples/manual/dream.json?raw";
-import manualLock from "../../../platform/examples/manual/dream.lock.json?raw";
-import manualFrontend from "../../../platform/examples/manual/frontend/main.ts?raw";
-import manualManifest from "../../../platform/examples/manual/manifest.json?raw";
-import notesPackage from "../../../platform/examples/notes/dream.json?raw";
-import notesLock from "../../../platform/examples/notes/dream.lock.json?raw";
-import notesFrontend from "../../../platform/examples/notes/frontend/main.ts?raw";
-import notesCargoLock from "../../../platform/examples/notes/local/Cargo.lock?raw";
-import notesCargo from "../../../platform/examples/notes/local/Cargo.toml?raw";
-import notesGuest from "../../../platform/examples/notes/local/src/lib.rs?raw";
-import notesManifest from "../../../platform/examples/notes/manifest.json?raw";
-import pointsCargoLock from "../../../platform/examples/points/cloud/Cargo.lock?raw";
-import pointsCargo from "../../../platform/examples/points/cloud/Cargo.toml?raw";
-import pointsGuest from "../../../platform/examples/points/cloud/src/lib.rs?raw";
-import pointsPackage from "../../../platform/examples/points/dream.json?raw";
-import pointsLock from "../../../platform/examples/points/dream.lock.json?raw";
-import pointsFrontend from "../../../platform/examples/points/frontend/main.ts?raw";
-import pointsBridge from "../../../platform/examples/points/local/bridge.policy.json?raw";
-import pointsManifest from "../../../platform/examples/points/manifest.json?raw";
 import guestCargo from "../../../platform/sdk-rust/Cargo.toml?raw";
 import guestLicense from "../../../platform/sdk-rust/LICENSE?raw";
 import guest from "../../../platform/sdk-rust/src/lib.rs?raw";
 import { manifestVersion, protocolVersion, sdkVersion } from "../../../platform/sdk/src/index";
+import manualPackage from "../../../platform/templates/manual/dream.json?raw";
+import manualLock from "../../../platform/templates/manual/dream.lock.json?raw";
+import manualFrontend from "../../../platform/templates/manual/frontend/main.ts?raw";
+import manualManifest from "../../../platform/templates/manual/manifest.json?raw";
+import notesPackage from "../../../platform/templates/notes/dream.json?raw";
+import notesLock from "../../../platform/templates/notes/dream.lock.json?raw";
+import notesFrontend from "../../../platform/templates/notes/frontend/main.ts?raw";
+import notesCargoLock from "../../../platform/templates/notes/local/Cargo.lock?raw";
+import notesCargo from "../../../platform/templates/notes/local/Cargo.toml?raw";
+import notesGuest from "../../../platform/templates/notes/local/src/lib.rs?raw";
+import notesManifest from "../../../platform/templates/notes/manifest.json?raw";
+import pointsCargoLock from "../../../platform/templates/points/cloud/Cargo.lock?raw";
+import pointsCargo from "../../../platform/templates/points/cloud/Cargo.toml?raw";
+import pointsGuest from "../../../platform/templates/points/cloud/src/lib.rs?raw";
+import pointsPackage from "../../../platform/templates/points/dream.json?raw";
+import pointsLock from "../../../platform/templates/points/dream.lock.json?raw";
+import pointsFrontend from "../../../platform/templates/points/frontend/main.ts?raw";
+import pointsBridge from "../../../platform/templates/points/local/bridge.policy.json?raw";
+import pointsManifest from "../../../platform/templates/points/manifest.json?raw";
+// Use a fixed allowlist of project sources, never a directory glob or local account files.
+import release from "../../../platform/templates/release.json";
 
 const kits = {
   manual: { manifest: manualManifest, ui: manualFrontend, pkg: manualPackage, lock: manualLock },
@@ -160,7 +161,7 @@ export function prepare(id: Template) {
       (c) => c.charCodeAt(0),
     );
     instructions = `
-已包含示例的 WASM 文件。只修改界面时无需编译 Rust。
+已包含模板的 WASM 文件。只修改界面时无需编译 Rust。
 如需修改 Rust 模块，在已准备 wasm32-unknown-unknown 目标的环境中执行以下 PowerShell 命令。
 
     cargo build --locked --target wasm32-unknown-unknown --release --manifest-path ${dir}/Cargo.toml
@@ -169,7 +170,7 @@ export function prepare(id: Template) {
   }
   files["README.md"] = `# 白日梦酒店梦境模板
 
-使用 SDK ${sdkVersion}、协议 ${protocolVersion}、清单格式 ${manifestVersion}。请在造梦空间的梦境调试页选择 dream.json 和 dream.lock.json 试运行。
+模板 ${release.version} 使用 SDK ${sdkVersion}、协议 ${protocolVersion}、清单格式 ${manifestVersion}。请在造梦空间的梦境调试页选择 dream.json 和 dream.lock.json 试运行。
 ${instructions}
 修改 frontend/main.ts 或 manifest.json 后，使用 @daydream/sdk 提供的命令行工具检查和构建。
 

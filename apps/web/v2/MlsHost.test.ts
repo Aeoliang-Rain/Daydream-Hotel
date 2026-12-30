@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { rpc as sessionRpc, signedOut } from "../../../platform/sdk/src/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { acceptWebContext, rpc as sessionRpc, signedOut } from "../../../platform/sdk/src/client";
 import type {
   MlsCommitBundle,
   MlsGroupSummary,
@@ -8,7 +8,7 @@ import type {
 import type { Program } from "../../../platform/sdk/src/program";
 import { endWebSession } from "./connection";
 import { disposeDeviceWorker, operation } from "./device-host";
-import { createMlsHostSession, groupIdUuidToB64 } from "./mls-host";
+import { createMlsHostHints, createMlsHostSession, groupIdUuidToB64 } from "./mls-host";
 import { programSessions } from "./secure-host";
 
 const GROUP_ID = "11111111-1111-4111-8111-111111111111";
@@ -16,43 +16,42 @@ const GROUP_B64 = groupIdUuidToB64(GROUP_ID);
 const TREE_0 = "aa".repeat(32);
 const TREE_1 = "bb".repeat(32);
 const TREE_2 = "cc".repeat(32);
+const RECEIVER = {
+  instanceId: "hotel",
+  userId: crypto.randomUUID(),
+  deviceId: crypto.randomUUID(),
+};
+
+function welcomeFor(groupId: string, epoch = 1) {
+  return { groupId, epoch, id: crypto.randomUUID(), welcomeB64: "YQ==" };
+}
+
+function joined(groupIdB64: string, epoch: number): MlsGroupSummary {
+  return { groupIdB64, epoch, treeHashHex: TREE_1, members: [RECEIVER] };
+}
 
 describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
-  it("leaves unscoped history untouched until the current group status can be fetched", async () => {
-    let fetches = 0;
-    const restored: unknown[] = [];
-    const summary = { epoch: 2, treeHashHex: TREE_2 };
+  it("never adopts a group outside the current device scope", async () => {
+    const calls: string[] = [];
     const session = createMlsHostSession({
-      controlCall: async <T>(command: SealedCommand, data: unknown) => {
-        expect(command).toBe("mlsGroupStatus");
-        expect(data).toEqual({ groupId: GROUP_ID });
-        fetches++;
-        if (fetches === 1) throw Error("OFFLINE");
-        return { groupId: GROUP_ID, epoch: 2, treeHash: TREE_2, revokedDeviceIds: [] } as T;
+      controlCall: async (command) => {
+        calls.push(command);
+        throw Error("UNEXPECTED_RPC");
       },
-      localOp: async <T>(op: string, args: unknown) => {
-        if (op === "mlsGroupSummary") {
-          if (!restored.length) throw Error("UNSCOPED");
-        } else if (op === "mlsRecoverScope") {
-          restored.push(args);
-        } else {
-          throw Error(op);
-        }
-        return summary as T;
+      localOp: async (op, args) => {
+        calls.push(op);
+        expect(args).toEqual({ groupIdB64: GROUP_B64 });
+        throw Error("MLS_ACCESS_DENIED");
       },
       trustedDevices: async () => [],
     });
 
-    await expect(session.groupSummary(GROUP_ID)).rejects.toThrow("OFFLINE");
-    expect(restored).toEqual([]);
-    expect(await session.groupSummary(GROUP_ID)).toEqual(summary);
-    expect(await session.groupSummary(GROUP_ID)).toEqual(summary);
-    expect(restored).toEqual([{ groupIdB64: GROUP_B64, epoch: 2, treeHash: TREE_2 }]);
-    expect(fetches).toBe(2);
+    await expect(session.groupSummary(GROUP_ID)).rejects.toThrow("MLS_ACCESS_DENIED");
+    expect(calls).toEqual(["mlsGroupSummary"]);
   });
 
   it("isolates invalid welcomes, coalesces readers and resumes after a lost acknowledgement", async () => {
-    const good = { groupId: GROUP_ID, epoch: 1, id: crypto.randomUUID(), welcomeB64: "YQ==" };
+    const good = welcomeFor(GROUP_ID);
     const bad = { ...good, groupId: crypto.randomUUID(), id: crypto.randomUUID() };
     let joins = 0;
     let acknowledgements = 0;
@@ -75,8 +74,9 @@ describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
           throw Error("INVALID_RECORD");
         if (op === "mlsJoinFromWelcome") joins++;
         if (!joins) throw Error("MISSING");
-        return { epoch: 1, treeHashHex: TREE_1 } as T;
+        return joined(GROUP_B64, 1) as T;
       },
+      currentDevice: async () => RECEIVER,
       trustedDevices: async () => [],
     });
     const first = session.syncWelcomes();
@@ -89,6 +89,210 @@ describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
     });
     expect(joins).toBe(1);
     expect(acknowledgements).toBe(2);
+  });
+
+  it.each([false, true])(
+    "rejoins atomically and retries a lost ACK without replaying the Welcome (managed %s)",
+    async (managed) => {
+      const welcome = welcomeFor(GROUP_ID, 3);
+      const hints = createMlsHostHints();
+      hints.available = 16;
+      let epoch = 1;
+      let failJoin = true;
+      let acks = 0;
+      const local: string[] = [];
+      const session = createMlsHostSession(
+        {
+          ...(managed ? { managedRoom: GROUP_ID } : {}),
+          currentDevice: async () => RECEIVER,
+          trustedDevices: async () => [],
+          controlCall: async <T>(command: SealedCommand, data: unknown) => {
+            if (command === "mlsFetchWelcomes") return { welcomes: [welcome] } as T;
+            if (command === "mlsFetchCommits") {
+              expect(data).toEqual({ groupId: GROUP_ID, afterEpoch: epoch });
+              return { commits: [], hasMore: false } as T;
+            }
+            if (command === "mlsAckWelcome") {
+              expect(data).toEqual({ welcomeId: welcome.id });
+              if (++acks === 1) throw Error("OFFLINE");
+              return { completed: true } as T;
+            }
+            throw Error(command);
+          },
+          localOp: async <T>(op: string, args: unknown) => {
+            local.push(op);
+            if (op === "mlsGroupSummary") return joined(GROUP_B64, epoch) as T;
+            if (op !== "mlsJoinFromWelcome") throw Error(op);
+            expect(args).toEqual({
+              groupIdB64: GROUP_B64,
+              epoch: 3,
+              welcomeB64: welcome.welcomeB64,
+            });
+            if (failJoin) throw Error("INTEGRITY");
+            epoch = 3;
+            return joined(GROUP_B64, epoch) as T;
+          },
+        },
+        hints,
+      );
+      if (managed) await expect(session.syncWelcomes()).rejects.toThrow("INTEGRITY");
+      else expect(await session.syncWelcomes()).toMatchObject({ joined: [], quarantined: 1 });
+      expect([epoch, acks, hints.available]).toEqual([1, 0, 16]);
+      failJoin = false;
+      if (managed) await expect(session.syncWelcomes()).rejects.toThrow("OFFLINE");
+      else expect(await session.syncWelcomes()).toMatchObject({ joined: [], pending: 1 });
+      expect([epoch, acks, hints.available]).toEqual([3, 1, 15]);
+      // The device already persisted this join and caught up before reconnecting.
+      epoch = 4;
+      expect(await session.syncWelcomes()).toMatchObject({
+        joined: [{ groupId: GROUP_ID, epoch: 4 }],
+        pending: 0,
+        quarantined: 0,
+      });
+      expect([acks, hints.available]).toEqual([2, 15]);
+      expect(local).toEqual([
+        "mlsGroupSummary",
+        "mlsJoinFromWelcome",
+        "mlsGroupSummary",
+        "mlsJoinFromWelcome",
+        "mlsGroupSummary",
+      ]);
+    },
+  );
+
+  it("never acknowledges a Welcome using another group, device or join epoch", async () => {
+    const welcome = welcomeFor(GROUP_ID, 3);
+    const hints = createMlsHostHints();
+    hints.available = 16;
+    const stored = joined(GROUP_B64, 3);
+    const wrong = { ...RECEIVER, deviceId: crypto.randomUUID() };
+    const calls: string[] = [];
+    for (const result of [
+      { ...stored, groupIdB64: groupIdUuidToB64(crypto.randomUUID()) },
+      { ...stored, members: [wrong] },
+      { ...stored, epoch: 4 },
+    ]) {
+      const session = createMlsHostSession(
+        {
+          currentDevice: async () => RECEIVER,
+          trustedDevices: async () => [],
+          controlCall: async <T>(command: SealedCommand) => {
+            calls.push(command);
+            if (command === "mlsFetchWelcomes") return { welcomes: [welcome] } as T;
+            throw Error(command);
+          },
+          localOp: async <T>(op: string) => {
+            if (op === "mlsGroupSummary") return joined(GROUP_B64, 1) as T;
+            if (op === "mlsJoinFromWelcome") return result as T;
+            throw Error(op);
+          },
+        },
+        hints,
+      );
+      expect(await session.syncWelcomes()).toMatchObject({ joined: [], quarantined: 1 });
+    }
+    expect(calls).toEqual(Array(3).fill("mlsFetchWelcomes"));
+  });
+
+  it("does not ACK a persisted join after a device change during catch-up", async () => {
+    const hints = createMlsHostHints();
+    hints.available = 16;
+    let self = RECEIVER;
+    const calls: string[] = [];
+    const session = createMlsHostSession(
+      {
+        currentDevice: async () => self,
+        trustedDevices: async () => [],
+        controlCall: async <T>(command: SealedCommand) => {
+          calls.push(command);
+          if (command === "mlsFetchWelcomes") return { welcomes: [welcomeFor(GROUP_ID)] } as T;
+          if (command === "mlsFetchCommits") {
+            self = { ...RECEIVER, deviceId: crypto.randomUUID() };
+            return { commits: [], hasMore: false } as T;
+          }
+          throw Error(command);
+        },
+        localOp: async <T>(op: string) => {
+          if (op !== "mlsGroupSummary") throw Error(op);
+          return joined(GROUP_B64, 2) as T;
+        },
+      },
+      hints,
+    );
+    expect(await session.syncWelcomes()).toMatchObject({ joined: [], quarantined: 1 });
+    expect(calls).toEqual(["mlsFetchWelcomes", "mlsFetchCommits"]);
+  });
+
+  it("limits mailbox joins to the requested group and its delivered history copies", async () => {
+    const direct = welcomeFor(GROUP_ID);
+    const unrelated = welcomeFor(crypto.randomUUID());
+    const pair = welcomeFor(crypto.randomUUID());
+    const packet = {
+      id: crypto.randomUUID(),
+      groupId: GROUP_ID,
+      transportGroup: pair.groupId,
+      route: "notes",
+      seq: 1,
+      epoch: 1,
+      sourceId: crypto.randomUUID(),
+      targetDeviceId: RECEIVER.deviceId,
+      senderId: crypto.randomUUID(),
+      senderDevice: crypto.randomUUID(),
+      ciphertextB64: "YQ==",
+    };
+    const hints = createMlsHostHints();
+    hints.available = 16;
+    const accepted: string[] = [];
+    const acks: string[] = [];
+    const calls: string[] = [];
+    let denied = true;
+    const session = createMlsHostSession(
+      {
+        currentDevice: async () => RECEIVER,
+        trustedDevices: async () => [],
+        controlCall: async <T>(command: SealedCommand, data: unknown) => {
+          calls.push(command);
+          if (command === "mlsFetchMessages") {
+            if (denied) throw Error("MLS_ACCESS_DENIED");
+            return { messages: [packet], hasMore: false } as T;
+          }
+          if (command === "mlsFetchWelcomes") {
+            const welcomes = [unrelated, direct, pair].filter((w) => !acks.includes(w.id));
+            return { welcomes } as T;
+          }
+          if (command === "mlsFetchCommits") return { commits: [], hasMore: false } as T;
+          if (command === "mlsAckWelcome") {
+            acks.push((data as { welcomeId: string }).welcomeId);
+            return { completed: true } as T;
+          }
+          throw Error(command);
+        },
+        localOp: async <T>(op: string, args: unknown) => {
+          const { groupIdB64 } = args as { groupIdB64: string };
+          if (op === "mlsJoinFromWelcome") accepted.push(groupIdB64);
+          if (!accepted.includes(groupIdB64)) throw Error("MISSING_KEY");
+          if (op === "mlsGroupSummary" || op === "mlsJoinFromWelcome")
+            return joined(groupIdB64, 1) as T;
+          if (op === "mlsOpenDelivery") throw Error("MISSING_KEY");
+          throw Error(op);
+        },
+      },
+      hints,
+    );
+    await expect(session.fetch(GROUP_ID, "notes")).rejects.toThrow("MLS_ACCESS_DENIED");
+    expect(calls).toEqual(["mlsFetchMessages"]);
+    denied = false;
+    await expect(session.fetch(GROUP_ID, "notes")).resolves.toMatchObject({
+      items: [{ id: packet.id, error: "MISSING_KEY" }],
+    });
+    expect(accepted).toEqual([GROUP_B64, groupIdUuidToB64(pair.groupId)]);
+    expect(acks).toEqual([direct.id, pair.id]);
+    expect(await session.syncWelcomes()).toMatchObject({
+      joined: [{ groupId: unrelated.groupId }],
+      pending: 0,
+      quarantined: 0,
+    });
+    expect(acks).toEqual([direct.id, pair.id, unrelated.id]);
   });
 
   it("auto-replenishes 16 KeyPackages in a single batch call when available drops below 8", async () => {
@@ -130,6 +334,33 @@ describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
     const second = await session.ensureKeyPackages();
     expect(second).toEqual({ inserted: 0, available: 16 });
     expect(publishedBatches).toHaveLength(1);
+  });
+
+  it("shares device hints across business calls without sharing Welcome readers", async () => {
+    const hints = createMlsHostHints();
+    const readers: string[] = [];
+    const session = (ticket: string) =>
+      createMlsHostSession(
+        {
+          trustedDevices: async () => [],
+          controlCall: async <T>(command: SealedCommand) => {
+            if (command !== "mlsFetchWelcomes") throw Error(command);
+            readers.push(ticket);
+            return { welcomes: [] } as T;
+          },
+          localOp: async (op) => {
+            throw Error(op);
+          },
+        },
+        hints,
+      );
+    hints.available = 16;
+    const first = session("first");
+    const second = session("second");
+    const pending = first.syncWelcomes();
+    expect(first.syncWelcomes()).toBe(pending);
+    await Promise.all([pending, second.syncWelcomes()]);
+    expect(readers).toEqual(["first", "second"]);
   });
 
   it("converges on HTTP 409 MLS_EPOCH_CONFLICT via discard -> replay -> retry", async () => {
@@ -238,7 +469,7 @@ describe("MLS host orchestrator (R11 Manual 03 §2.3-2.4)", () => {
             groupId: GROUP_ID,
             epoch: currentEpoch,
             treeHash: TREE_0,
-            revokedDeviceIds: ["bob-revoked"],
+            revokedDeviceIds: ["alice-revoked", "bob-revoked"],
           } as T;
         }
         if (command === "mlsSubmitCommit") {
@@ -555,14 +786,17 @@ describe("SEC-28, SEC-06 & REQ-09: programSessions boundary isolation & exportSn
     product: "traveler" as const,
     version: "0.3.1",
     channel: "stable",
-    context: undefined,
+    context: "mls-module-gating",
   };
+  beforeEach(() => acceptWebContext(account.context));
+  afterEach(() => signedOut());
   const identity = {
     dream: "33333333-3333-4333-8333-333333333333",
     digest: "a".repeat(64),
     version: "0.1.0",
     epoch: 1,
     hostSdkVersion: "0.5.1",
+    dreamCall: crypto.randomUUID(),
   };
   const program: Program = {
     format: "daydream.dream/1",
@@ -716,14 +950,43 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
       channel: "stable",
     };
 
+    const device = { deviceId: crypto.randomUUID(), dream: crypto.randomUUID() };
+    const business = {
+      dream: device.dream,
+      source: "local",
+      digest: "a".repeat(64),
+      version: "0.1.0",
+      hostSdkVersion: "0.5.1",
+      sdk: 5,
+      protocolVersion: 5,
+      manifestVersion: 1,
+      epoch: 1,
+      dreamCall: crypto.randomUUID(),
+    };
+    const second = { ...business, dreamCall: crypto.randomUUID() };
     const [r1, r2] = await Promise.all([
-      operation<{ op: string; id: number }>(acc, "mlsGroupSummary", "gen-1", { deviceId: "d1" }),
-      operation<{ op: string; id: number }>(acc, "mlsGenerateKeyPackages", "gen-1", {
-        deviceId: "d1",
-        count: 16,
-      }),
+      operation<{ op: string; id: number }>(
+        acc,
+        "mlsGroupSummary",
+        "gen-1",
+        { ...device, groupIdB64: GROUP_B64 },
+        [],
+        business,
+      ),
+      operation<{ op: string; id: number }>(
+        acc,
+        "mlsGenerateKeyPackages",
+        "gen-1",
+        { ...device, count: 16 },
+        [],
+        second,
+      ),
     ]);
     expect(spawned).toHaveLength(1);
+    expect(spawned[0]?.messages).toMatchObject([
+      { op: r1.op, business: { ...business, device: device.deviceId } },
+      { op: r2.op, business: { ...second, device: device.deviceId } },
+    ]);
     expect(r1.id).not.toBe(r2.id);
     expect(spawned[0]?.terminated).toBe(false);
 
@@ -752,5 +1015,35 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
     expect(spawned[3]?.terminated).toBe(true);
     await operation(next, "status");
     expect(spawned).toHaveLength(5);
+    expect(spawned[4]?.messages[0]).toMatchObject({ temporary: true, context: generation });
+    const durable = {
+      ...next,
+      loginChoices: {
+        device: false,
+        cloudPrivacy: false,
+        localPrivacy: false,
+        retention: {
+          rememberAccount: true,
+          retainLocalData: false,
+          keepLoggedIn: false,
+          autoLogin: false,
+          backgroundOnline: false,
+          retainDeviceKeys: true,
+        },
+      },
+    };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await operation(next, "status");
+      vi.advanceTimersByTime(60_000);
+      expect(spawned[4]?.terminated).toBe(false);
+      await operation(durable, "status");
+      expect(spawned[4]?.terminated).toBe(true);
+      expect(spawned[5]?.messages[0]).toMatchObject({ temporary: false });
+      vi.advanceTimersByTime(60_000);
+      expect(spawned[5]?.terminated).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

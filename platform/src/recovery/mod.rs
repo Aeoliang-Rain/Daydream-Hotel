@@ -141,7 +141,7 @@ pub async fn points(t: &Transaction<'_>, actor: Uuid, operator: bool, v: &Value)
     for r in t
         .query(
             include_str!("points.sql"),
-            &[&app, &user, &stamp(v, "from")?, &stamp(v, "to")?],
+            &[&app, &user, &stamp(v, "from")?, &stamp(v, "to")?, &operator],
         )
         .await?
     {
@@ -157,8 +157,11 @@ pub async fn points(t: &Transaction<'_>, actor: Uuid, operator: bool, v: &Value)
             entry["repaired"] = json!(r.get::<_, i64>(5));
             entry["problem"] = json!(problem);
             entry["guard"] = json!(r.get::<_, bool>(8));
-        } else if problem.is_some() || entry["records"] == 0 {
+        } else if entry["records"] == 0 && !seals::directory_valid(t, r.get(0)).await? {
             continue;
+        }
+        if let Some(kind) = r.get::<_, Option<&str>>(10) {
+            entry["guardKind"] = json!(kind);
         }
         points.push(entry)
     }

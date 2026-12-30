@@ -122,9 +122,7 @@ export async function verifyTandem(args) {
   try {
     await rpc("setRecordPolicy", { ...policy, subscriptions: 1, intervalMs: 250 }, "admin");
     const { id } = (
-      await a.db.commit([
-        { kind: "create", table, values: { title: "起点", steps: 0, memo: "不可共享" } },
-      ])
+      await a.db.commit([{ kind: "create", table, values: { title: "起点", steps: 0 } }])
     ).changes[0];
     const scope = { table, id };
     const first = await a.db.get(table, id);
@@ -158,25 +156,23 @@ export async function verifyTandem(args) {
     await b.approve(false);
     await assert.rejects(a.merge(snapshot), /FUNCTION_CONSENT_REQUIRED/);
     await b.approve(true);
-    const member = (
-      await db.query(
-        "SELECT m.member FROM app_member m JOIN traveler u ON u.id=m.account WHERE dream=$1 AND u.subject='bob'",
-        [dream],
-      )
-    ).rows[0].member;
-    const share = async (members) => {
-      const { revision } = await a.db.get(table, id);
+    const memo = (
       await a.db.commit([
-        { kind: "share", table, id, revision, readers: members, writers: members },
-      ]);
-    };
-    await share([member]);
+        {
+          kind: "create",
+          table: "memos",
+          values: { routeId: id, memo: "不可共享" },
+        },
+      ])
+    ).changes[0];
     await guest.approve(true);
     const row = await guest.db.get(table, id);
     assert(!("memo" in row.values));
-    await guest.merge(row);
+    await assert.rejects(guest.merge(row), /RECORD_DENIED/);
+    await a.merge(row);
     assert.equal((await a.db.get(table, id)).values.steps, 4);
-    assert.equal((await a.db.get(table, id)).values.memo, "不可共享");
+    assert.equal((await a.db.get("memos", memo.id)).values.memo, "不可共享");
+    assert.equal(await guest.db.get("memos", memo.id), null);
     const stop = new AbortController();
     const notices = [];
     const list = guest.db.watch({ table, filter: { steps: 4 } }, stop.signal, {
@@ -205,20 +201,22 @@ export async function verifyTandem(args) {
     assert.equal(fresh.reset, true);
     assert.deepEqual(notices, ["offline", "offline", "reset"]);
     await overwrite(a, "断线期间内容");
-    guest.cut("poll", "after", () => share([]));
+    const setSteps = (steps) =>
+      a.db.commit([{ kind: "update", table, id, overwrite: true, values: { steps } }]);
+    guest.cut("poll", "after", () => setSteps(5));
     const restricted = (await list.next()).value;
     assert.equal(notices.at(-1), "offline");
     assert.equal(restricted.reset, true);
     assert.deepEqual(restricted.rows, []);
     assert.deepEqual(restricted.removed, []);
     await assert.rejects(guest.merge(row), /RECORD_DENIED/);
-    await share([member]);
-    await assert.rejects(guest.merge(row), /WRITE_CONFLICT/);
+    await setSteps(4);
+    await assert.rejects(guest.merge(row), /RECORD_DENIED/);
     const returned = (await list.next()).value;
     assert.equal(returned.reset, false);
     assert.equal(returned.rows.length, 1);
     assert(!("memo" in returned.rows[0].values));
-    await share([]);
+    await setSteps(5);
     const withdrawn = (await list.next()).value;
     assert.deepEqual(withdrawn.removed, [id]);
     assert.deepEqual(withdrawn.rows, []);
@@ -226,6 +224,7 @@ export async function verifyTandem(args) {
     await assert.rejects(list.next(), /CONSENT_REQUIRED|DENIED/);
     assert.equal(notices.at(-1), "closed");
     stop.abort();
+    await setSteps(4);
 
     const mine = new AbortController();
     const byId = b.db.watch(scope, mine.signal);
@@ -237,7 +236,12 @@ export async function verifyTandem(args) {
     const restore = { point, dream, scope: "dream", confirmScope: "dream" };
     const plan = await rpc("inspect", restore, "admin");
     assert.equal(plan.changes, 1);
-    await rpc("restore", { ...restore, confirm: plan.plan }, "admin");
+    const decisions = plan.conflicts.map(({ id }) => ({
+      id,
+      choice: "restore",
+      reason: "确认共享行程回档",
+    }));
+    await rpc("restore", { ...restore, confirm: plan.plan, decisions }, "admin");
     await assert.rejects(byId.next(), /DATA_GENERATION_CHANGED/);
     await assert.rejects(edit(b, paused, "旧写"), /DATA_GENERATION_CHANGED/);
     await assert.rejects(overwrite(b, "强行覆盖"), /DATA_GENERATION_CHANGED/);
@@ -253,7 +257,7 @@ export async function verifyTandem(args) {
     mine.abort();
     assert((await watch.next()).done);
     console.log(
-      "Tandem: independent HTTP clients, CAS and overwrite races, signed Wasm merge, consent and ACL, dropped socket before and after commit, one-slot reconnect, cursor expiry, revocation and generation barrier OK",
+      "Tandem: independent HTTP clients, CAS and overwrite races, signed Wasm merge, consent and creator checks, dropped socket before and after commit, one-slot reconnect, cursor expiry, revocation and generation barrier OK",
     );
   } finally {
     await Promise.all([a.close(), b.close(), guest.close()]);

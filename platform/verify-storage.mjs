@@ -18,7 +18,8 @@ export async function verifyStorage(args) {
     true,
   );
   const promptLog = [];
-  async function participant(name) {
+  async function participant(name, project = ctx) {
+    const ctx = project;
     const actor = await traveler(args, ctx, name, ["localCompute", "localState", "read", "write"]);
     const member = (
       await db.query("SELECT member FROM app_member WHERE dream=$1 AND account=$2", [
@@ -28,10 +29,13 @@ export async function verifyStorage(args) {
     ).rows[0].member;
     async function client(peer) {
       const attested = session();
-      await attested.send("me", {}, 200, name, { interactive: true });
+      const { legalSequence } = await attested.send("me", {}, 200, name, { interactive: true });
+      const extra = { pushSession: uuid(), legalSequence, visitExpires: attested.auth.expires };
+      const consent = (descriptor) => attested.send("consentUpload", descriptor, null, name, extra);
+      let upload;
       const connect = () =>
         startCloudSession(
-          (cmd, data) => attested.send(cmd, data, null, name),
+          (cmd, data) => attested.send(cmd, data, null, name, extra),
           ctx,
           "main",
           async (prompt) => {
@@ -41,6 +45,7 @@ export async function verifyStorage(args) {
         );
       const bridge = storageHost({ instance, id: actor.user }, ctx, {
         check: () => {},
+        authorizeUpload: async (...args) => upload?.(...args),
         current: () => ({ device: peer.identity, generation: peer.device }),
         resized: async (bytes) => new Blob([bytes]),
         operation: (op, generation, args) => {
@@ -58,7 +63,17 @@ export async function verifyStorage(args) {
         },
       });
       const login = await connect();
-      return { peer, bridge, login, connect, store: bridge.cloud(login) };
+      return {
+        peer,
+        bridge,
+        login,
+        connect,
+        store: bridge.cloud(login),
+        consent,
+        setUpload: (authorize) => {
+          upload = authorize;
+        },
+      };
     }
     return { ...actor, member, client, ...(await client(await actor.add())) };
   }
@@ -198,9 +213,48 @@ export async function verifyStorage(args) {
   assert.deepEqual(Buffer.from(await decrypted.original()), clear);
   assert.deepEqual(Buffer.from(await (await decrypted.image(false)).arrayBuffer()), clear);
   decrypted.dispose();
+  await verifySharedStorage(args, participant, ctx, a, async () => {
+    const existing = (await a.store.get(media, attachment)).value;
+    assert.deepEqual(Buffer.from(await existing.original()), clear);
+    existing.dispose();
+  });
   const privatePhoto = resource("privatePhotos");
   const other = uuid();
+  // A local selection and an existing write grant cannot authorize upload.
+  // Reserve a single encrypted version under the same attested login.
+  await a.call("revoke", { dream: ctx.dream, cap: "fileUpload" });
+  await assert.rejects(a.store.put(privatePhoto, other, image), /DENIED/);
+  let approved;
+  a.setUpload(async (descriptor, folder, picked) => {
+    assert.equal(picked, image);
+    assert.equal(folder.id, privatePhoto.id);
+    assert.equal(descriptor.folder, privatePhoto.id);
+    assert.equal(descriptor.vault.device, a.peer.device);
+    assert.equal(descriptor.vault.digest, ctx.digest);
+    assert.equal(descriptor.vault.item, other);
+    assert.equal(descriptor.vault.parent, null);
+    assert(!pack(descriptor).includes(image.name));
+    await a.consent(descriptor);
+    approved = descriptor;
+    await assert.rejects(
+      a.consent({ ...descriptor, vault: { ...descriptor.vault, revision: uuid() } }),
+      /CONFLICT/,
+    );
+  });
   const privateMedia = await a.store.put(privatePhoto, other, image);
+  a.setUpload(undefined);
+  assert.equal(privateMedia.revision, approved.vault.revision);
+  assert.equal(
+    (
+      await db.query(
+        "SELECT FROM upload_consent WHERE traveler_id=$1 AND dream_id=$2 AND request_id=$3",
+        [a.user, ctx.dream, approved.request],
+      )
+    ).rowCount,
+    0,
+  );
+  await assert.rejects(a.store.put(privatePhoto, uuid(), image), /DENIED/);
+  await a.call("grant", { dream: ctx.dream, cap: "fileUpload" });
   const journal = resource("privateNotes");
   const personal = uuid();
   await a.store.put(journal, personal, { message });
@@ -393,4 +447,80 @@ export async function verifyStorage(args) {
   console.log(
     "Encrypted storage: local JSON and file, vault restart, signed ACL replay denial, atomic attachment quota rollback, lost commit response, four privacy combinations, 3 history policies and signed time range across real rollback, key recovery and revocation OK",
   );
+}
+
+async function verifySharedStorage(args, participant, primary, first, readCommitted) {
+  const { rpc, db } = args;
+  const another = await signedExample(args, "satchel", "第二只行囊", "satchel2");
+  const second = await participant("satchelother", another);
+  await second.call("grant", { dream: another.dream, cap: "fileUpload" });
+  const policy = () => rpc("sdkPolicy", {}, "admin");
+  const before = await policy();
+  const { used, reserved } = before.instanceUsage;
+  const scope = { scope: "instance", target: null };
+  let revision = before.revision;
+  const set = async (data) => {
+    const result = await rpc("setQuota", { ...scope, ...data, revision }, "admin");
+    revision = result.revision;
+    return result.stopped;
+  };
+  const bytes = 64;
+  const cap = { bytes: used + bytes, item: 65536 };
+  const parties = [first, second].map((party, i) => {
+    const project = [primary, another][i];
+    const request = (command, data) =>
+      party.login.request("media", { command, device: party.peer.device, ...data });
+    return {
+      begin: async () => {
+        const descriptor = {
+          request: uuid(), bytes, name: "sealed.bin",
+          kind: "application/ciphertext", checksum: randomBytes(32).toString("hex"),
+        };
+        const { id } = await request("fileBegin", descriptor);
+        return {
+          id,
+          repeat: () => request("fileBegin", descriptor),
+          abort: () => request("fileAbort", { request: descriptor.request, id }),
+        };
+      },
+      limits: async () => (await party.call("check", { ...project, limits: true })).result,
+    };
+  });
+  try {
+    assert(!("instanceUsage" in (await first.call("sdkPolicy"))));
+    assert(!("instanceUsage" in (await rpc("sdkPolicy", { dream: primary.dream }, "studio"))));
+    await rpc("setQuota", { ...cap, ...scope, target: primary.dream, revision }, "admin", 403);
+    await rpc("setQuota", { ...cap, ...scope, dream: primary.dream, revision }, "studio", 403);
+    await set(cap);
+    const race = await Promise.allSettled(parties.map((p) => p.begin()));
+    const i = race.findIndex((entry) => entry.status === "fulfilled");
+    assert.notEqual(i, -1);
+    assert.match(race[1 - i].reason.message, /QUOTA_EXCEEDED/);
+    const held = race[i].value;
+    assert.equal((await held.repeat()).id, held.id);
+    assert.deepEqual((await policy()).instanceUsage, { used: used + bytes, reserved: reserved + bytes });
+    for (const p of parties) assert.equal((await p.limits()).remainingBytes, 0);
+    assert.equal((await held.abort()).cancelled, true);
+    const other = parties[1 - i];
+    assert.equal((await other.limits()).remainingBytes, bytes);
+    const expired = await other.begin();
+    await db.query("UPDATE attachment SET expires=clock_timestamp()-interval '1 second' WHERE id=$1", [expired.id]);
+    assert.equal((await parties[i].limits()).remainingBytes, bytes);
+    await assert.rejects(expired.repeat(), /UPLOAD_EXPIRED/);
+    const pending = await other.begin();
+    const stopped = await set({ ...cap, bytes: used });
+    assert.equal(stopped.cancelledUploads, 1);
+    await assert.rejects(pending.repeat(), /UPLOAD_EXPIRED/);
+    assert.deepEqual((await policy()).instanceUsage, { used, reserved });
+    await set({ ...cap, bytes: Math.max(0, used - 1) });
+    assert.equal((await parties[i].limits()).remainingBytes, 0);
+    await assert.rejects(other.begin(), /QUOTA_EXCEEDED/);
+    await readCommitted();
+  } finally {
+    await set({ inherit: true });
+    await second.login.close();
+    second.bridge.dispose();
+    second.peer.vault.free();
+  }
+  console.log("Shared storage across two signed dreams: race, replay, abort, expiry, reduced cap and committed read OK");
 }

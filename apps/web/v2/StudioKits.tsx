@@ -3,9 +3,9 @@ import { ArrowDownloadRegular } from "@fluentui/react-icons";
 import { useState } from "react";
 import type { Template } from "./StudioTemplates";
 const choices = [
-  ["manual", "纯前端 · 旅者手册"],
-  ["notes", "离线本地 · 窗边便笺"],
-  ["points", "云函数 · 晨光积分"],
+  ["manual", "纯前端 · 计数器"],
+  ["notes", "本地计算 · 列表"],
+  ["points", "云函数 · 签到"],
 ] as const;
 export function StudioKits() {
   const [busy, wait] = useState(false);

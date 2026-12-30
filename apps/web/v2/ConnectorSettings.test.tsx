@@ -23,24 +23,39 @@ function rows(dream: string) {
   }));
 }
 
-it("keeps connector pages separate, resets on refresh and accepts an older hotel's array", async () => {
+it("keeps connector pages separate and resets on refresh", async () => {
   rpc
-    .mockResolvedValueOnce({ items: rows("alpha"), after: "a" })
+    .mockResolvedValueOnce({ items: rows("alpha"), after: "alpha" })
     .mockResolvedValueOnce({ items: rows("beta") })
-    .mockResolvedValueOnce({ items: rows("alpha"), after: "a" })
-    .mockResolvedValueOnce(rows("archive"));
+    .mockResolvedValueOnce({ items: rows("alpha"), after: "alpha" })
+    .mockResolvedValueOnce({ items: rows("archive") });
   render(<ConnectorSettings payer="traveler" />);
   fireEvent.click(screen.getByRole("button", { name: "查看服务" }));
   expect(await screen.findByText(/alpha · first/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   expect(await screen.findByText(/beta · first/)).toBeTruthy();
   expect(screen.queryByText(/alpha · first/)).toBeNull();
-  expect(rpc.mock.calls[1]?.[1]).toEqual({ pageSize: 16, after: "a" });
+  expect(rpc.mock.calls[1]?.[1]).toEqual({ pageSize: 16, after: "alpha" });
   fireEvent.click(screen.getByRole("button", { name: "上一页" }));
   expect(await screen.findByText(/alpha · first/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "刷新列表" }));
   expect(await screen.findByText(/archive · first/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "下一页" })).toBeNull();
+});
+
+it("reports malformed pages and refuses a stalled cursor", async () => {
+  rpc
+    .mockResolvedValueOnce(rows("wrong"))
+    .mockResolvedValueOnce({ items: rows("alpha"), after: "alpha" })
+    .mockResolvedValueOnce({ items: rows("alpha"), after: "alpha" });
+  render(<ConnectorSettings payer="traveler" />);
+  fireEvent.click(screen.getByRole("button", { name: "查看服务" }));
+  expect(await screen.findByText(/无法读取可管理的服务/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "刷新列表" }));
+  expect(await screen.findByText(/alpha · first/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  expect(await screen.findByText(/无法读取可管理的服务/)).toBeTruthy();
+  expect(screen.queryByText(/alpha · first/)).toBeNull();
 });
 
 it("cancels obsolete requests and discards late results when the dream changes or closes", async () => {

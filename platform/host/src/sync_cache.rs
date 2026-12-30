@@ -12,7 +12,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use daydream_device::sync_cipher::{SyncCiphertext, SyncItemScope, SyncObjectKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+mod pages;
+use pages::{Batch, Edition, Grant};
 use zeroize::Zeroizing;
 
 const MAX_SYNC_CACHE_ENTRIES: usize = 1024;
@@ -76,6 +79,7 @@ fn valid_field(s: &str) -> bool {
 struct CachedSyncKey {
     version: u64,
     resource: Option<String>,
+    grant: Option<Grant>,
     mode: SyncKeyMode,
     run_id: Option<String>,
     seq: u64,
@@ -85,6 +89,7 @@ struct CachedSyncKey {
 struct CachedOnceKey {
     version: u64,
     resource: Option<String>,
+    grant: Option<Grant>,
     run_id: Option<String>,
     seq: u64,
     key: Zeroizing<[u8; 32]>,
@@ -100,8 +105,10 @@ struct SyncPacketKey {
 
 #[derive(Clone, Debug)]
 struct CachedSyncObject {
+    edition: Edition,
+    kind: String,
     object_id: String,
-    local_digest: String,
+    local_digests: BTreeSet<String>,
     key_version: u64,
     packets: Vec<SyncCiphertext>,
     approx_bytes: usize,
@@ -125,7 +132,9 @@ pub struct SyncKeyCache {
     entries: BTreeMap<SyncKeyScope, CachedSyncKey>,
     once_slots: BTreeMap<SyncKeyScope, CachedOnceKey>,
     packets: BTreeMap<SyncPacketKey, CachedSyncObject>,
+    pending: BTreeMap<SyncPacketKey, Batch>,
     packet_bytes: usize,
+    invalidations: u64,
     seq: u64,
 }
 
@@ -165,6 +174,10 @@ impl SyncKeyCache {
 
     pub fn packet_bytes_used(&self) -> usize {
         self.packet_bytes
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.invalidations
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -240,6 +253,7 @@ impl SyncKeyCache {
             CachedSyncKey {
                 version,
                 resource: None,
+                grant: None,
                 mode,
                 run_id: bound_run,
                 seq,
@@ -300,6 +314,7 @@ impl SyncKeyCache {
             CachedOnceKey {
                 version,
                 resource: None,
+                grant: None,
                 run_id: bound_run,
                 seq,
                 key,
@@ -380,6 +395,7 @@ impl SyncKeyCache {
 
     /// Evicts and zeroizes all `Running` keys and `Once` slots bound to `run_id`. `Remember` keys survive.
     pub fn discard_run(&mut self, run_id: &str) -> usize {
+        self.invalidations = self.invalidations.wrapping_add(1);
         let before = self.entries.len();
         self.entries.retain(|_, entry| {
             !(entry.mode == SyncKeyMode::Running && entry.run_id.as_deref() == Some(run_id))
@@ -398,6 +414,7 @@ impl SyncKeyCache {
         dream: &str,
         object_id: &str,
     ) -> usize {
+        self.invalidations = self.invalidations.wrapping_add(1);
         let before = self.entries.len();
         self.entries.retain(|scope, _| {
             !(scope.instance == instance
@@ -410,6 +427,9 @@ impl SyncKeyCache {
                 && scope.user == user
                 && scope.dream == dream
                 && scope.object_id == object_id)
+        });
+        self.pending.retain(|k, _| {
+            !(k.instance == instance && k.user == user && k.dream == dream)
         });
         self.packets.retain(|k, obj| {
             !(k.instance == instance
@@ -430,6 +450,7 @@ impl SyncKeyCache {
         user: Option<&str>,
         object_id: &str,
     ) -> usize {
+        self.invalidations = self.invalidations.wrapping_add(1);
         let before = self.entries.len();
         self.entries.retain(|scope, _| {
             !(scope.instance == instance
@@ -440,6 +461,9 @@ impl SyncKeyCache {
             !(scope.instance == instance
                 && scope.object_id == object_id
                 && user.is_none_or(|u| scope.user == u))
+        });
+        self.pending.retain(|k, _| {
+            !(k.instance == instance && user.is_none_or(|u| k.user == u))
         });
         self.packets.retain(|k, obj| {
             !(k.instance == instance
@@ -450,8 +474,35 @@ impl SyncKeyCache {
         before - self.entries.len()
     }
 
+    /// A record-policy denial may name a resource before we know its object
+    /// UUID. Invalidate all of its grants, including in-flight replies. The
+    /// encrypted copy alone cannot authorize an offline read.
+    pub(crate) fn discard_resource(
+        &mut self,
+        instance: &str,
+        user: &str,
+        dream: &str,
+        resource: &str,
+    ) {
+        self.invalidations = self.invalidations.wrapping_add(1);
+        let keep = |key: &SyncKeyScope, name: Option<&str>| {
+            key.instance != instance
+                || key.user != user
+                || key.dream != dream
+                || name != Some(resource)
+        };
+        self.entries.retain(|k, e| keep(k, e.resource.as_deref()));
+        self.once_slots.retain(|k, e| keep(k, e.resource.as_deref()));
+        // A full pull may be reporting a paused resource on this very
+        // page. The server binds its continuation to the policy revision.
+        self.pending.retain(|k, _| {
+            k.instance != instance || k.user != user || k.dream != dream || k.resource != resource
+        });
+    }
+
     /// Evicts and zeroizes all keys, once slots, and cached packets belonging to a revoked or withdrawn dream.
     pub fn discard_dream(&mut self, instance: &str, user: Option<&str>, dream: &str) -> usize {
+        self.invalidations = self.invalidations.wrapping_add(1);
         let before = self.entries.len();
         self.entries.retain(|scope, _| {
             !(scope.instance == instance
@@ -462,6 +513,9 @@ impl SyncKeyCache {
             !(scope.instance == instance
                 && scope.dream == dream
                 && user.is_none_or(|u| scope.user == u))
+        });
+        self.pending.retain(|k, _| {
+            !(k.instance == instance && k.dream == dream && user.is_none_or(|u| k.user == u))
         });
         self.packets.retain(|k, _| {
             !(k.instance == instance
@@ -474,153 +528,14 @@ impl SyncKeyCache {
 
     /// Evicts and zeroizes every cached sync key, once slot, and ciphertext packet.
     pub fn discard_all(&mut self) -> usize {
+        self.invalidations = self.invalidations.wrapping_add(1);
         let count = self.entries.len();
         self.entries.clear();
         self.once_slots.clear();
         self.packets.clear();
+        self.pending.clear();
         self.packet_bytes = 0;
         count
-    }
-
-    /// Stores server-sealed `SyncCiphertext` packets from `syncPull` WITHOUT decrypting
-    /// or populating any derived plaintext index, enforcing 64-object / 16 MiB LRU caps.
-    pub fn store_pulled_objects(
-        &mut self,
-        instance: &str,
-        user: &str,
-        dream: &str,
-        objects: &[Value],
-    ) {
-        self.cache_pages(instance, user, dream, objects, false);
-    }
-
-    /// Read-through of a persisted snapshot must not override newer memory
-    /// or evict any live entry while a background save is still pending.
-    pub(crate) fn restore_pulled_objects(
-        &mut self,
-        instance: &str,
-        user: &str,
-        dream: &str,
-        objects: &[Value],
-    ) {
-        self.cache_pages(instance, user, dream, objects, true);
-    }
-
-    fn cache_pages(
-        &mut self,
-        instance: &str,
-        user: &str,
-        dream: &str,
-        objects: &[Value],
-        restoring: bool,
-    ) {
-        'object: for obj in objects {
-            let Some(object_id) = obj["objectId"].as_str().filter(|s| valid_field(s)) else {
-                continue;
-            };
-            let Some(resource) = obj["resource"].as_str().filter(|s| valid_field(s)) else {
-                continue;
-            };
-            let pk = SyncPacketKey {
-                instance: instance.to_owned(),
-                user: user.to_owned(),
-                dream: dream.to_owned(),
-                resource: resource.to_owned(),
-            };
-            if restoring
-                && (self.packets.contains_key(&pk) || self.packets.len() >= MAX_SYNC_PACKET_OBJECTS)
-            {
-                continue;
-            }
-            let Some(local_digest) = obj["localDigest"].as_str().filter(|s| valid_field(s)) else {
-                continue;
-            };
-            let Some(key_version) = obj["keyVersion"].as_u64().filter(|&v| v > 0) else {
-                continue;
-            };
-            let Some(items) = obj["items"].as_array() else {
-                continue;
-            };
-            if items.len() > 256 {
-                continue;
-            }
-            let mut parsed = Vec::with_capacity(items.len());
-            let mut revisions = BTreeMap::new();
-            let mut approx_bytes = object_id.len() + resource.len() + local_digest.len() + 64;
-            for item in items {
-                // Validate the entire page before replacing an existing cache entry.
-                // A partial or stale page never represents a successful refresh.
-                let Ok(pkt) = SyncCiphertext::deserialize(item) else {
-                    continue 'object;
-                };
-                let expected = SyncItemScope {
-                    instance_id: instance.to_owned(),
-                    user_id: user.to_owned(),
-                    dream_id: dream.to_owned(),
-                    object_id: object_id.to_owned(),
-                    key_version,
-                    item_id: pkt.scope.item_id.clone(),
-                    revision: pkt.scope.revision,
-                };
-                if pkt.validate_for(&expected).is_err()
-                    || revisions
-                        .insert(expected.item_id, expected.revision)
-                        .is_some()
-                {
-                    continue 'object;
-                }
-                approx_bytes = approx_bytes.saturating_add(estimate_packet_bytes(&pkt));
-                if approx_bytes > MAX_SYNC_PACKET_BYTES {
-                    continue 'object;
-                }
-                parsed.push(pkt);
-            }
-            if restoring && self.packet_bytes.saturating_add(approx_bytes) > MAX_SYNC_PACKET_BYTES {
-                continue;
-            }
-            if let Some(prev) = self.packets.get(&pk)
-                && (prev.object_id != object_id
-                    || prev.key_version > key_version
-                    || prev.packets.iter().any(|old| {
-                        revisions
-                            .get(&old.scope.item_id)
-                            .is_some_and(|v| *v < old.scope.revision)
-                    }))
-            {
-                continue;
-            }
-            if let Some(prev) = self.packets.remove(&pk) {
-                self.packet_bytes = self.packet_bytes.saturating_sub(prev.approx_bytes);
-            }
-            while self.packets.len() >= MAX_SYNC_PACKET_OBJECTS
-                || self.packet_bytes.saturating_add(approx_bytes) > MAX_SYNC_PACKET_BYTES
-            {
-                let Some(oldest_key) = self
-                    .packets
-                    .iter()
-                    .min_by_key(|(_, v)| v.seq)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                if let Some(evicted) = self.packets.remove(&oldest_key) {
-                    self.packet_bytes = self.packet_bytes.saturating_sub(evicted.approx_bytes);
-                }
-            }
-            let seq = self.next_seq();
-            self.packet_bytes = self.packet_bytes.saturating_add(approx_bytes);
-            self.packets.insert(
-                pk,
-                CachedSyncObject {
-                    object_id: object_id.to_owned(),
-                    local_digest: local_digest.to_owned(),
-                    key_version,
-                    packets: parsed,
-                    approx_bytes,
-                    seq,
-                },
-            );
-        }
     }
 
     /// Exports only encrypted `SyncCiphertext` envelopes for offline/restart persistence
@@ -634,7 +549,10 @@ impl SyncKeyCache {
                 json!({
                     "objectId": v.object_id,
                     "resource": k.resource,
-                    "localDigest": v.local_digest,
+                    "kind": v.kind,
+                    "digest": v.edition.digest,
+                    "epoch": v.edition.epoch,
+                    "localDigests": v.local_digests,
                     "keyVersion": v.key_version,
                     "items": v.packets,
                 })
@@ -648,7 +566,7 @@ impl SyncKeyCache {
     /// local_digest, object_id, key_version)` (cached in `SyncKeyCache`, consumed once
     /// from the host-only `Once` slot, or supplied directly in internal tests).
     #[allow(clippy::too_many_arguments)]
-    pub fn open_cached_object(
+    pub(crate) fn open_cached_object(
         &mut self,
         instance: &str,
         user: &str,
@@ -672,11 +590,11 @@ impl SyncKeyCache {
             cached.seq = next_seq;
             (
                 cached.object_id.clone(),
-                cached.local_digest.clone(),
+                cached.local_digests.clone(),
                 cached.key_version,
             )
         };
-        if cached_digest != local_digest {
+        if !cached_digest.contains(local_digest) {
             return Err("SYNC_KEY_REQUIRED");
         }
         let scope = SyncKeyScope::new(instance, user, dream, local_digest, &object_id);
@@ -741,7 +659,7 @@ impl SyncKeyCache {
         }))
     }
 
-    /// Processes host RPC traffic for `syncPull`, `endPrivacyRun`, `forgetPrivacy` (`discardSyncKey`),
+    /// Processes host RPC traffic for `endPrivacyRun`, `forgetPrivacy` (`discardSyncKey`),
     /// and approved `privacyRead` responses carrying `syncKey`.
     pub(crate) fn observe_rpc(
         &mut self,
@@ -752,20 +670,14 @@ impl SyncKeyCache {
         value: &Value,
     ) {
         if cmd == "syncPull" {
-            if let (Some(u), Some(dream), Some(objects)) = (
-                user,
-                data["dream"].as_str(),
-                value["objects"].as_array(),
-            ) {
-                if value["dream"] != dream
-                    || (data.get("epoch").is_some() && value["epoch"] != data["epoch"])
-                    || data["resource"].as_str().is_some_and(|requested| {
-                        objects.iter().any(|object| object["resource"] != requested)
-                    })
-                {
-                    return;
+            if let (Some(owner), Some(dream), Some(paused)) =
+                (user, data["dream"].as_str(), value["paused"].as_array())
+            {
+                for item in paused {
+                    if let Some(resource) = item["resource"].as_str() {
+                        self.discard_resource(instance, owner, dream, resource);
+                    }
                 }
-                self.store_pulled_objects(instance, u, dream, objects);
             }
             return;
         }
@@ -805,20 +717,9 @@ impl SyncKeyCache {
             let Some(resource) = data["resource"].as_str().filter(|r| valid_field(r)) else {
                 return;
             };
-            let Some(local_digest) = sk["localDigest"]
-                .as_str()
-                .or_else(|| data["localDigest"].as_str())
-                .or_else(|| data["digest"].as_str())
-            else {
-                return;
-            };
-            let Some(object_id) = sk["objectId"]
-                .as_str()
-                .or_else(|| data["object"].as_str())
-                .or_else(|| data["resource"].as_str())
-            else {
-                return;
-            };
+            let Some(local_digest) = sk["localDigest"].as_str() else { return };
+            let Some(object_id) = sk["objectId"].as_str() else { return };
+            let Some(grant) = Grant::verified(data, sk) else { return };
             let Some(version) = sk["version"].as_u64().filter(|&v| v > 0) else {
                 return;
             };
@@ -828,11 +729,12 @@ impl SyncKeyCache {
             let Some(key) = decode_sync_key_b64(key_b64) else {
                 return;
             };
-            // Default fail-closed to `Once` when the server omits an explicit caching mode.
             let mode = match sk["mode"].as_str() {
                 Some("running") => SyncKeyMode::Running,
                 Some("remember") => SyncKeyMode::Remember,
-                _ => SyncKeyMode::Once,
+                Some("once") if data["operation"] == json!({"kind":"authorizeCacheRead"})
+                    && value["value"] == json!({"authorized":true}) => SyncKeyMode::Once,
+                _ => return,
             };
             let run_id = data["run"].as_str();
             let scope = SyncKeyScope::new(instance, u, dream, local_digest, object_id);
@@ -841,6 +743,7 @@ impl SyncKeyCache {
                     && let Some(slot) = self.once_slots.get_mut(&scope)
                 {
                     slot.resource = Some(resource.to_owned());
+                    slot.grant = Some(grant);
                 }
             } else if self
                 .put(scope.clone(), version, mode, run_id, key)
@@ -848,6 +751,7 @@ impl SyncKeyCache {
                 && let Some(entry) = self.entries.get_mut(&scope)
             {
                 entry.resource = Some(resource.to_owned());
+                entry.grant = Some(grant);
             }
         }
     }
@@ -1141,6 +1045,10 @@ mod tests {
         );
     }
 
+    fn grant_expiry() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600
+    }
+
     #[test]
     fn observe_rpc_hooks_privacy_read_end_run_and_forget_privacy() {
         let mut cache = SyncKeyCache::new();
@@ -1148,16 +1056,16 @@ mod tests {
         let k_remember = [0xB2u8; 32];
         let k_once = [0xC3u8; 32];
 
-        // 1. privacyRead with omitted mode defaults fail-closed to Once (never retained).
+        // 1. An omitted mode never grants consent, even for one use.
         cache.observe_rpc(
             "inst-1",
             Some("user-1"),
             "privacyRead",
-            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-once"}),
+            &json!({"dream":"d1","digest":"dig-1","epoch":1,"issuingModule":"bridge","request":"req","run":"run-1","resource":"res-once"}),
             &json!({
                 "state":"approved",
                 "value":{},
-                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_once),"objectId":"obj-once"}
+                "syncKey":{"issuingModule":"bridge","version":1,"localDigest":"dig-1","digest":"dig-1","epoch":1,"expires":grant_expiry(),"keyB64":STANDARD.encode(k_once),"objectId":"obj-once"}
             }),
         );
         assert!(cache.is_empty());
@@ -1167,11 +1075,11 @@ mod tests {
             "inst-1",
             Some("user-1"),
             "privacyRead",
-            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-run"}),
+            &json!({"dream":"d1","digest":"dig-1","epoch":1,"issuingModule":"bridge","request":"req","run":"run-1","resource":"res-run"}),
             &json!({
                 "state":"approved",
                 "value":{},
-                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_running),"objectId":"obj-run","mode":"running"}
+                "syncKey":{"issuingModule":"bridge","version":1,"localDigest":"dig-1","digest":"dig-1","epoch":1,"expires":grant_expiry(),"keyB64":STANDARD.encode(k_running),"objectId":"obj-run","mode":"running"}
             }),
         );
         // 3. privacyRead with remember mode survives endPrivacyRun and is evicted on forgetPrivacy.
@@ -1179,11 +1087,11 @@ mod tests {
             "inst-1",
             Some("user-1"),
             "privacyRead",
-            &json!({"dream":"d1","digest":"dig-1","run":"run-1","resource":"res-rem"}),
+            &json!({"dream":"d1","digest":"dig-1","epoch":1,"issuingModule":"bridge","request":"req","run":"run-1","resource":"res-rem"}),
             &json!({
                 "state":"approved",
                 "value":{},
-                "syncKey":{"version":1,"keyB64":STANDARD.encode(k_remember),"objectId":"obj-rem","mode":"remember"}
+                "syncKey":{"issuingModule":"bridge","version":1,"localDigest":"dig-1","digest":"dig-1","epoch":1,"expires":grant_expiry(),"keyB64":STANDARD.encode(k_remember),"objectId":"obj-rem","mode":"remember"}
             }),
         );
         let run_scope = SyncKeyScope::new("inst-1", "user-1", "d1", "dig-1", "obj-run");
@@ -1250,13 +1158,14 @@ mod tests {
         // Client B receives encrypted syncPull before any privacy consent (zero plaintext!).
         let pull_reply = json!({
             "epoch": 1,
+            "digest":"pkg-1",
             "dream": "dream-1",
             "objects": [
-                {"objectId": "obj-diary", "resource": "diary", "localDigest": "dig-1", "keyVersion": 1, "items": [diary_pkt]},
-                {"objectId": "obj-health", "resource": "health", "localDigest": "dig-1", "keyVersion": 1, "items": [health_pkt]}
+                {"objectId": "obj-diary", "resource": "diary", "localDigests":["dig-1"], "kind":"database", "keyVersion": 1, "items": [diary_pkt]},
+                {"objectId": "obj-health", "resource": "health", "localDigests":["dig-1"], "kind":"database", "keyVersion": 1, "items": [health_pkt]}
             ]
         });
-        cache.observe_rpc("inst-1", Some("user-1"), "syncPull", &json!({"dream": "dream-1"}), &pull_reply);
+        cache.accept_pull("inst-1", "user-1", &json!({"dream":"dream-1","epoch":1,"digest":"pkg-1","pullId":"pull"}), &pull_reply).unwrap();
 
         // Before consent, neither object can be decrypted.
         assert_eq!(
@@ -1273,13 +1182,15 @@ mod tests {
             "inst-1",
             Some("user-1"),
             "privacyRead",
-            &json!({"dream": "dream-1", "digest": "pkg-1", "run": "run-1", "resource": "diary"}),
+            &json!({"dream": "dream-1", "digest": "pkg-1", "epoch":1,"issuingModule":"bridge","request":"req","run": "run-1", "resource": "diary"}),
             &json!({
                 "state": "approved",
                 "value": {},
                 "syncKey": {
+                    "issuingModule":"bridge",
                     "objectId": "obj-diary",
                     "localDigest": "dig-1",
+                    "digest":"pkg-1","epoch":1,"expires":grant_expiry(),
                     "mode": "running",
                     "version": 1,
                     "keyB64": STANDARD.encode(diary_v1.as_bytes()),
@@ -1316,7 +1227,7 @@ mod tests {
         let mut tampered_export = exported.clone();
         tampered_export["objects"][0]["items"][0]["ciphertextB64"] = json!(STANDARD.encode(b"invalid encrypted payload"));
         let mut restarted = SyncKeyCache::new();
-        restarted.store_pulled_objects("inst-1", "user-1", "dream-1", tampered_export["objects"].as_array().unwrap());
+        restarted.restore_pulled_objects("inst-1", "user-1", "dream-1", tampered_export["objects"].as_array().unwrap());
         assert_eq!(
             restarted.open_cached_object(
                 "inst-1",
@@ -1340,6 +1251,108 @@ mod tests {
     }
 
     #[test]
+    fn complete_snapshot_uses_one_grant_for_all_pages_and_never_reopens_it() {
+        let mut cache = SyncKeyCache::new();
+        let key = SyncObjectKey::generate("object", 7).unwrap();
+        let packet = |i: usize| {
+            let scope = SyncItemScope {
+                instance_id: "instance".into(),
+                user_id: "user".into(),
+                dream_id: "dream".into(),
+                object_id: "object".into(),
+                key_version: 7,
+                item_id: i.to_string(),
+                revision: 1,
+            };
+            key.seal_item(scope, i.to_string().as_bytes()).unwrap()
+        };
+        let page = |first, last, next: Option<&str>| {
+            json!({"dream":"dream", "digest":"package", "epoch":3, "nextCursor":next,
+                "objects":[{"resource":"diary", "objectId":"object", "localDigests":["business","other"],
+                "keyVersion":7, "kind":"database", "items":(first..last).map(packet).collect::<Vec<_>>()}]})
+        };
+        let data = json!({"dream":"dream","digest":"package","epoch":3,"resource":"diary",
+            "issuingModule":"bridge","localDigest":"business","pullId":"pull","run":"one","request":"consent",
+            "cacheRequest":"consent","operation":{"kind":"authorizeCacheRead"}});
+        let approve = |cache: &mut SyncKeyCache, mode: &str| {
+            cache.observe_rpc("instance", Some("user"), "privacyRead", &data,
+                &json!({"state":"approved","value":{"authorized":true},"syncKey":{
+                    "issuingModule":"bridge","localDigest":"business","objectId":"object","digest":"package","epoch":3,
+                    "mode":mode,"version":7,"expires":grant_expiry(),"keyB64":STANDARD.encode(key.as_bytes())}}));
+        };
+        let pull = |cache: &mut SyncKeyCache, request: &Value, out: Value| {
+            cache.accept_pull("instance","user",request,&out)
+        };
+        let read = |cache: &mut SyncKeyCache, request: &Value| {
+            cache.read_authorized("instance","user",request)
+        };
+        let mut continuation = data.clone();
+        continuation["cursor"] = json!("second");
+        assert_eq!(pull(&mut cache, &data, page(0,128,Some("second"))), Ok(false));
+        assert_eq!(read(&mut cache, &data), Err("SYNC_CACHE_EMPTY"));
+        let mut wrong = continuation.clone();
+        wrong["pullId"] = json!("other");
+        assert_eq!(pull(&mut cache, &wrong, page(128,129,None)), Err("PRIVACY_CONTEXT_CHANGED"));
+        assert_eq!(pull(&mut cache, &continuation, page(128,129,None)), Ok(true));
+        assert_eq!(read(&mut cache, &data), Err("SYNC_KEY_REQUIRED"));
+        approve(&mut cache,"once");
+        for (attr, changed) in [("digest", json!("other")), ("epoch", json!(4)),
+            ("run", json!("other")), ("issuingModule", json!("another")),
+            ("localDigest", json!("other")), ("cacheRequest", json!("other"))] {
+            let mut request = data.clone();
+            request[attr] = changed;
+            assert!(read(&mut cache, &request).is_err());
+        }
+        let result = read(&mut cache, &data).unwrap();
+        assert_eq!(result["items"].as_array().unwrap().len(), 129);
+        assert_eq!(result["items"][128]["value"], 128);
+        assert_eq!(read(&mut cache, &data), Err("SYNC_KEY_REQUIRED"));
+        // An interrupted, duplicated or mixing-key refresh cannot replace it.
+        assert_eq!(pull(&mut cache, &data, page(0,1,Some("second"))), Ok(false));
+        assert_eq!(pull(&mut cache, &continuation, page(0,1,None)), Err("SYNC_PULL_INCOMPLETE"));
+        assert_eq!(pull(&mut cache, &data, page(0,1,Some("second"))), Ok(false));
+        let mut rotated = page(0,0,None);
+        rotated["objects"][0]["keyVersion"] = json!(8);
+        assert_eq!(pull(&mut cache,&continuation,rotated), Err("PRIVACY_CONTEXT_CHANGED"));
+        approve(&mut cache, "remember");
+        assert_eq!(read(&mut cache,&data).unwrap()["items"].as_array().unwrap().len(), 129);
+        // Losing table access invalidates the whole object's decryption
+        // grant. Restoring the last ciphertext copy cannot reinstate it.
+        let saved = cache.export_dream_packets("instance", "user", "dream");
+        for mode in ["remember", "running", "once"] {
+            approve(&mut cache, mode);
+            let before = cache.revision();
+            assert_eq!(pull(&mut cache, &data, page(0, 1, Some("second"))), Ok(false));
+            cache.discard_resource("instance", "user", "dream", "diary");
+            assert_ne!(cache.revision(), before);
+            assert_eq!(read(&mut cache, &data), Err("SYNC_KEY_REQUIRED"));
+            assert_eq!(pull(&mut cache, &continuation, page(1, 2, None)), Err("SYNC_PULL_INCOMPLETE"));
+        }
+        approve(&mut cache, "running");
+        cache.observe_rpc("instance", Some("user"), "syncPull", &data,
+            &json!({"paused":[{"resource":"other","error":"TABLE_MODE_DISABLED"}]}));
+        assert!(read(&mut cache, &data).is_ok());
+        cache.observe_rpc("instance", Some("user"), "syncPull", &data,
+            &json!({"paused":[{"resource":"diary","error":"TABLE_MODE_DISABLED"}]}));
+        assert_eq!(read(&mut cache, &data), Err("SYNC_KEY_REQUIRED"));
+        approve(&mut cache, "remember");
+        cache.observe_rpc("instance", Some("user"), "privacyRead", &data,
+            &json!({"state":"approved","value":{},"objectId":"object","discardSyncKey":true,
+                "syncPaused":"TABLE_MODE_DISABLED"}));
+        cache.restore_pulled_objects("instance", "user", "dream", saved["objects"].as_array().unwrap());
+        assert_eq!(read(&mut cache, &data), Err("SYNC_KEY_REQUIRED"));
+        let mut upgraded = data.clone();
+        upgraded["digest"] = json!("new-package");
+        cache.transition("instance", "user", "open", &upgraded, &json!({"epoch":3}));
+        assert_eq!(read(&mut cache,&data), Err("SYNC_CACHE_EMPTY"));
+        assert_eq!(pull(&mut cache, &data, page(0,1,None)), Ok(true));
+        assert_eq!(read(&mut cache,&data), Err("SYNC_KEY_REQUIRED"));
+        approve(&mut cache, "running");
+        cache.transition("instance", "user", "check", &data, &json!({"epoch":4}));
+        assert_eq!(read(&mut cache,&data), Err("SYNC_CACHE_EMPTY"));
+    }
+
+    #[test]
     fn once_slot_is_single_consume_and_bound_to_run_and_version() {
         let mut cache = SyncKeyCache::new();
         let key_v1 = SyncObjectKey::generate("obj-once", 1).unwrap();
@@ -1357,24 +1370,24 @@ mod tests {
                 br#"{"secret":"one-time"}"#,
             )
             .unwrap();
-        cache.observe_rpc(
-            "inst-1",
-            Some("user-1"),
-            "syncPull",
-            &json!({"dream": "dream-1"}),
-            &json!({"dream": "dream-1", "epoch": 1, "objects": [{"objectId": "obj-once", "resource": "diary", "localDigest": "dig-1", "keyVersion": 1, "items": [pkt]}]}),
-        );
+        cache.accept_pull(
+            "inst-1", "user-1",
+            &json!({"dream":"dream-1","epoch":1,"digest":"pkg-1","pullId":"pull"}),
+            &json!({"dream":"dream-1","epoch":1,"digest":"pkg-1","objects":[{"objectId":"obj-once","resource":"diary","localDigests":["dig-1"],"kind":"database","keyVersion":1,"items":[pkt]}]}),
+        ).unwrap();
         // Server approves once-mode privacyRead; host caches in Once slot (entries stays empty).
         cache.observe_rpc(
             "inst-1",
             Some("user-1"),
             "privacyRead",
-            &json!({"dream": "dream-1", "digest": "dig-1", "run": "run-1", "resource": "diary"}),
+            &json!({"dream":"dream-1","digest":"pkg-1","epoch":1,"issuingModule":"bridge","request":"req","run":"run-1","resource":"diary","operation":{"kind":"authorizeCacheRead"}}),
             &json!({
-                "state": "approved",
+                "state":"approved","value":{"authorized":true},
                 "syncKey": {
+                    "issuingModule":"bridge",
                     "objectId": "obj-once",
                     "localDigest": "dig-1",
+                    "digest":"pkg-1","epoch":1,"expires":grant_expiry(),
                     "mode": "once",
                     "version": 1,
                     "keyB64": STANDARD.encode(key_v1.as_bytes()),
@@ -1442,14 +1455,15 @@ mod tests {
             let item = key
                 .seal_item(scope, &serde_json::to_vec(&revision).unwrap())
                 .unwrap();
-            json!({"dream":"dream-1", "epoch":2, "objects":[{
-                "objectId":"diary", "resource":"notes", "localDigest":"edition",
+            json!({"dream":"dream-1", "epoch":2, "digest":"pkg-1","objects":[{
+                "objectId":"diary", "resource":"notes", "localDigests":["edition"],
+                "kind":"database","digest":"pkg-1","epoch":2,
                 "keyVersion":2, "items":[item]
             }]})
         };
-        let request = json!({"dream":"dream-1","epoch":2,"resource":"notes"});
+        let request = json!({"dream":"dream-1","epoch":2,"digest":"pkg-1","pullId":"pull","resource":"notes"});
         let store = |c: &mut SyncKeyCache, value: &Value| {
-            c.observe_rpc("inst-1", Some("user-1"), "syncPull", &request, value);
+            c.accept_pull("inst-1", "user-1", &request, value)
         };
         let open = |c: &mut SyncKeyCache| {
             let opened = c
@@ -1465,12 +1479,12 @@ mod tests {
                 .unwrap();
             opened["items"][0]["value"].clone()
         };
-        store(&mut cache, &page(1));
+        assert_eq!(store(&mut cache, &page(1)), Ok(true));
         assert_eq!(open(&mut cache), 1);
         let current = page(2);
-        store(&mut cache, &current);
+        assert_eq!(store(&mut cache, &current), Ok(true));
         assert_eq!(open(&mut cache), 2);
-        store(&mut cache, &page(1));
+        assert!(store(&mut cache, &page(1)).is_err());
         for (path, value) in [
             ("/dream", json!("elsewhere")),
             ("/epoch", json!(1)),
@@ -1483,7 +1497,7 @@ mod tests {
         ] {
             let mut mismatched = page(3);
             *mismatched.pointer_mut(path).unwrap() = value;
-            store(&mut cache, &mismatched);
+            assert!(store(&mut cache, &mismatched).is_err());
         }
         let past = page(1);
         cache.restore_pulled_objects(
@@ -1497,7 +1511,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!({}));
-        store(&mut cache, &partial);
+        assert!(store(&mut cache, &partial).is_err());
         let saved = cache.export_dream_packets("inst-1", "user-1", "dream-1");
         assert_eq!(saved["objects"], current["objects"]);
         let mut restored = SyncKeyCache::new();
@@ -1531,18 +1545,18 @@ mod tests {
                     br#"{"v":1}"#,
                 )
                 .unwrap();
-            cache.store_pulled_objects(
-                "inst-1",
-                "user-1",
-                "dream-1",
-                &[json!({
+            cache.accept_pull(
+                "inst-1","user-1",
+                &json!({"dream":"dream-1","epoch":1,"digest":"pkg-1","pullId":"pull","resource":res_id}),
+                &json!({"dream":"dream-1","epoch":1,"digest":"pkg-1","objects":[{
                     "objectId": obj_id,
                     "resource": res_id,
-                    "localDigest": "dig-1",
+                    "localDigests":["dig-1"],
+                    "kind":"folder",
                     "keyVersion": 1,
                     "items": [pkt]
-                })],
-            );
+                }]}),
+            ).unwrap();
         }
         assert_eq!(cache.packet_object_count(), MAX_SYNC_PACKET_OBJECTS);
         assert!(cache.packet_bytes_used() <= MAX_SYNC_PACKET_BYTES);

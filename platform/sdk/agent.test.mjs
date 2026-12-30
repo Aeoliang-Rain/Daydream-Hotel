@@ -35,6 +35,9 @@ async function fixture(t, studio = false) {
       res.statusCode = 403;
       return reply({ error: "AUTOMATION_DENIED", private: credential });
     }
+    if (studio && body.op === "capabilities")
+      return reply({ ...candidate, dream: body.dream, digest: body.digest });
+    if (studio && body.op === "publish") return reply(receipt);
     if (body.op === "compile")
       return reply({ package: "sample", trial: { ok: true }, source: "hash" });
     if (body.op === "invoke") return reply({ value: { done: true } });
@@ -78,8 +81,10 @@ test("no authority before pairing, no redirects, no retries, revocation clears a
     ["pair", "invoke", "cancel", "status", "revoke"],
   );
 });
-function launch(t, f, mcp) {
-  const bin = fileURLToPath(new URL("./bin/daydream-agent.mjs", import.meta.url));
+function launch(t, f, mcp, studio = false) {
+  const bin = fileURLToPath(
+    new URL(studio ? "./bin/daydream-studio.mjs" : "./bin/daydream-agent.mjs", import.meta.url),
+  );
   const child = spawn(process.execPath, [bin, String(f.port), "Tool", ...(mcp ? ["--mcp"] : [])], {
     windowsHide: true,
     stdio: "pipe",
@@ -343,6 +348,18 @@ test("REQ-08: automation.openapi.json validates discover, requestMicrophone, nul
   );
   assert.equal(matches(studioReq, { op: "compile", source: "{}", unexpected: true }), false);
   assert.equal(matches(studioReq, { op: "revoke" }), true);
+  assert.equal(matches(studioReq, { op: "capabilities", ...target }), true);
+  assert.equal(
+    matches(studioReq, { op: "publish", ...target, base: null, policy: "compatible" }),
+    true,
+  );
+  assert.equal(
+    matches(studioReq, { op: "publish", ...target, base: null, policy: "force" }),
+    false,
+  );
+  assert.equal(matches(studioReq, { op: "publish", ...target, policy: "compatible" }), false);
+  assert.equal(matches(studioRes, candidate), true);
+  assert.equal(matches(studioRes, receipt), true);
   assert.equal(
     matches(studioRes, {
       pairing: randomUUID(),
@@ -354,4 +371,103 @@ test("REQ-08: automation.openapi.json validates discover, requestMicrophone, nul
   assert.equal(matches(studioRes, { package: "pkg", source: "hash", trial: null }), true);
   assert.equal(matches(studioRes, { package: "pkg", source: "hash", trial: { ok: true } }), true);
   assert.equal(matches(studioRes, { ok: true }), true);
+});
+
+const target = { dream: randomUUID(), digest: "a".repeat(64) };
+const receipt = {
+  ...target,
+  job: randomUUID(),
+  revision: "b".repeat(40),
+  inputSha256: "c".repeat(64),
+  terms: "d".repeat(64),
+};
+const candidate = {
+  ...receipt,
+  version: "1.0.0",
+  base: null,
+  host: { publish: true, capabilities: true, compileLocal: false, tools: true },
+  instance: { allowWasm: true, allowRust: false, rustOnline: false, revision: 1 },
+  authorization: { queue: true, publish: true },
+  quota: { pending: 1, limit: 10, remaining: 9 },
+  candidate: {
+    current: false,
+    enabled: true,
+    protocol: true,
+    input: true,
+    signed: true,
+    sourcePolicy: true,
+    eligible: true,
+    recheckAtPublish: true,
+  },
+  tool: { publish: true, perMinute: 12, remaining: 11, expiresIn: 600 },
+};
+for (const mode of ["CLI", "MCP"]) {
+  test(
+    `Studio ${mode} uses an explicit candidate grant and a single publication`,
+    { timeout: 30000 },
+    async (t) => {
+      const f = await fixture(t, true);
+      const mcp = mode === "MCP";
+      const { write, read, end } = launch(t, f, mcp, true);
+      let next = 0;
+      const request = (method, params) => {
+        write({ jsonrpc: "2.0", method, params, id: ++next });
+        return read();
+      };
+      async function send(op, args = {}) {
+        if (!mcp) {
+          write({ op, ...args });
+          return read();
+        }
+        const response = await request("tools/call", { name: `studio_${op}`, arguments: args });
+        return JSON.parse(response.result.content[0].text);
+      }
+      if (mcp) {
+        const init = await request("initialize", { protocolVersion: "2025-06-18" });
+        assert.equal(init.result.serverInfo.name, "daydream-studio");
+        write({ jsonrpc: "2.0", method: "notifications/initialized" });
+        const names = (await request("tools/list", {})).result.tools.map((x) => x.name);
+        assert.deepEqual(names.sort(), [
+          "studio_capabilities",
+          "studio_compile",
+          "studio_pair",
+          "studio_publish",
+          "studio_revoke",
+        ]);
+      }
+      assert.equal((await send("capabilities", target)).error, "PAIR_REQUIRED");
+      assert.deepEqual(await send("pair"), { pairing: f.code, expiresIn: 180 });
+      assert.deepEqual(await send("capabilities", target), candidate);
+      assert.equal(
+        (await send("publish", { ...target, base: null, policy: "force" })).error,
+        "INVALID_COMMAND",
+      );
+      assert.equal(
+        (await send("publish", { ...target, base: null, policy: "compatible", login: "other" }))
+          .error,
+        "INVALID_COMMAND",
+      );
+      assert.deepEqual(
+        await send("publish", { ...target, base: null, policy: "compatible" }),
+        receipt,
+      );
+      assert.equal((await send("capabilities", target)).error, "PAIR_REQUIRED");
+      await end();
+      assert.deepEqual(f.calls, [
+        { op: "pair", caller: "Tool" },
+        { op: "capabilities", ...target },
+        { op: "publish", ...target, base: null, policy: "compatible" },
+      ]);
+    },
+  );
+}
+test("Studio Skill documents exactly the SDK commands", () => {
+  const skill = readFileSync(new URL("./skills/daydream-studio/SKILL.md", import.meta.url), "utf8");
+  const api = JSON.parse(
+    readFileSync(new URL("./automation.openapi.json", import.meta.url), "utf8"),
+  );
+  for (const item of api.paths["/agent/v1/studio-build"].post.requestBody.content[
+    "application/json"
+  ].schema.oneOf)
+    assert(skill.includes(`studio_${item.properties.op.const}`));
 });

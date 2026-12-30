@@ -15,8 +15,8 @@ export {
   type MlsSubmit,
   type MlsWelcome,
 } from "./e2ee.js";
+export type { MlsDelivery, MlsDeliveryReceipt, MlsHistoryTarget } from "./mls-delivery.js";
 export type { Access, Session, Summary, DeviceState, Completion, Change } from "./e2ee.js";
-import { type FileCommand, attachments } from "./files.js";
 export { transferQueue, type Attachment, type UploadOptions } from "./files.js";
 export {
   type Program,
@@ -34,11 +34,11 @@ export {
   supportsProgram,
   verifyProgram,
 } from "./program.js";
-export { verifyLibrary } from "./library.js";
 export * from "./compute.js";
 export * from "./background.js";
 export * from "./records.js";
 export * from "./network.js";
+export type { EffectiveLimits } from "./policy.js";
 export * from "./push.js";
 export * from "./clipboard.js";
 export type { ModuleService } from "./module-services.js";
@@ -56,41 +56,14 @@ export * from "./functions.js";
 export const sdkVersion = "0.5.1";
 export const protocolVersion = 5;
 export const manifestVersion = 1;
-export const libraryProtocols = Object.freeze([4, 3, 2, 1]);
-export const defaultProtocols = Object.freeze([protocolVersion, protocolVersion - 1]);
-// Validate package metadata separately. A valid SemVer does not select a protocol.
-function packageVersion(value: unknown) {
-  if (typeof value !== "string" || value.length > 128 || /[^0-9A-Za-z.+-]/.test(value))
-    return false;
-  const parts = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(value);
-  if (!parts) return false;
-  for (const part of parts.slice(1, 4)) {
-    if (/^0\d/.test(part) || BigInt(part) > 18446744073709551615n) return false;
-  }
-  if (parts[4]?.split(".").some((p) => !p || /^0\d+$/.test(p))) return false;
-  return !parts[5]?.split(".").some((p) => !p);
-}
-export function supportsLibrary(
-  m: Record<string, unknown>,
-  allowed: readonly number[] = defaultProtocols,
-) {
-  const protocol = m.sdk;
-  return (
-    m.format === `daydream.library/${manifestVersion}` &&
-    (m.sdkVersion === undefined || packageVersion(m.sdkVersion)) &&
-    (m.manifestVersion === undefined || m.manifestVersion === manifestVersion) &&
-    (m.protocolVersion === undefined || m.protocolVersion === protocol) &&
-    typeof protocol === "number" &&
-    Number.isSafeInteger(protocol) &&
-    libraryProtocols.includes(protocol) &&
-    allowed.includes(protocol)
-  );
-}
+export const defaultProtocols = Object.freeze([protocolVersion]);
 export type Layout = "phone" | "tablet" | "desktop";
 export type Mode = "fullscreen" | "split" | "window";
 export type Input = "touch" | "pointer" | "pen";
 export type Rect = { x: number; y: number; width: number; height: number };
 export interface Environment {
+  backend?: "native" | "browser" | "remote";
+  capabilities?: string[];
   deviceOnline?: boolean;
   hotelReachable?: boolean;
   platform: "web" | "windows" | "android";
@@ -172,13 +145,9 @@ export interface Bridge {
   subscribeEnv(handler: (snapshot: Snapshot) => void): () => void;
   capabilities(): Promise<Capabilities>;
   subscribeUpdates(handler: (value: Update) => void): () => void;
-  request<T>(
-    command: FileCommand | "check" | "read" | "write" | "delete",
-    payload: unknown,
-  ): Promise<T>;
+  request<T>(command: "check", payload: unknown): Promise<T>;
   restart(): Promise<void>;
 }
-export type RecordValue<T> = { revision: number; value: T | null };
 export function dream(b: Bridge) {
   return {
     getEnvSnapshot: () => b.getEnvSnapshot(),
@@ -203,13 +172,5 @@ export function dream(b: Bridge) {
         }),
     },
     e2ee: encryption(b),
-    files: attachments(b),
-    records: {
-      read: <T>(key: string) => b.request<RecordValue<T>>("read", { key }),
-      write: <T>(key: string, value: T, revision: number, request: string = crypto.randomUUID()) =>
-        b.request<{ revision: number }>("write", { key, value, revision, request }),
-      remove: (key: string, revision: number, request: string = crypto.randomUUID()) =>
-        b.request<{ revision: number }>("delete", { key, revision, request }),
-    },
   };
 }

@@ -277,3 +277,29 @@ it.each(["hotel-device-revoked", "hotel-stop-location"])(
     expect(t.ui.hidden).toHaveBeenCalledOnce();
   },
 );
+
+it("asks separately for precise fixes even when coarse positioning is preapproved", async () => {
+  const t = setup();
+  t.grant.automaticDevice = true;
+  t.prompt.mockRejectedValueOnce(Error("LOCATION_DECLINED"));
+  await expect(t.bridge.invoke(location.once("precise"), true)).rejects.toThrow(
+    "LOCATION_DECLINED",
+  );
+  expect(t.watchPosition).not.toHaveBeenCalled();
+  expect(t.prompt).toHaveBeenCalledOnce();
+});
+it("keeps the active coarse watch through unrelated revocations", async () => {
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("document", new EventTarget());
+  const t = setup();
+  t.grant.automaticDevice = true;
+  await t.bridge.invoke(front, true, "from-module");
+  const revoke = (...revoked: string[]) =>
+    window.dispatchEvent(new CustomEvent("hotel-device-revoked", { detail: { revoked } }));
+  revoke("notifications", "singleLocation");
+  expect(t.clearWatch).not.toHaveBeenCalled();
+  expect(t.policy.mock.calls[0]?.[2]?.dreamCall).toBe("from-module");
+  expect(t.policy.mock.calls[1]?.[2]?.deviceSession).toBe(t.policy.mock.calls[0]?.[2]?.startDevice);
+  revoke("continuousLocation");
+  expect(t.clearWatch).toHaveBeenCalledExactlyOnceWith(37);
+});

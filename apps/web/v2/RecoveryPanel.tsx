@@ -28,13 +28,16 @@ type Point = {
   records?: number;
   tier?: number;
   guard?: boolean;
+  guardKind?: "import" | "migrate" | "restore";
   problem: string | null;
 };
 
-// The server omits provenance for delegated views. A retention tier or a lock
-// never identifies who created a point, and an absent directory has no slot.
+// A delegated view may disclose an operation affecting this dream, but no
+// audit identity. A retention tier and a lock cannot indicate who made a point.
 function pointSource(point: Point) {
-  if (point.guard) return "回档前保护";
+  if (point.guardKind === "import") return point.records === 0 ? "导入前空保护点" : "导入前保护";
+  if (point.guardKind === "migrate") return "数据迁移前保护";
+  if (point.guard || point.guardKind === "restore") return "回档前保护";
   if (!point.captured || typeof point.automatic !== "boolean") return "来源未记录";
   return point.automatic ? "自动备份" : "手动保护点";
 }
@@ -433,6 +436,26 @@ export function History({
       ])
         .then(([p, h]) => {
           if (!stop.signal.aborted) {
+            // A failed or malformed response must not tear down the admin UI.
+            if (
+              !Array.isArray(p) ||
+              !p.every((item) => item && typeof item.id === "string") ||
+              (h !== undefined &&
+                (!h ||
+                  typeof h.directoryHealthy !== "boolean" ||
+                  !Array.isArray(h.gaps) ||
+                  !h.gaps.every(Number.isSafeInteger) ||
+                  ![
+                    h.locked,
+                    h.pending,
+                    h.failed,
+                    h.versionBytes,
+                    h.replicaBytes,
+                    h.metaBytes,
+                  ].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+                  (h.activeVerifyJobs !== undefined && !Array.isArray(h.activeVerifyJobs))))
+            )
+              throw Error("INVALID_RECOVERY_RESPONSE");
             list(p);
             setStatus(h);
             if (initial !== revision.current) return;
@@ -480,7 +503,7 @@ export function History({
     const decisions = Object.entries(choices).map(([id, d]) => ({ id, ...d }));
     if (
       !(await ask(
-        `确认处理 ${label(review.at)} 的回档请求？涉及 ${review.value.changes} 项，${decisions.filter((d) => d.choice === "keep").length} 组冲突保留当前状态。执行变更后各端需重新同步。`,
+        `确认处理 ${label(review.at)} 的回档请求？涉及 ${review.value.changes} 项，${decisions.filter((d) => d.choice === "keep").length} 组冲突保留当前状态。${scope === "dream" && review.at.records === 0 ? "目标梦境在此时没有记录，将清空可回档数据。" : ""}执行变更后各端需重新同步。`,
       ))
     )
       return;
@@ -571,7 +594,8 @@ export function History({
                   );
                 })()}
               <small>
-                分档按 UTC 时间计算，列表使用本地时间。手动保护点可明确解锁，回档前保护点始终锁定。
+                分档按 UTC
+                时间计算，列表使用本地时间。手动保护点可明确解锁，导入、迁移与回档前的保护点始终锁定。
               </small>
             </div>
           )}
@@ -665,6 +689,9 @@ export function History({
                             : "未校验"}
                         {p.repaired > 0 && ` · 已修复 ${p.repaired} 项`}
                       </p>
+                    )}
+                    {scope === "dream" && p.records === 0 && p.captured && !p.problem && (
+                      <p>此时梦境为空。请先预演，核对将移除的记录与附件。</p>
                     )}
                     <small>
                       {p.id}

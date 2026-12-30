@@ -1,7 +1,9 @@
 import { Button, Field, Select, Spinner } from "@fluentui/react-components";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { businessSession } from "../../../platform/sdk/src/business-session";
 import type { Account, Listing } from "../../../platform/sdk/src/client";
 import { cloudFunctions } from "../../../platform/sdk/src/functions";
+import { type EventFields, projectFields } from "../../../platform/sdk/src/local-business";
 import {
   type Action,
   type Invocation,
@@ -14,7 +16,7 @@ import {
   checkFields,
 } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
-import { surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
+import { hostRequirements, surfaceFailures, windowPolicy } from "../../../platform/sdk/src/windows";
 import {
   type SurfaceOwner,
   ensure,
@@ -32,8 +34,9 @@ import { captureDriver, onStopCaptures, useCapturePrompt } from "./CapturePrompt
 import { clipboardBridge, useClipboard } from "./ClipboardBridge";
 import { FunctionConsent, cloudActions, useConnectorConsent } from "./CloudPanel";
 import { useDecision } from "./Decision";
+import { type EditionSignal, editionFault, watchBusiness } from "./EditionEvents";
 import { watchEdition } from "./EditionStream";
-import { findRequiredLocalLayers, resolveLocalProxyCall } from "./LocalProxy";
+import { type LocalProxyDecision, resolveLocalProxyCall } from "./LocalProxy";
 import { type LocationDriver, locationBridge } from "./LocationBridge";
 import { locationDriver, useLocationConsent } from "./LocationPrompt";
 import { memberCall, useMemberPicker } from "./MemberPicker";
@@ -49,14 +52,15 @@ import { PeerPanel, usePeerFile } from "./PeerPanel";
 import { Pending, type PendingApproval, resourceAccess } from "./PrivacyPanel";
 import { ProgramSurface } from "./ProgramSurface";
 import { invokeNotification, route } from "./PushBridge";
+import { useNotificationConsent } from "./PushPrompt";
 import { PushCategories } from "./PushSettings";
 import { useSecureDialog } from "./SecurePanel";
 import { processStep } from "./ServiceBridge";
-import { labels } from "./ShelfCompatibility";
+import { labels, unavailableCapability } from "./ShelfCompatibility";
 import { withTemporaryFile } from "./TemporaryFile";
-import { restartWithDraft } from "./UpdateDraft";
-import { windowsClient } from "./connection";
-import { hostPlatform, hotelReachable, native, post, rpc } from "./connection";
+import { restartWithDraft, updateFailure } from "./UpdateDraft";
+import { browserBackend } from "./browser/connection";
+import { hostPlatform, hotelReachable, native, post, rpc, windowsClient } from "./connection";
 import { environment } from "./environment";
 import { storageBridge } from "./private-storage";
 import { programSessions } from "./secure-host";
@@ -300,7 +304,7 @@ export function ProgramView({
   }, [source, sound, observePlayback]);
   const surface = useRef<HTMLElement>(null);
   const [selected, select] = useState(program.defaultFrontend);
-  const { request: chargeOnce, dialog: connectorDialog } = useConnectorConsent();
+  const { request: callService, dialog: connectorDialog } = useConnectorConsent();
   const {
     ask: pickMember,
     cancel: cancelMember,
@@ -312,6 +316,11 @@ export function ProgramView({
     dialog: clipboardDialog,
   } = useClipboard(entry.title);
   const { ask: askNetwork, cancel: cancelNetwork, dialog: networkDialog } = useNetworkPrompt();
+  const {
+    ask: askNotification,
+    cancel: cancelNotification,
+    dialog: notificationDialog,
+  } = useNotificationConsent(entry.title);
   const { request: requestCapture, dialog: captureDialog } = useCapturePrompt(entry.title);
   const { ask: askPosition, dialog: locationDialog } = useLocationConsent(entry.title);
   const positionClock = useRef({ last: Number.NEGATIVE_INFINITY });
@@ -329,7 +338,11 @@ export function ProgramView({
   const [incompatible, explain] = useState("");
   const [phase, wait] = useState<DrawPhase | "idle">("working");
   const [environmentFits, setEnvironmentFits] = useState(false);
-  const busy = phase !== "idle";
+  const [reopening, setReopening] = useState(false);
+  const [suspended, suspend] = useState(false);
+  const [restartMessage, describeRestart] = useState("");
+  const [preserved, preserve] = useState<string>();
+  const busy = phase !== "idle" || reopening;
   const [update, offer] = useState("");
   const restart = useRef<() => void>(() => {});
   const [retry, reset] = useState(0);
@@ -349,7 +362,6 @@ export function ProgramView({
       !screen ||
       busy ||
       pendingApproval ||
-      (local && !program.actions.some((a) => a.permission === "navigate")) ||
       incompatible ||
       error ||
       update ||
@@ -381,7 +393,6 @@ export function ProgramView({
     screen,
     busy,
     pendingApproval,
-    local,
     incompatible,
     error,
     update,
@@ -396,6 +407,7 @@ export function ProgramView({
     show(undefined);
     report("");
     offer("");
+    suspend(false);
     if (!node || !layer || layer.role !== "frontend") {
       report("此梦境没有可用的界面。");
       return;
@@ -403,34 +415,60 @@ export function ProgramView({
     const info = environment(node);
     say("");
     const eligible = cloudActions(program, selected);
-    const remote = cloudFunctions(rpc, actions.current.identity, selected);
+    // Transition delivery is serialized. All transports read this getter at
+    // use time so a ticket cannot be retained by the next gesture or page.
+    let dreamCall: string | undefined;
+    let issuingModule: string | undefined;
+    const captureFields = new Map<string, EventFields>();
+    let positionFields: { watch: string; fields: EventFields } | undefined;
+    // Device continuations have their own rotating grant. Copying the current
+    // business ticket into a renewal would invalidate it, even on the same turn.
+    const { dream, digest, epoch, version, hostSdkVersion } = actions.current.identity;
+    const runIdentity = {
+      dream,
+      digest,
+      epoch,
+      version,
+      hostSdkVersion,
+      sdk: program.sdk,
+      protocolVersion: program.protocolVersion,
+      manifestVersion: program.manifestVersion,
+    };
+    const context: RecordContext & Record<string, unknown> = {
+      ...runIdentity,
+      get dreamCall() {
+        return dreamCall;
+      },
+    };
+    // Only the active local operation owns this identity. Keep it out of
+    // general RPC payloads and pass it explicitly to scoped privacy sessions.
+    Object.defineProperty(context, "issuingModule", { get: () => issuingModule });
+    const remote = cloudFunctions(rpc, context, selected);
     function fits() {
       const env = info.current().effectiveEnvironment;
       if (!env.visible) return false;
-      const r = program.requirements;
+      const r = hostRequirements(program.requirements, env);
       const reasons = surfaceFailures(r, env);
-      const hint = reasons.includes("PLATFORM")
-        ? `需要${labels(r.platforms)}`
-        : reasons.includes("DEVICE")
-          ? `需要${labels(r.devices)}`
-          : reasons.includes("MODE")
-            ? `请切换到${labels(windowPolicy(r, env).allowed)}`
-            : reasons.includes("INPUT")
-              ? `请连接或使用${labels(r.inputAny)}`
-              : reasons.includes("ORIENTATION")
-                ? `请调整至${labels(r.orientation)}`
-                : reasons.includes("SIZE")
-                  ? `请将窗口扩大到 ${r.minWidth} × ${r.minHeight} 或以上`
-                  : "";
+      const unavailable = unavailableCapability(r, info.current().actualEnvironment);
+      const hint =
+        unavailable ||
+        (reasons.includes("PLATFORM")
+          ? `需要${labels(r.platforms)}`
+          : reasons.includes("DEVICE")
+            ? `需要${labels(r.devices)}`
+            : reasons.includes("MODE")
+              ? `请切换到${labels(windowPolicy(r, env).allowed)}`
+              : reasons.includes("INPUT")
+                ? `请连接或使用${labels(r.inputAny)}`
+                : reasons.includes("ORIENTATION")
+                  ? `请调整至${labels(r.orientation)}`
+                  : reasons.includes("SIZE")
+                    ? `请将窗口扩大到 ${r.minWidth} × ${r.minHeight} 或以上`
+                    : "");
       explain(hint ? `${hint}。当前内容已保留。` : "");
-      return !reasons.length;
+      return !reasons.length && !unavailable;
     }
     const frontend = new ModuleChannel();
-    const jsLocalEntry = findRequiredLocalLayers(program, selected).find(
-      ([, candidate]) => candidate.kind === "js",
-    );
-    const localBridge = jsLocalEntry ? new ModuleChannel() : undefined;
-    const context = actions.current.identity;
     showApproval(undefined);
     const storage = storageBridge(actions.current.account, context, selected, secureUi);
     const data = resourceAccess(
@@ -466,13 +504,6 @@ export function ProgramView({
       moduleId?: string,
     ) => ReturnType<typeof programSessions>;
     const openProgramSessions: ModuleSessionsFn = programSessions;
-    const sessions = openProgramSessions(
-      actions.current.account,
-      context,
-      program,
-      selected,
-      secureUi,
-    );
     const secureModules = new Map<string, ReturnType<typeof programSessions>>();
     function secureModule(id: string) {
       if (!selected) throw Error("SESSION_CLOSED");
@@ -491,7 +522,7 @@ export function ProgramView({
       return bridge;
     }
     const clipboard = clipboardBridge(
-      context,
+      runIdentity,
       program,
       selected,
       askClipboard,
@@ -506,11 +537,11 @@ export function ProgramView({
         info.current().actualEnvironment.visible,
       data,
       rpc,
-      native,
+      true,
     );
     const owner = actions.current.account;
     const positionHost = locationDriver(
-      context,
+      runIdentity,
       owner,
       entry.title,
       node,
@@ -526,7 +557,7 @@ export function ProgramView({
     );
     const mediaHost = processorHost(
       captureDriver(
-        context,
+        runIdentity,
         owner,
         entry.title,
         selected,
@@ -541,21 +572,34 @@ export function ProgramView({
         () => info.current().actualEnvironment.visible && fits(),
         onHostEvent,
       ),
-      context,
+      runIdentity,
       () => (local && link ? { session: local.session, channel: link.channel } : undefined),
     );
     const capture = captureBridge(program, selected, mediaHost);
     const stopCapture = () => capture.stopAll();
     const clearStop = onStopCaptures(owner, stopCapture);
     const refreshCapture = () => capture.recheck();
-    const revokeCapture = () => capture.revokeDevice();
+    const revokeCapture = (event: Event) => capture.revokeDevice(event);
     window.addEventListener("pagehide", stopCapture);
     window.addEventListener("hotel-device-revoked", revokeCapture);
     document.addEventListener("visibilitychange", refreshCapture);
     const geo = locationBridge(program, selected, positionHost, positionClock.current);
     const stopLocations = () => geo.stop();
     window.addEventListener("pagehide", stopLocations);
-    const network = networkBridge(context, selected, askNetwork, () => live && !blocked);
+    const network = networkBridge(
+      context,
+      selected,
+      askNetwork,
+      () =>
+        live &&
+        !blocked &&
+        actions.current.account.id === owner.id &&
+        actions.current.account.instance === owner.instance &&
+        actions.current.account.context === owner.context,
+      () => (local && link ? { session: local.session, channel: link.channel } : undefined),
+      () =>
+        actions.current.account.loginChoices?.localAllowed?.includes("outboundNetwork") === true,
+    );
     let stopVisits: (() => void) | undefined;
     let visitWorker: ModuleChannel | undefined;
     const runIsolatedVisit = (args: unknown[], timeoutMs: number) => {
@@ -566,11 +610,12 @@ export function ProgramView({
     };
     const delegate = peerBridge(
       actions.current.account,
-      { ...context, layer: selected },
+      { ...runIdentity, layer: selected },
       layer.imports ?? [],
       (t) => access.current(t),
       selectFile,
       () => live && !blocked,
+      () => dreamCall,
     );
     let stopEnvironment: (() => void) | undefined;
     let disposed = false;
@@ -584,6 +629,7 @@ export function ProgramView({
       visitWorker = undefined;
       cancelFile();
       cancelNetwork();
+      cancelNotification();
       cancelMember();
       clipboard.dispose();
       window.removeEventListener("pagehide", stopLocations);
@@ -596,7 +642,6 @@ export function ProgramView({
       network.dispose();
       data.close();
       storage.dispose();
-      sessions.dispose();
       cancelModule();
       cancelBackground();
       const terminal = background.dispose(notify);
@@ -606,7 +651,6 @@ export function ProgramView({
       for (const bridge of secureModules.values()) bridge.dispose();
       secureModules.clear();
       detach();
-      localBridge?.close();
       if (notify && terminal && !running && !blocked) {
         // A bounded, state-only callback. Never dispatch new calls on exit.
         void frontend
@@ -627,15 +671,17 @@ export function ProgramView({
       if (!local || !link) return;
       const channel = link.channel;
       link = undefined;
-      void rpc("local", { ...context, method: "detach", session: local.session, channel }).catch(
-        () => {},
-      );
+      void rpc("local", {
+        ...runIdentity,
+        method: "detach",
+        session: local.session,
+        channel,
+      }).catch(() => {});
     }
     let state: unknown = {};
     // Only the most recent view of a display-only program can be restored.
     // A system Back must never invoke a program action or replay a write.
     const displayOnly =
-      !local &&
       !program.actions.length &&
       Object.values(program.layers).every((part) => part.role === "frontend");
     let previous: { state: unknown } | undefined;
@@ -643,13 +689,17 @@ export function ProgramView({
     let running = false;
     let dirty: DrawPhase | undefined;
     let forced: number | undefined;
+    let cutoff: number | undefined;
+    let lastOffer = "";
+    let awaitingVersion = false;
     let subscribed = false;
     const background = backgroundBridge(program, selected, {
       platform: hostPlatform,
       resident: async (op, params) => {
         if (op !== "stop" && (!link || !local)) throw Error("SESSION_CLOSED");
         return post("background", {
-          ...context,
+          ...runIdentity,
+          ...(op === "start" || op === "status" ? { dreamCall } : {}),
           ...params,
           op,
           session: local?.session,
@@ -671,7 +721,13 @@ export function ProgramView({
         if (!link || !local) throw Error("UNSUPPORTED_MODULE");
         const { result } = await rpc<{
           result: { review: string; id?: string; seconds: number | null; intervalMs: number };
-        }>("backgroundRun", { ...context, backgroundProbe });
+        }>("backgroundRun", {
+          ...runIdentity,
+          backgroundProbe,
+          ...(backgroundProbe.op === "review" || backgroundProbe.op === "start"
+            ? { dreamCall }
+            : {}),
+        });
         return result;
       },
       release: async (id) => {
@@ -680,7 +736,7 @@ export function ProgramView({
       compute: async (operation, input) => {
         if (!link || !local) throw Error("SESSION_CLOSED");
         return rpc("local", {
-          ...context,
+          ...runIdentity,
           session: local.session,
           channel: link.channel,
           method: "compute",
@@ -722,8 +778,16 @@ export function ProgramView({
     const reopen = restartWithDraft({
       live: () => live,
       input: () => input.current?.value,
-      renew: (draft) => actions.current.renew(draft),
-      failed: () => say("新版尚未就绪。请核对权限后重试，当前草稿仍在本窗口。"),
+      renew: (draft) => {
+        setReopening(true);
+        describeRestart("");
+        if (draft) preserve(draft);
+        return actions.current.renew(draft);
+      },
+      failed: (error) => {
+        setReopening(false);
+        describeRestart(`${updateFailure(error)} 当前草稿仍在本窗口。`);
+      },
     });
     restart.current = () => {
       window.clearTimeout(forced);
@@ -733,22 +797,25 @@ export function ProgramView({
       if (!live) return;
       live = false;
       window.clearTimeout(forced);
+      window.clearTimeout(cutoff);
       dispose();
       actions.current.quit();
     }
-    function requireUpdate() {
+    function requireUpdate(terms = false) {
       if (!live || blocked) return;
       blocked = true;
+      suspend(true);
+      window.clearTimeout(cutoff);
       stopBackground();
       forced = window.setTimeout(() => {
         if (live) restart.current();
       }, 30000);
-      offer("需要更新，30 秒后重新打开");
+      offer(terms ? "需要确认本版协议，30 秒后进入确认流程" : "需要更新，30 秒后重新打开");
       wait("idle");
       // No new business commands. Give a subscribed idle frontend a
       // bounded opportunity to return plain text to the host, never a call.
       finishing =
-        subscribed && !running
+        subscribed && !frontend.isClosed
           ? frontend
               .run(
                 "receive",
@@ -773,16 +840,67 @@ export function ProgramView({
       if (finishing) void finishing.catch(() => {}).finally(dispose);
       else dispose();
     }
-    function fail(e: unknown) {
-      if (!live || blocked || disposed) return;
-      if (e instanceof Error && e.message === "UPDATE_REQUIRED") {
-        requireUpdate();
-        return;
-      }
-      if (e instanceof Error && e.message === "VERSION_REVOKED") {
+    // One state transition for all delivery paths. Only the service can
+    // force a deadline. A local timer wakes a check, even on a hidden tab.
+    function receiveEdition(event: EditionSignal) {
+      if (!live) return;
+      if (event.state === "VERSION_REVOKED") {
         end();
         return;
       }
+      if (
+        event.state === "DATA_GENERATION_CHANGED" ||
+        (event.epoch !== undefined && event.epoch !== context.epoch)
+      ) {
+        blocked = true;
+        suspend(true);
+        window.clearTimeout(cutoff);
+        window.clearTimeout(forced);
+        dispose();
+        offer("需要重新打开，酒店数据已回档。请先复制草稿。");
+        return;
+      }
+      if (blocked) return;
+      if (event.state === "UPDATE_REQUIRED" || event.state === "DREAM_TERMS_REQUIRED") {
+        requireUpdate(event.state === "DREAM_TERMS_REQUIRED");
+        return;
+      }
+      if (event.state === "CURRENT") {
+        window.clearTimeout(cutoff);
+        lastOffer = "";
+        offer("");
+        return;
+      }
+      const token = JSON.stringify([event.target, event.deadline]);
+      if (lastOffer === token) return;
+      lastOffer = token;
+      window.clearTimeout(cutoff);
+      const due = event.deadline;
+      const date = due ? new Date(due * 1000).toLocaleString("zh-CN", { hour12: false }) : "";
+      offer(date ? `有新版本，请在 ${date} 前更新` : "有新版本，可稍后更新");
+      if (due) {
+        const schedule = () => {
+          if (!live || blocked || lastOffer !== token) return;
+          const remaining = due * 1000 - Date.now();
+          if (remaining > 0) cutoff = window.setTimeout(schedule, Math.min(remaining, 2147483647));
+          else void check();
+        };
+        schedule();
+      }
+      if (subscribed && !running)
+        void onHostEvent(
+          { name: "app.updateAvailable", value: event },
+          () => live && !blocked && lastOffer === token,
+        ).catch(fail);
+    }
+    function handleEditionError(error: unknown) {
+      const event = editionFault(error);
+      if (!event) return false;
+      receiveEdition(event);
+      return true;
+    }
+    function fail(e: unknown) {
+      if (handleEditionError(e) || !live || blocked || disposed) return;
       dispose();
       report(
         e instanceof Error && e.message === "EXECUTION_TIMEOUT"
@@ -798,17 +916,14 @@ export function ProgramView({
       if (!live || checkingUpdate) return;
       checkingUpdate = true;
       try {
-        const result = await rpc<{ state: string }>("check", actions.current.identity);
+        const result = await rpc<EditionSignal>("check", runIdentity);
         if (!live) return;
-        if (!blocked && result.state === "UPDATE_AVAILABLE") offer("有新版本");
-        if (result.state === "VERSION_REVOKED") end();
+        receiveEdition(result);
+        if (result.epoch === context.epoch) awaitingVersion = false;
       } catch (e) {
         if (!live) return;
         const code = e instanceof Error ? e.message : "";
-        if (code === "UPDATE_REQUIRED") {
-          requireUpdate();
-          return;
-        }
+        if (handleEditionError(e)) return;
         if (
           [
             "DENIED",
@@ -847,7 +962,15 @@ export function ProgramView({
       if (!valid() || !live || blocked) return;
       running = true;
       try {
-        const args = [event, state, info.current()];
+        let incoming: unknown = event;
+        if (event.name === "capture.chunk") {
+          const fields = captureFields.get(event.value.session);
+          if (!fields) return;
+          incoming = { name: event.name, value: projectFields(fields, event.value) };
+        } else if (event.name === "capture.ended") {
+          captureFields.delete(event.value.session);
+        }
+        const args = [incoming, state, info.current()];
         if (JSON.stringify(args).length > 65536) throw Error("RESULT_LIMIT");
         const received = (await frontend.run("receive", args)) as Transition;
         if (!valid() || !live || blocked) return;
@@ -859,11 +982,16 @@ export function ProgramView({
       if (live && !blocked && info.current().actualEnvironment.visible) await draw();
     }
     async function onPosition(event: Parameters<LocationDriver["event"]>[0]) {
-      if (!live || blocked || running) return;
+      if (!live || blocked || running || event.value.watch !== positionFields?.watch) return;
+      const incoming =
+        event.name === "location.position"
+          ? { name: event.name, value: projectFields(positionFields.fields, event.value) }
+          : event;
+      if (event.name === "location.stopped") positionFields = undefined;
       running = true;
       try {
         const result = (await frontend.run("receive", [
-          event,
+          incoming,
           state,
           info.current(),
         ])) as Transition;
@@ -878,8 +1006,10 @@ export function ProgramView({
     async function executeService(call: Invocation, gesture: boolean, module?: string) {
       let value: unknown;
       if (call.name.startsWith("dream.")) value = await delegate(call);
-      else if (call.name.startsWith("capture.")) value = await capture.invoke(call, gesture);
-      else if (call.name.startsWith("location.")) value = await geo.invoke(call, gesture);
+      else if (call.name.startsWith("capture."))
+        value = await capture.invoke(call, gesture, dreamCall);
+      else if (call.name.startsWith("location."))
+        value = await geo.invoke(call, gesture, dreamCall);
       else if (call.name.startsWith("members.")) {
         privateSession.current = true;
         value = await memberCall(
@@ -900,15 +1030,17 @@ export function ProgramView({
         );
       } else if (call.name.startsWith("clipboard.")) {
         if (call.name === "clipboard.read") privateSession.current = true;
-        value = await clipboard.invoke(call, gesture);
+        value = await clipboard.invoke(call, gesture, dreamCall);
       } else if (call.name.startsWith("notifications.")) {
         if (!selected) throw Error("OPERATION_DENIED");
         value = await invokeNotification(
           actions.current.account,
           entry.title,
-          context,
+          { ...context, dreamCall },
           selected,
           call,
+          askNotification,
+          () => live && !blocked && fits(),
         );
       } else if (call.name.startsWith("net.")) {
         value = await network.invoke(call);
@@ -919,13 +1051,14 @@ export function ProgramView({
           limits: true,
         });
         if (!result.result) throw Error("OFFLINE");
-        if (result.state === "UPDATE_AVAILABLE") offer("有新版本");
+        if (result.state === "UPDATE_AVAILABLE") receiveEdition(result as EditionSignal);
         value = result.result;
-      } else
-        value =
-          call.name === "records.request"
-            ? await data.read(call.input, gesture)
-            : await (module ? secureModule(module) : sessions).invoke(call);
+      } else if (call.name === "records.request") {
+        value = await data.read(call.input, gesture);
+      } else {
+        if (!module || !dreamCall) throw Error("LOCAL_BACKEND_REQUIRED");
+        value = await secureModule(module).invoke(call);
+      }
       return value;
     }
     async function transition(reply: unknown, opening = false, gesture = false) {
@@ -936,15 +1069,33 @@ export function ProgramView({
       if (!rawCall || (!opening && !fits())) return;
       privateSession.current = true;
       if (typeof rawCall.name !== "string") throw Error("OPERATION_DENIED");
-      const proxy = await resolveLocalProxyCall(
-        program,
-        selected,
-        rawCall,
-        eligible,
-        localBridge
-          ? (layerId, req) => localBridge.run("invoke", [req, { source: selected, layer: layerId }])
-          : undefined,
-      );
+      const channel = link?.channel;
+      const turn =
+        channel && local
+          ? businessSession(
+              rpc,
+              runIdentity,
+              { session: local.session, channel },
+              () => live && !blocked && link?.channel === channel,
+            )
+          : undefined;
+      let proxy: LocalProxyDecision;
+      try {
+        proxy = await resolveLocalProxyCall(
+          program,
+          selected,
+          rawCall,
+          eligible,
+          opening ? undefined : turn?.dispatch,
+        );
+      } catch (error) {
+        if (handleEditionError(error)) return;
+        const code = error instanceof Error ? error.message : "";
+        proxy = {
+          allowed: false,
+          error: /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : "OPERATION_DENIED",
+        };
+      }
       if (!live || blocked) return;
       if (!proxy.allowed) {
         const out = (await frontend.run("receive", [
@@ -956,6 +1107,57 @@ export function ProgramView({
         if (out.state !== undefined) state = out.state;
         return;
       }
+      const ticket = proxy.ticket;
+      dreamCall = ticket;
+      issuingModule = proxy.module;
+      let pending = !!ticket;
+      const present = async (response: unknown) => {
+        let value = response;
+        if (ticket) {
+          if (!turn) throw Error("SESSION_CLOSED");
+          if (new TextEncoder().encode(JSON.stringify(value ?? null)).length > 65536) {
+            say("内容超出本次展示上限，请缩小读取范围。");
+            value = { error: "RESULT_LIMIT" };
+          }
+          const started = value as { session?: unknown; watch?: unknown } | null;
+          value = await turn.present(ticket, value);
+          pending = false;
+          dreamCall = undefined;
+          issuingModule = undefined;
+          if (!live || blocked || channel !== link?.channel) throw Error("SESSION_CLOSED");
+          if (
+            proxy.events !== undefined &&
+            proxy.call.name === "capture.start" &&
+            typeof started?.session === "string"
+          )
+            captureFields.set(started.session, proxy.events);
+          if (
+            proxy.events !== undefined &&
+            proxy.call.name === "location.watch" &&
+            typeof started?.watch === "string"
+          )
+            positionFields = { watch: started.watch, fields: proxy.events };
+        }
+        return { name: rawCall.name, value };
+      };
+      try {
+        await invokeIssued(proxy, opening, gesture, present);
+      } catch (error) {
+        if (!handleEditionError(error)) throw error;
+      } finally {
+        dreamCall = undefined;
+        issuingModule = undefined;
+        if (pending && ticket && turn && live && !blocked && channel === link?.channel) {
+          await turn.cancel(ticket).catch(() => {});
+        }
+      }
+    }
+    async function invokeIssued(
+      proxy: Extract<LocalProxyDecision, { allowed: true }>,
+      opening: boolean,
+      gesture: boolean,
+      present: (value: unknown) => Promise<{ name: string; value: unknown }>,
+    ) {
       const call = proxy.call;
       if (call.name.startsWith("background.")) {
         let value: unknown;
@@ -963,12 +1165,13 @@ export function ProgramView({
           if (call.temporaryFile) throw Error("OPERATION_DENIED");
           value = await background.invoke(call, gesture && !!node?.ownerDocument.hasFocus());
         } catch (error) {
+          if (handleEditionError(error)) return;
           const code = error instanceof Error ? error.message : "";
           value = { error: /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : "OPERATION_DENIED" };
         }
         if (!live || blocked) return;
         const out = (await frontend.run("receive", [
-          { name: call.name, value },
+          await present(value),
           state,
           info.current(),
         ])) as Transition;
@@ -983,6 +1186,7 @@ export function ProgramView({
           context,
         );
         if (!live || blocked) return;
+        receiveEdition(result as EditionSignal);
         const { state: status, target, deadline } = result;
         const out = (await frontend.run("receive", [
           { name: call.name, value: { state: status, target, deadline } },
@@ -1003,9 +1207,10 @@ export function ProgramView({
         try {
           const result = await readPublished(rpc, context, program, selected, call);
           if (!live || blocked) return;
-          if (result.available) offer("有新版本");
+          if (result.available) void check();
           value = result.value;
         } catch (e) {
+          if (handleEditionError(e)) return;
           if (!live || blocked) return;
           const code = e instanceof Error ? e.message : "";
           if (code === "DATA_GENERATION_CHANGED")
@@ -1036,7 +1241,7 @@ export function ProgramView({
           };
         }
         if (!live || blocked || !fits()) return;
-        const item = { name: call.name, value };
+        const item = await present(value);
         const args = [item, state, info.current()];
         if (JSON.stringify(args).length > 65536) item.value = { error: "RESULT_LIMIT" };
         if (JSON.stringify(args).length > 65536) {
@@ -1075,7 +1280,7 @@ export function ProgramView({
             if (call.temporaryFile) throw Error("INVALID_INPUT");
             const channel = link?.channel;
             value = await moduleAccess(program, selected, call.input, {
-              installed: !!native,
+              installed: !!native || browserBackend(),
               capture: (item) => mediaHost.available(item),
               location: () => !!positionHost.device(),
               policy: () => rpc("capabilities", { dream: context.dream }),
@@ -1100,7 +1305,7 @@ export function ProgramView({
             value = await processStep(call, {
               program,
               source: selected,
-              installed: !!native,
+              installed: !!native || browserBackend(),
               gesture,
               valid: () =>
                 live &&
@@ -1118,11 +1323,21 @@ export function ProgramView({
               invoke: (operation, input) =>
                 rpc("local", { ...context, session, channel, method: "compute", operation, input }),
               ask: approveModule,
-              execute: (request, id) => executeService(request, true, id),
+              execute: async (request, id, ticket) => {
+                dreamCall = ticket;
+                issuingModule = id;
+                try {
+                  return await executeService(request, true, id);
+                } finally {
+                  dreamCall = undefined;
+                  issuingModule = undefined;
+                }
+              },
             });
             if (link?.channel !== channel) return;
-          } else value = await executeService(call, gesture, proxy.viaLayer);
+          } else value = await executeService(call, gesture, proxy.module);
         } catch (e) {
+          if (handleEditionError(e)) return;
           const code = e instanceof Error ? e.message : "";
           value = {
             error:
@@ -1135,7 +1350,7 @@ export function ProgramView({
         }
         if (!live || blocked) return;
         const received = (await frontend.run("receive", [
-          { name: call.name, value },
+          await present(value),
           state,
           info.current(),
         ])) as Transition;
@@ -1145,21 +1360,23 @@ export function ProgramView({
       }
       const action = eligible.find((a) => a.name === call.name && a.version === call.version);
       if (action) {
-        if (opening || !checkFields(action.input, call.input)) throw Error("OPERATION_DENIED");
+        if (!proxy.ticket || opening || !checkFields(action.input, call.input))
+          throw Error("OPERATION_DENIED");
         say("");
         let reply: Awaited<ReturnType<typeof remote.invoke>>;
         try {
           if (action.cloud?.operation === "connector") {
-            if (!selected || action.sideEffect !== "payment") throw Error("OPERATION_DENIED");
-            const paid = await chargeOnce({
-              identity: actions.current.identity,
+            if (!selected || !["payment", "external"].includes(action.sideEffect))
+              throw Error("OPERATION_DENIED");
+            const receipt = await callService({
+              identity: context,
               source: selected,
               spec: action,
               input: call.input,
               valid: () => live && !blocked && fits(),
             });
-            if (!paid) return;
-            reply = paid;
+            if (!receipt) return;
+            reply = receipt;
           } else {
             const consent = await remote.access(action.name, action.version);
             if (!live || blocked) return;
@@ -1181,6 +1398,7 @@ export function ProgramView({
                 : await remote.invoke(action.name, action.version, call.input);
           }
         } catch (e) {
+          if (handleEditionError(e)) return;
           if (live && !blocked) {
             const code = e instanceof Error ? e.message : "";
             say(
@@ -1189,6 +1407,17 @@ export function ProgramView({
                 : "无法确认结果。请先核对授权和账户记录，系统不会自动重试。",
             );
             await check();
+            if (!live || blocked) return;
+            const failure = await present({
+              error: /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : "OPERATION_DENIED",
+            });
+            const out = (await frontend.run("receive", [
+              failure,
+              state,
+              info.current(),
+            ])) as Transition;
+            if (!out || out.call) throw Error("INVALID_OUTPUT");
+            if (out.state !== undefined) state = out.state;
           }
           return;
         } finally {
@@ -1202,7 +1431,7 @@ export function ProgramView({
         )
           throw Error("INVALID_OUTPUT");
         const received = (await frontend.run("receive", [
-          { name: action.name, value: reply.value },
+          await present(reply.value),
           state,
           info.current(),
         ])) as Transition;
@@ -1212,6 +1441,7 @@ export function ProgramView({
       }
       const spec = link?.actions.find((a) => a.name === call.name && a.version === call.version);
       if (
+        !!proxy.ticket ||
         !local ||
         !link ||
         !spec ||
@@ -1237,7 +1467,13 @@ export function ProgramView({
         const channel = link.channel;
         try {
           args = await withTemporaryFile(
-            program,
+            {
+              ...program,
+              requirements: hostRequirements(
+                program.requirements,
+                info.current().actualEnvironment,
+              ),
+            },
             spec,
             call,
             gesture && !opening,
@@ -1251,6 +1487,7 @@ export function ProgramView({
             () => selectFile({ title: entry.title, spec }),
           );
         } catch (e) {
+          if (handleEditionError(e)) return;
           if (e instanceof Error && e.message === "FILE_CANCELLED") return;
           throw e;
         }
@@ -1349,6 +1586,11 @@ export function ProgramView({
       // draw below also consumes any notification queued while the module loaded.
       if (!live || blocked || disposed || !stopEnvironment) return;
       if (id && !fits()) return;
+      if (id && awaitingVersion) {
+        say("正在复核联网后的版本与数据状态，请稍后重试。");
+        void check();
+        return;
+      }
       if (running) {
         if (!id && dirty !== "working") dirty = nextPhase;
         return;
@@ -1409,19 +1651,20 @@ export function ProgramView({
     const start = async () => {
       await frontend.load(layer);
       if (!live || blocked || disposed) return;
-      if (jsLocalEntry && localBridge) {
-        await localBridge.load(jsLocalEntry[1]);
-        if (!live || blocked || disposed) return;
-      }
       if (local) {
-        link = await rpc("local", { ...context, ...local, method: "attach", frontend: selected });
+        link = await rpc("local", {
+          ...runIdentity,
+          ...local,
+          method: "attach",
+          frontend: selected,
+        });
         if (!live || blocked || disposed) {
           detach();
           return;
         }
       }
       if (
-        native &&
+        (native || browserBackend()) &&
         actions.current.account.product === "traveler" &&
         !actions.current.account.disconnected &&
         program.resources.some(
@@ -1435,9 +1678,23 @@ export function ProgramView({
       ) {
         // Silent V28 encrypted auto-sync pull: downloads server-sealed ciphertext
         // into the host's encrypted packet cache with zero prompt and zero plaintext.
-        void data.syncPull().catch(() => {});
+        void data
+          .syncPull()
+          .then(({ paused }) => {
+            if (live && !blocked && !disposed && paused.length)
+              say("部分云端隐私库已暂停同步。请核对表结构设置和读取权限。本地草稿已保留。");
+          })
+          .catch((error) => {
+            if (
+              live &&
+              !blocked &&
+              error instanceof Error &&
+              /^SYNC_(CACHE_LIMIT|ITEM_LIMIT|PULL_INCOMPLETE)$/.test(error.message)
+            )
+              say("云端隐私数据同步未完成。请检查数据大小和可用空间，再重新同步。本地草稿已保留。");
+          });
       }
-      if (layer.allow?.length && (link || eligible.length)) {
+      if ((link && Object.keys(layer.requires).length) || eligible.length) {
         await transition(
           await frontend.run("connect", [[...(link?.actions ?? []), ...eligible], info.current()]),
           true,
@@ -1506,7 +1763,12 @@ export function ProgramView({
         };
       active.current = draw;
       backHandlers.set(entry.id, back);
-      stopEnvironment = info.listen(() => {
+      stopEnvironment = info.listen((snapshot) => {
+        if (import.meta.env.DEV && window.self !== window.top) {
+          node.dispatchEvent(
+            new CustomEvent("ddh-environment", { detail: snapshot, bubbles: true }),
+          );
+        }
         lifecycle();
         geo.tick();
         // Keyboard resizes can arrive between keystrokes. Queue the source,
@@ -1586,41 +1848,22 @@ export function ProgramView({
         );
       }
     };
-    const unwatch = watchEdition(
-      { ...context, sdk: 5, protocolVersion: 5, manifestVersion: 1 },
-      (event) => {
-        if (!live) return;
-        if (event.state === "DENIED" || event.state === "VERSION_REVOKED") {
-          end();
-          return;
-        }
-        if (event.epoch !== context.epoch) {
-          blocked = true;
-          window.clearTimeout(forced);
-          dispose();
-          offer("需要重新打开，酒店数据已回档。请先复制草稿。");
-          return;
-        }
-        if (event.state === "UPDATE_REQUIRED") {
-          requireUpdate();
-          return;
-        }
-        if (!blocked && event.state === "UPDATE_AVAILABLE") {
-          offer("有新版本");
-          if (subscribed && !running)
-            void onHostEvent(
-              { name: "app.updateAvailable", value: event },
-              () => live && !blocked,
-            ).catch(fail);
-        }
-      },
-    );
+    const unobserve = watchBusiness(runIdentity, receiveEdition);
+    const unwatch = watchEdition(runIdentity, (event) => {
+      if (event.state === "DENIED") {
+        if (!handleEditionError(Error(event.reason))) end();
+      } else receiveEdition(event);
+    });
+    const connectionChanged = () => {
+      awaitingVersion = hotelReachable() !== false;
+      if (awaitingVersion) void check();
+    };
     void start().catch(fail);
     const poller = startVisiblePoll(() => check(), { intervalMs: 30000, immediate: false });
     const redraw = () => void draw();
     refreshPlayback.current = redraw;
     window.addEventListener("hotel-notification", redraw);
-    window.addEventListener("hotel-connection", check);
+    window.addEventListener("hotel-connection", connectionChanged);
     return () => {
       live = false;
       display.current = undefined;
@@ -1628,10 +1871,12 @@ export function ProgramView({
       if (backHandlers.get(entry.id) === back) backHandlers.delete(entry.id);
       dispose(true);
       unwatch();
+      unobserve();
       poller.stop();
       refreshPlayback.current = undefined;
       window.removeEventListener("hotel-notification", redraw);
-      window.removeEventListener("hotel-connection", check);
+      window.removeEventListener("hotel-connection", connectionChanged);
+      window.clearTimeout(cutoff);
       window.clearTimeout(forced);
     };
   }, [
@@ -1645,7 +1890,7 @@ export function ProgramView({
     observePlayback,
     preparePCM,
     deliverPCM,
-    chargeOnce,
+    callService,
     secureUi,
     requestCapture,
     askPosition,
@@ -1659,13 +1904,15 @@ export function ProgramView({
     cancelClipboard,
     askNetwork,
     cancelNetwork,
+    askNotification,
+    cancelNotification,
     selectFile,
     cancelFile,
     entry.title,
     entry.id,
   ]);
   return (
-    <article tabIndex={-1} className="library stack" aria-label={entry.title} ref={surface}>
+    <article tabIndex={-1} className="programView stack" aria-label={entry.title} ref={surface}>
       <small>
         {entry.title} · {entry.version}
       </small>
@@ -1675,8 +1922,8 @@ export function ProgramView({
       <NoteCloseGuard
         id={entry.id}
         closers={closers}
-        dirty={unsaved}
-        busy={unsaved && busy}
+        dirty={unsaved || !!preserved}
+        busy={(unsaved || !!preserved) && busy}
         readonly
         quit={quit}
       />
@@ -1691,7 +1938,7 @@ export function ProgramView({
       {choices.length > 1 && (
         <Field label="界面">
           <Select
-            disabled={busy || update.startsWith("需要")}
+            disabled={busy || suspended}
             value={selected}
             onChange={async (e) => {
               const next = e.target.value;
@@ -1715,16 +1962,17 @@ export function ProgramView({
             source={selected}
             spec={a}
             identity={identity}
-            locked={!!incompatible || busy || update.startsWith("需要")}
+            locked={!!incompatible || busy || suspended}
             refresh={checked}
           />
         ))}
       {(!!program.notifications?.length ||
         Object.values(program.layers).some((layer) => layer.secure?.length)) && (
-        <PushCategories ctx={identity} />
+        <PushCategories ctx={identity} account={account} />
       )}
       {!!program.connections?.length && <NetworkPanel product="traveler" dream={identity.dream} />}
       {captureDialog}
+      {notificationDialog}
       {locationDialog}
       {memberPicker}
       {clipboardDialog}
@@ -1769,16 +2017,24 @@ export function ProgramView({
       )}
       {playback}
       {audioError && <output>{audioError}</output>}
-      {update && (
-        <div className="row">
-          <output>{update}</output>
-          <Button onClick={() => restart.current()}>重新打开</Button>
+      {(update || restartMessage) && (
+        <div className="stack" data-private="">
+          {update && <output>{update}</output>}
+          {restartMessage && <output role="alert">{restartMessage}</output>}
+          {preserved && !unsaved && <p>更新前的草稿 · {preserved}</p>}
+          <div className="row">
+            <Button disabled={reopening} onClick={() => restart.current()}>
+              {reopening ? "正在核对…" : "重新打开"}
+            </Button>
+          </div>
         </div>
       )}
       {error ? (
         <>
           <p role="alert">{error}</p>
-          <Button onClick={() => reset(retry + 1)}>重试</Button>
+          <Button disabled={reopening || suspended} onClick={() => reset(retry + 1)}>
+            重试
+          </Button>
         </>
       ) : screen ? (
         <ProgramSurface
@@ -1788,7 +2044,7 @@ export function ProgramView({
           input={input}
           disabled={!!incompatible}
           readOnly={
-            (busy && !(phase === "environment" && environmentFits)) || update.startsWith("需要")
+            reopening || suspended || (busy && !(phase === "environment" && environmentFits))
           }
           actionsDisabled={busy}
           onPrivateInput={() => {

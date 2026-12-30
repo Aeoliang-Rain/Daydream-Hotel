@@ -2,22 +2,22 @@ import { Button, Checkbox, Field, Input, Select } from "@fluentui/react-componen
 import { useEffect, useRef, useState } from "react";
 import { type Build, type PrivacyCorrection, developer } from "../../../platform/sdk/src/developer";
 import { validResourcePrivacy } from "../../../platform/sdk/src/privacy-declaration";
-import type { Program } from "../../../platform/sdk/src/program";
+import { type Program, supportsProgram } from "../../../platform/sdk/src/program";
+import type { PublishedTables } from "../../../platform/sdk/src/records";
 import { type Current, type Run, dev } from "./CreatorSource";
 import { useDecision } from "./Decision";
 import { LegalEditor } from "./LegalEditor";
+import { StudioTools } from "./StudioTools";
+import { effects, tableModes, tablePermissions } from "./TableDescriptions";
 import { rpc } from "./connection";
 
 export type Job = Build;
-type Library = {
-  format: "daydream.library/1";
-  version: string;
-  sdk: number;
-  protocolVersion?: number;
-  manifestVersion?: number;
-  sdkVersion?: string;
+type Release = {
+  digest: string;
+  revision: string;
+  manifest: Program;
+  recordTables?: PublishedTables;
 };
-type Release = { digest: string; revision: string; manifest: Program | Library };
 const levels = { frontend: "前端", local: "本地模块", cloud: "云函数" };
 const changes = {
   compatible: ["兼容更新", "允许当前版本继续运行，提示旅者使用新版。"],
@@ -27,16 +27,18 @@ const changes = {
 } as const;
 type Plan = keyof typeof changes;
 
-export function ManifestReview({ manifest: m }: { manifest: Release["manifest"] }) {
-  const program = m.format === "daydream.dream/1" ? m : undefined;
+export function ManifestReview({
+  manifest: m,
+  recordTables,
+}: { manifest: Release["manifest"]; recordTables?: PublishedTables }) {
+  const program = m;
   return (
     <div className="creatorDetails">
       <strong>
         {m.version} · {m.format}
       </strong>
       <p>
-        SDK {m.sdkVersion ?? "未声明"} · 协议 {m.protocolVersion ?? m.sdk} · 清单格式{" "}
-        {m.manifestVersion ?? 1}
+        SDK {m.sdkVersion} · 协议 {m.protocolVersion} · 清单格式 {m.manifestVersion}
       </p>
       {program && (
         <>
@@ -76,9 +78,22 @@ export function ManifestReview({ manifest: m }: { manifest: Release["manifest"] 
                   输入 {Object.keys(a.input).join("、") || "无"} · 输出{" "}
                   {Object.keys(a.output).join("、") || "无"}
                 </p>
+                {(a.cloud?.operation === "record" || a.cloud?.operation === "merge") && (
+                  <p>
+                    表 {a.cloud.resource}.{a.cloud.table} ·{" "}
+                    {a.cloud.operation === "record" ? effects[a.cloud.verb] : "合并"}
+                    {" · "}
+                    {a.cloud.elevate?.length
+                      ? `申请额外权限 ${a.cloud.elevate.map((v) => effects[v]).join("、")}`
+                      : "仅使用调用者权限"}
+                  </p>
+                )}
                 {a.cloud?.operation === "connector" && (
                   <p>
-                    外发至 {a.cloud.target} · 每次最多 {a.cloud.ceiling} 计费单位
+                    外发至 <bdi>{a.cloud.target}</bdi> ·{" "}
+                    {a.sideEffect === "external"
+                      ? "零费用代发，单独授权"
+                      : `每次最多 ${a.cloud.ceiling} 计费单位`}
                   </p>
                 )}
               </details>
@@ -97,18 +112,28 @@ export function ManifestReview({ manifest: m }: { manifest: Release["manifest"] 
                 {!validResourcePrivacy(r) ? (
                   <p role="alert">请在源码中逐项说明隐私数据的用途和具体内容，修订后重新构建。</p>
                 ) : (
-                  r.privacy && (
-                    <>
-                      <p>用途 · {r.privacy.purpose}</p>
-                      <p>具体内容 · {r.privacy.contents.join("、")}</p>
-                      {r.schema?.kv && <p>存储方式 · 键值记录</p>}
-                      {Object.entries(r.schema?.tables ?? {}).map(([table, description]) => (
+                  <>
+                    {r.privacy && (
+                      <>
+                        <p>用途 · {r.privacy.purpose}</p>
+                        <p>具体内容 · {r.privacy.contents.join("、")}</p>
+                      </>
+                    )}
+                    {r.schema?.kv && <p>存储方式 · 键值记录</p>}
+                    {Object.entries(r.schema?.tables ?? {}).map(([table, description]) => {
+                      const resolved = recordTables?.[r.id]?.[table];
+                      const mode = resolved?.mode ?? description.mode ?? "strict";
+                      const permission = resolved?.permission ?? description.permission ?? "own";
+                      return (
                         <p key={table}>
-                          表 {table} · {Object.keys(description.columns ?? {}).join("、")}
+                          表 {table} ·{" "}
+                          {Object.keys(description.columns ?? {}).join("、") || "动态字段"}
+                          {" · "}
+                          {tableModes[mode]}结构 · {tablePermissions[permission]}
                         </p>
-                      ))}
-                    </>
-                  )
+                      );
+                    })}
+                  </>
                 )}
                 <small>
                   编号 {r.id} · {r.encrypted ? "已声明加密" : "未声明加密"}
@@ -131,7 +156,7 @@ function release(dream: string, digest: string, signal: AbortSignal) {
       if (
         info.digest !== digest ||
         !info.manifest?.version ||
-        !["daydream.dream/1", "daydream.library/1"].includes(info.manifest.format)
+        !supportsProgram({ ...info.manifest })
       )
         throw Error("UNVERIFIED_BUILD");
       return info;
@@ -139,11 +164,33 @@ function release(dream: string, digest: string, signal: AbortSignal) {
 }
 function differences(candidate: Release, current?: Release) {
   const summarize = ({ manifest: m }: Release) => {
-    if (m.format !== "daydream.dream/1") return ["书库"];
     return [
       ...m.requirements.required.map((x) => `必需 ${x}`),
       ...m.requirements.optional.map((x) => `可选 ${x}`),
       ...m.actions.map((a) => `动作 ${a.name} v${a.version} · ${a.permission} · ${a.sideEffect}`),
+      ...m.resources.flatMap((r) =>
+        Object.entries(r.schema?.tables ?? {}).map(([id, t]) =>
+          [
+            "表",
+            `${r.id}.${id}`,
+            `${tableModes[t.mode ?? "strict"]}结构`,
+            tablePermissions[t.permission ?? "own"],
+          ].join(" · "),
+        ),
+      ),
+      ...m.actions.flatMap((a) =>
+        a.cloud?.operation === "record" || a.cloud?.operation === "merge"
+          ? [
+              [
+                "表操作",
+                a.name,
+                `${a.cloud.resource}.${a.cloud.table}`,
+                a.cloud.operation === "merge" ? "合并" : effects[a.cloud.verb],
+                a.cloud.elevate?.map((v) => effects[v]).join("、") || "仅使用调用者权限",
+              ].join(" · "),
+            ]
+          : [],
+      ),
       ...m.resources.map(
         (r) =>
           `数据 ${r.id} · ${r.location} · ${r.classification} · 隐私修订 ${r.privacy?.revision ?? 0}`,
@@ -168,11 +215,7 @@ export function correctionReview(candidate: Release, previous?: Release) {
     after: string[];
     eligible: boolean;
   }[] = [];
-  if (
-    previous?.manifest.format !== "daydream.dream/1" ||
-    candidate.manifest.format !== "daydream.dream/1"
-  )
-    return notices;
+  if (!previous) return notices;
   const current = previous.manifest.resources;
   for (const next of candidate.manifest.resources) {
     const old = current.find((r) => r.id === next.id && r.location === next.location);
@@ -459,7 +502,19 @@ export function CreatorRelease({
       {dialog}
       <h2>版本详情 · 签名已核验</h2>
       <code>包摘要 {digest}</code>
-      <ManifestReview manifest={candidate.manifest} />
+      {!debug && (
+        <StudioTools
+          key={`tools-${digest}${base ?? ""}`}
+          dream={project.id}
+          digest={digest}
+          revision={job.revision}
+          base={base}
+          publishable={
+            !current && !job.revoked && reviewed && !corrections.length && terms === "ready"
+          }
+        />
+      )}
+      <ManifestReview manifest={candidate.manifest} recordTables={candidate.recordTables} />
       <LegalEditor
         key={digest}
         dream={project.id}

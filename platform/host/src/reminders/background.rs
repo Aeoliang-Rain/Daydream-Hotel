@@ -39,6 +39,7 @@ impl Login {
     async fn request(&self, command: &str, data: Value) -> Option<reqwest::RequestBuilder> {
         let lock = self.local.connection.lock().await;
         let c = self.current(&lock)?;
+        c.binding.services.require(crate::Service::Delivery).ok()?;
         let cookie = combine(&c.routing, c.session.as_ref()?).ok()?;
         Some(
             c.http
@@ -116,12 +117,16 @@ impl Login {
             }
             let envelope = self.inbox(json!({"op":"pull"})).await?;
             for item in envelope["items"].as_array()?.iter().take(16) {
+                let app=item["dream"].as_str()?.parse::<Uuid>().ok()?;
+                let pending=begin(&json!({"owner":compact(&self.account),
+                    "app":compact(&app.to_string()),"category":category(&item["category"]).ok()?,
+                    "kind":"remote","basis":"saved"})).ok()?;
                 if let Some(job) = self.authorize(item).await {
-                    {
-                        let lock = self.local.connection.lock().await;
-                        self.current(&lock)?;
+                    let lock = self.local.connection.lock().await;
+                    self.current(&lock)?;
+                    if pending.live.load(Ordering::Acquire) {
+                        let _ = device(job).await.ok()?;
                     }
-                    let _ = device(job).await.ok()?;
                 }
             }
         }

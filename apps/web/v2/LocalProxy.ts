@@ -1,12 +1,13 @@
+import type { BusinessDispatch, EventFields } from "../../../platform/sdk/src/local-business";
 import type { Action, Invocation, Layer, Program } from "../../../platform/sdk/src/program";
 
 export type LocalLayerEntry = readonly [id: string, layer: Layer];
 
 export type LocalProxyDecision =
-  | { allowed: true; call: Invocation; viaLayer?: string }
+  | { allowed: true; call: Invocation; module?: string; ticket?: string; events?: EventFields }
   | { allowed: false; error: string };
 
-export type JsLocalInvoker = (layerId: string, call: Invocation) => Promise<unknown>;
+export type BusinessDispatcher = (intent: Invocation) => Promise<BusinessDispatch>;
 
 export function findRequiredLocalLayers(
   program: Program,
@@ -61,156 +62,99 @@ function isValidInvocation(value: unknown): value is Invocation {
   );
 }
 
-function normalizeError(code: unknown, fallback: string): string {
-  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : fallback;
-}
-
+/** Scheduling only. Neither selecting a module nor finding a dependency edge
+ * issues a request. The hotel backend authenticates the running module and
+ * validates the resulting command again when the operation is consumed. */
 export async function resolveLocalProxyCall(
   program: Program,
   selected: string | undefined,
   call: Invocation,
   eligible: readonly Action[],
-  invokeJsLocal?: JsLocalInvoker,
+  dispatch?: BusinessDispatcher,
 ): Promise<LocalProxyDecision> {
-  if (!isPrivilegedCall(call.name, program, selected)) {
-    return { allowed: true, call };
-  }
+  const denied = { allowed: false, error: "OPERATION_DENIED" } as const;
+  if (!isValidInvocation(call)) return denied;
+  if (!isPrivilegedCall(call.name, program, selected)) return { allowed: true, call };
   const locals = findRequiredLocalLayers(program, selected);
-  if (!locals.length) {
-    return { allowed: false, error: "LOCAL_BACKEND_REQUIRED" };
-  }
-  const jsLocal = locals.find(([, layer]) => layer.kind === "js");
-  if (!jsLocal) {
-    // WASM local layers cannot act as a pass-through for arbitrary frontend host/cloud calls.
-    // Permit only calls mediated by a required WASM local layer: compute.*, declared
-    // local-layer actions, declared one-hop cloud actions via the local layer, or
-    // declared processor-backed capture/background flows.
-    const localIds = new Set(locals.map(([id]) => id));
-    const frontend = selected ? program.layers[selected] : undefined;
-    const denied = { allowed: false, error: "OPERATION_DENIED" } as const;
-    const route = (module: unknown): LocalProxyDecision =>
-      typeof module === "string" && localIds.has(module)
-        ? { allowed: true, call, viaLayer: module }
+  const missing = { allowed: false, error: "LOCAL_BACKEND_REQUIRED" } as const;
+  if (!locals.length || !selected) return missing;
+  const wasm = new Set(locals.filter(([, layer]) => layer.kind === "wasm").map(([id]) => id));
+  const front = program.layers[selected];
+  const visible = (a: Action) =>
+    wasm.has(a.layer) && a.audience.includes("ui") && !!front?.allow?.includes(a.name);
+  const compute = (a: Action) => a.permission === "compute" && visible(a);
+  if (call.name.startsWith("compute.")) {
+    if (!wasm.size || call.temporaryFile || call.version !== 1) return denied;
+    const { module, name, version } = call.input;
+    if (call.name === "compute.access")
+      return typeof module === "string" && wasm.has(module) ? { allowed: true, call } : denied;
+    if (call.name === "compute.load") {
+      const modules = new Set(program.actions.filter(compute).map((a) => a.layer));
+      return (
+        module === undefined
+          ? modules.size === 1
+          : typeof module === "string" && modules.has(module)
+      )
+        ? { allowed: true, call }
         : denied;
-    const input = call.input;
-    if (call.name.startsWith("compute.")) {
-      if (call.name === "compute.access") return route(input?.module);
-      const visibleAction = (a: Action) =>
-        a.permission === "compute" &&
-        localIds.has(a.layer) &&
-        a.audience.includes("ui") &&
-        !!frontend?.allow?.includes(a.name);
-      if (call.name === "compute.load") {
-        const modules = new Set(program.actions.filter(visibleAction).map((a) => a.layer));
-        if (input?.module !== undefined) {
-          return typeof input.module === "string" && modules.has(input.module)
-            ? route(input.module)
-            : denied;
-        }
-        return modules.size === 1 ? route(modules.values().next().value) : denied;
-      }
-      if (call.name === "compute.run" || call.name === "compute.step") {
-        const action = program.actions.find(
-          (a) => a.name === input?.name && a.version === input?.version && visibleAction(a),
-        );
-        return route(action?.layer);
-      }
-      // Status and session controls resolve through the existing task ID, not
-      // the first layer in the manifest. The host owns that binding.
-      return { allowed: true, call };
     }
-    if (call.name.startsWith("background.")) {
-      const declarations = program.background?.filter(
-        (d) => d.source === selected && localIds.has(d.module),
-      );
-      if (!declarations?.length) return denied;
-      if (call.name === "background.start" || call.name === "background.limits") {
-        const match = declarations.find(
-          (d) =>
-            d.module === input?.module &&
-            d.action === input?.action &&
-            d.mode === input?.mode &&
-            d.version === input?.version,
-        );
-        return route(match?.module);
-      }
-      return { allowed: true, call };
+    if (call.name === "compute.run" || call.name === "compute.step") {
+      return program.actions.some((a) => a.name === name && a.version === version && compute(a))
+        ? { allowed: true, call }
+        : denied;
     }
-    if (
-      call.name === "capture.process" ||
-      call.name === "capture.stop" ||
-      call.name === "capture.status"
-    ) {
-      const processors = program.capture?.filter(
-        (c) => c.layer === selected && !!c.processor && localIds.has(c.processor.layer),
-      );
-      if (!processors?.length) return denied;
-      if (call.name === "capture.stop") return { allowed: true, call };
-      const cap = processors.find((c) => c.device === input?.device);
-      return route(cap?.processor?.layer);
-    }
-    const localAction = program.actions.find(
-      (a) =>
-        a.name === call.name &&
-        a.version === call.version &&
-        a.audience.includes("ui") &&
-        localIds.has(a.layer) &&
-        !!frontend?.allow?.includes(a.name),
-    );
-    if (localAction) {
-      return { allowed: true, call, viaLayer: localAction.layer };
-    }
-    const cloudAction = eligible.find(
-      (a) =>
-        a.name === call.name &&
-        a.version === call.version &&
-        a.audience.includes("ui") &&
-        !!frontend?.allow?.includes(a.name),
-    );
-    if (cloudAction) {
-      const cloudLayer = program.layers[cloudAction.layer];
-      // A cloud action names its target, not a compute module. As in package
-      // validation, any declared one-hop edge to that exact interface suffices.
-      const mediator =
-        cloudLayer?.role === "cloud"
-          ? locals.find(([, l]) => l.requires?.[cloudAction.layer] === cloudLayer.interface)
-          : undefined;
-      if (mediator) return route(mediator[0]);
-    }
-    return { allowed: false, error: "OPERATION_DENIED" };
+    // Controls resolve via the runtime-owned task and its channel.
+    return [
+      "compute.status",
+      "compute.read",
+      "compute.pause",
+      "compute.resume",
+      "compute.release",
+      "compute.cancel",
+    ].includes(call.name)
+      ? { allowed: true, call }
+      : denied;
   }
-  const [layerId] = jsLocal;
-  if (!invokeJsLocal) {
-    return { allowed: false, error: "LOCAL_BACKEND_REQUIRED" };
-  }
-  let reply: unknown;
+  // A declared local action goes to the WASM VM. It cannot call a service
+  // directly. The VM's service challenge is authorized independently.
+  if (program.actions.some((a) => a.name === call.name && a.version === call.version && visible(a)))
+    return { allowed: true, call };
+  if (
+    call.temporaryFile ||
+    call.version !== 1 ||
+    eligible.some((a) => a.name === call.name) ||
+    program.actions.some((a) => a.name === call.name) ||
+    /^(?:app|background|capture|clipboard|compute|content|dream|env|location|members|net|notifications|records|secure)\./.test(
+      call.name,
+    )
+  )
+    return denied;
+  if (!dispatch) return missing;
+  let issued: BusinessDispatch;
   try {
-    reply = await invokeJsLocal(layerId, {
-      name: call.name,
-      version: call.version,
-      input: call.input,
-      ...(call.temporaryFile ? { temporaryFile: true } : {}),
-    });
-  } catch (err) {
-    return {
-      allowed: false,
-      error: normalizeError(err instanceof Error ? err.message : undefined, "OPERATION_DENIED"),
-    };
+    issued = await dispatch({ name: call.name, version: call.version, input: call.input });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      ["OPERATION_DENIED", "MODULE_UNDECLARED", "LOCAL_BACKEND_REQUIRED"].includes(error.message)
+    )
+      return denied;
+    throw error;
   }
-  if (!reply || typeof reply !== "object" || Array.isArray(reply)) {
-    return { allowed: false, error: "OPERATION_DENIED" };
-  }
-  const decision = reply as { allow?: unknown; call?: unknown; error?: unknown };
-  if (decision.allow !== true || !isValidInvocation(decision.call)) {
-    return { allowed: false, error: normalizeError(decision.error, "OPERATION_DENIED") };
-  }
-  const forwarded: Invocation = {
-    name: decision.call.name,
-    version: decision.call.version,
-    input: decision.call.input,
-    ...(call.temporaryFile === true && decision.call.temporaryFile === true
-      ? { temporaryFile: true }
-      : {}),
+  if (
+    !issued ||
+    !isValidInvocation(issued.call) ||
+    issued.call.temporaryFile ||
+    !locals.some(([id]) => id === issued.module) ||
+    typeof issued.ticket !== "string" ||
+    !issued.ticket
+  )
+    return denied;
+  return {
+    allowed: true,
+    call: issued.call,
+    module: issued.module,
+    ticket: issued.ticket,
+    ...(issued.events === undefined ? {} : { events: issued.events }),
   };
-  return { allowed: true, call: forwarded, viaLayer: layerId };
 }

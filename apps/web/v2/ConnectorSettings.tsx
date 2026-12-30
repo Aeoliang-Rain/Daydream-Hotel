@@ -193,7 +193,11 @@ function ConnectorAccount({ target, payer }: { target: ConnectorListing; payer: 
       </details>
       {!active && <p>历史版本。可以核对账单或撤销已有配置。</p>}
       <ConnectorTerms spec={declared} />
-      <p>可选付款方 · {declared.payers.map((k) => payers[k]).join("、")}</p>
+      {declared.payers.length > 0 ? (
+        <p>可选付款方 · {declared.payers.map((k) => payers[k]).join("、")}</p>
+      ) : (
+        <p>此服务仅支持零费用代发，不使用付费凭据。</p>
+      )}
       {status && (
         <section className="stack" aria-label="联网申请">
           <strong>联网申请 · {status.decision ? decisions[status.decision] : "未申请"}</strong>

@@ -44,3 +44,17 @@ it("keeps separate visits independent of the initial view runtime", async () => 
   expect(await send("runIsolated", app, "visit", [])).toEqual({ id: 1, result: 1 });
   expect(await send("runIsolated", app, "visit", [])).toEqual({ id: 2, result: 1 });
 });
+
+it("treats only an absent connect hook as optional", async () => {
+  const send = await worker();
+  await send("init", "const Dream = { view: () => ({ text: 'ready' }) };");
+  expect(await send("connect", [], {})).toEqual({ id: 2, result: {} });
+  expect((await send("view")).result).toEqual({ text: "ready" });
+  expect((await send("receive")).error).toBeTruthy();
+});
+
+it("does not hide errors from an installed connect hook", async () => {
+  const send = await worker();
+  await send("init", "const Dream = { connect() { throw Error('failed'); } };");
+  expect((await send("connect", [], {})).error).toBe("SCRIPT_ERROR");
+});

@@ -53,12 +53,27 @@ const entry: Listing = {
   manifest: { sdk: 5 },
 };
 
-function Harness() {
+function Harness({
+  attachment = false,
+  remote = false,
+}: { attachment?: boolean; remote?: boolean }) {
   const fallback = useRef<HTMLDivElement | null>(null);
   const { ui, dialog } = useSecureDialog(account, entry, fallback);
   useEffect(() => {
-    void ui.prompt({ kind: "verify" });
-  }, [ui]);
+    void ui.prompt(
+      remote
+        ? {
+            kind: "authorize",
+            purpose: "查看来信",
+            access: "read",
+            rooms: [],
+            remoteBusiness: true,
+          }
+        : attachment
+          ? { kind: "pick", session: "session", recipients: 3, select: () => {} }
+          : { kind: "verify" },
+    );
+  }, [ui, attachment, remote]);
   return (
     <FluentProvider theme={webLightTheme}>
       <div ref={fallback} tabIndex={-1}>
@@ -77,6 +92,39 @@ describe("SecurePanel native modal portal scoping (UI-02)", () => {
     cleanup();
     HTMLDialogElement.prototype.showModal = origShowModal;
     HTMLDialogElement.prototype.close = origClose;
+  });
+
+  it("explains where authorized message text goes before granting a remote session", async () => {
+    HTMLDialogElement.prototype.showModal = function showModal() {
+      this.setAttribute("open", "");
+    };
+    HTMLDialogElement.prototype.close = function close() {
+      this.removeAttribute("open");
+    };
+    await act(async () => {
+      render(<Harness remote />);
+    });
+    expect(screen.getByText(/模块能收到本机解密的消息正文/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "授权五分钟" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+  });
+
+  it("labels the attachment file input and starts with sending disabled", async () => {
+    HTMLDialogElement.prototype.showModal = function showModal() {
+      this.setAttribute("open", "");
+    };
+    HTMLDialogElement.prototype.close = function close() {
+      this.removeAttribute("open");
+    };
+    await act(async () => {
+      render(<Harness attachment />);
+    });
+    const control = screen.getByLabelText("选择要加密的附件");
+    expect(control.getAttribute("type")).toBe("file");
+    expect((screen.getByRole("button", { name: "加密并发送" }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
   });
 
   it("mounts nested Fluent Dialog portals inside the active top-layer <dialog>", async () => {

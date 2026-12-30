@@ -1,9 +1,13 @@
 import type { Environment, Input, Rect, Snapshot } from "../../../platform/sdk/src/index";
 import { layoutFor, projection } from "./EnvironmentPreview";
+import { androidForm } from "./HotelDisplay";
+import { browserBackend } from "./browser/connection";
 import { hostPlatform, hotelReachable } from "./connection";
 
 const device = (win: Window) => {
   if (hostPlatform === "windows") return "desktop";
+  const shape = androidForm();
+  if (hostPlatform === "android" && shape) return shape;
   const mobile =
     hostPlatform === "android" ||
     /Android|iPhone|iPad|Mobile/i.test(win.navigator.userAgent) ||
@@ -52,8 +56,20 @@ function snapshot(node: HTMLElement, pen: boolean): Snapshot {
         }
       : null;
   const mode = slot?.dataset.mode;
+  // Availability describes the host only. Each service must still verify
+  // caller identity, hotel policy, OS permission and the traveler's choice.
+  const capabilities = ["fileRead"];
+  const agent = win.navigator;
+  if (typeof agent.mediaDevices?.getUserMedia === "function")
+    capabilities.push("captureMicrophone", "captureCamera");
+  if (typeof agent.mediaDevices?.getDisplayMedia === "function") capabilities.push("captureScreen");
+  if (agent.geolocation) capabilities.push("locationOnce", "locationForeground");
+  if (typeof agent.clipboard?.readText === "function") capabilities.push("clipboardReadText");
+  if (typeof agent.clipboard?.writeText === "function") capabilities.push("clipboardWriteText");
   const actual: Environment = {
     platform: hostPlatform,
+    backend: hostPlatform === "web" ? (browserBackend() ? "browser" : "remote") : "native",
+    capabilities,
     device: device(win),
     layout: layoutFor(width),
     mode: doc !== document ? "window" : mode === "fullscreen" ? "fullscreen" : "split",

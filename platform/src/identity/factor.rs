@@ -82,15 +82,18 @@ impl Stage {
                 && (!enrollment || l.iter().any(|s| s["name"] == "email")))
             .and_then(|l| l.iter().find(|s| s["name"] == "openid"))
         else {
-            return Ok(answer(StatusCode::CONFLICT, "provider"));
+            return Ok(answer(StatusCode::CONFLICT, "unsupported"));
         };
         if raw["source"] != "local"
             || raw["default_scopes"]
                 .as_array()
                 .is_none_or(|scopes| scopes.iter().any(|s| s != "openid" && !(enrollment && s == "email")))
         {
-            return Ok(answer(StatusCode::CONFLICT, "provider"));
+            return Ok(answer(StatusCode::CONFLICT, "unsupported"));
         }
+        let scopes = raw["scopes"].as_array().ok_or_else(deny)?.iter().map(|v| {
+            json!({"name":v["name"].as_str(),"description":v["description"].as_str(),"warning":v["warning"]==true})
+        }).collect::<Vec<_>>();
         let hash = text(&raw, "content_hash")?;
         let id = short();
         self.consent = Some(Grant {
@@ -100,12 +103,12 @@ impl Stage {
             email,
         });
         Ok(result(
-            json!({"result":"consent","id":id,"intro":raw["intro"].as_str(),"name":raw["name"].as_str(),"terms":raw["terms_url"].as_str(),"warning":scope["warning"]==true,"description":scope["description"].as_str()}),
+            json!({"result":"consent","id":id,"scopes":scopes,"intro":raw["intro"].as_str(),"name":raw["name"].as_str(),"terms":raw["terms_url"].as_str(),"warning":scope["warning"]==true,"description":scope["description"].as_str()}),
         ))
     }
     pub(super) fn offer(&mut self, v: &Value, passwordless: bool) -> Res<Option<Response>> {
         let Some(list) = v.as_array().filter(|l| !l.is_empty() && l.len() <= 12) else {
-            return Ok(answer(StatusCode::CONFLICT, "provider"));
+            return Ok(answer(StatusCode::CONFLICT, "unsupported"));
         };
         let mut options = vec![];
         let mut choices = vec![];
@@ -142,7 +145,7 @@ impl Stage {
             }
         }
         if choices.is_empty() {
-            return Ok(answer(StatusCode::CONFLICT, "provider"));
+            return Ok(answer(StatusCode::CONFLICT, "unsupported"));
         }
         self.choices = choices;
         Ok(result(json!({"result":"choices","options":options})))
@@ -155,7 +158,7 @@ pub(super) fn complete(
     dest: &str,
     second_factor: bool,
 ) -> Res<Option<Response>> {
-    if l.expires <= now() {
+    if ui.closed || l.expires <= now() {
         return Err(deny());
     }
     callback(&allowed_url(g, &l.authorize)?, &l.callback, dest)?;
@@ -165,11 +168,13 @@ pub(super) fn complete(
         ui.account = Some(security::Account::new(second_factor));
         return Ok(result(json!({"result":"account"})));
     }
-    let mut response = (
-        StatusCode::ACCEPTED,
-        Json(json!({"result":"return","callback":dest})),
-    )
-        .into_response();
+    let mut result = json!({"result":"return","callback":dest});
+    if l.isolation.is_some() && l.web {
+        // Every request, including the final POST, has already presented
+        // the container proof bound to this exact product and login.
+        result["isolatedProduct"] = json!(l.product);
+    }
+    let mut response = (StatusCode::ACCEPTED, Json(result)).into_response();
     if let (Some((instance, product, nonce)), Some(key)) = (&l.request, &g.visit_key) {
         let u = url::Url::parse(dest).map_err(|_| deny())?;
         let code = u
@@ -183,24 +188,9 @@ pub(super) fn complete(
         } else {
             "personal"
         };
-        let receipt = if !ui.script_enforced
-            && ui.cloud
-            && ui.cloud_allowed.len() == 1
-            && preset == "personal"
-        {
-            visit::receipt_for(key, &operation, l.tool.as_ref())
-        } else {
-            visit::receipt_v2_enforced(
-                key,
-                &operation,
-                l.tool.as_ref(),
-                preset,
-                &ui.cloud_allowed,
-                ui.script_enforced,
-            )
-        };
-        *l.verified.lock().unwrap() = Some(receipt);
-        approval::complete(g, l, &operation, &mut response)?;
+        let receipt = visit::receipt_v2(key, &operation, l.tool.as_ref(), preset, &ui.cloud_allowed);
+        let interaction = approval::complete(g, l, &operation, &mut response)?;
+        *l.proofs.lock().unwrap() = Some(LoginProofs { visit: receipt, interaction });
     }
     ui.closed = true;
     Ok(Some(response))
@@ -279,8 +269,15 @@ pub(super) async fn run(
     }
     match status {
         StatusCode::TOO_MANY_REQUESTS => return Ok(answer(status, "limited")),
+        StatusCode::PARTIAL_CONTENT if input.action == "finish" => {
+            let mfa = !ui.passwordless;
+            return terms::offer(g, l, h, ui, response, mfa).await;
+        }
+        StatusCode::RESET_CONTENT if input.action == "finish" => {
+            return Ok(update_required(ui));
+        }
         StatusCode::RESET_CONTENT | StatusCode::PARTIAL_CONTENT => {
-            return Ok(answer(StatusCode::CONFLICT, "provider"));
+            return Ok(answer(StatusCode::CONFLICT, "unsupported"));
         }
         s if s.is_client_error() => return Ok(answer(StatusCode::FORBIDDEN, "challengeFailed")),
         s if s.is_success() => (),

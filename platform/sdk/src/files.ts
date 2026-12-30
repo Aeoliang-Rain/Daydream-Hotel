@@ -1,4 +1,3 @@
-import type { Bridge } from "./index.js";
 export const fileCommands = [
   "fileList",
   "fileRead",
@@ -16,12 +15,10 @@ export interface Attachment {
   kind: string;
   checksum: string;
   created: string;
-  recordKey: string | null;
 }
 export interface UploadOptions {
   name: string;
   request: string;
-  recordKey?: string;
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
   /** The trusted uploader may bind one explicit selection to these exact bytes. */
@@ -31,7 +28,6 @@ export interface UploadOptions {
       name: string;
       bytes: number;
       kind: string;
-      recordKey?: string | undefined;
       checksum: string;
     }>,
   ) => Promise<void>;
@@ -82,7 +78,12 @@ async function unpack(reply: Reply): Promise<Uint8Array<ArrayBuffer>> {
   if (bytes.length > size || (await sha(bytes)) !== reply.sha256) throw Error("FILE_CORRUPT");
   return bytes;
 }
-export function attachments(b: Pick<Bridge, "request">) {
+// Pass only a transport bound to a declared, authorized folder. A lifecycle
+// bridge cannot read, write or enumerate attachments by itself.
+export interface FolderTransport {
+  request<T>(command: FileCommand, payload: unknown): Promise<T>;
+}
+export function attachments(b: FolderTransport) {
   return {
     list: (after?: string) => b.request<Attachment[]>("fileList", { after }),
     remove: (id: string, request: string = crypto.randomUUID()) =>
@@ -90,7 +91,7 @@ export function attachments(b: Pick<Bridge, "request">) {
     abort: (id: string, request: string) =>
       b.request<{ cancelled: boolean }>("fileAbort", { id, request }),
     async upload(source: Blob, options: UploadOptions) {
-      const { name, request, recordKey, signal, onProgress } = options;
+      const { name, request, signal, onProgress } = options;
       if (!source.size || source.size > 1073741824) throw Error("INVALID_FILE");
       const kind = [
         "image/png",
@@ -118,7 +119,6 @@ export function attachments(b: Pick<Bridge, "request">) {
         bytes: source.size,
         kind,
         name,
-        recordKey,
         checksum: await manifest(hashes),
       });
       signal?.throwIfAborted();

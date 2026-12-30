@@ -1,6 +1,0 @@
-{
-  "operations": [
-    "clipboard.read",
-    "clipboard.write"
-  ]
-}

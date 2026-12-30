@@ -5,11 +5,11 @@ mod delegation;
 mod directory;
 use crate::hotel::id;
 use crate::policy::{Principal, Rule, Subject};
-pub(crate) use budget::{Unit, check_upload, compute_limits, enforce, runtime};
+pub(crate) use budget::{Meter, Unit, check_upload, compute_limits, meter_records, meter_records_limited, runtime};
 use serde_json::Value;
 use tokio_postgres::Transaction;
 use uuid::Uuid;
-const DREAM: [&str; 59] = [
+const DREAM: [&str; 58] = [
     "open",
     "cloudCompute",
     "localCompute",
@@ -20,7 +20,6 @@ const DREAM: [&str; 59] = [
     "fileRead",
     "fileUpload",
     "fileDelete",
-    "e2eeView",
     "e2eeSend",
     "e2eeRead",
     "e2eeExport",
@@ -70,7 +69,7 @@ const DREAM: [&str; 59] = [
     "locationCoarse",
     "locationPrecise",
 ];
-const OPS: [&str; 64] = [
+const OPS: [&str; 63] = [
     "cloudCompute",
     "localCompute",
     "mediaPlayback",
@@ -78,7 +77,6 @@ const OPS: [&str; 64] = [
     "fileRead",
     "fileUpload",
     "fileDelete",
-    "e2eeView",
     "e2eeSend",
     "e2eeRead",
     "e2eeExport",
@@ -180,6 +178,29 @@ pub async fn lock(t: &Transaction<'_>, exclusive: bool) -> Res<()> {
     .await?;
     Ok(())
 }
+/// Only the hotel can mint a generation. Callers first prove their signed
+/// declaration and every applicable capability under the shared policy lock.
+/// Unrelated policy writes do not interrupt a stream or invalidate a paste.
+pub(crate) async fn device_revision(
+    t: &Transaction<'_>,
+    user: Uuid,
+    dream: Uuid,
+    caps: &[&str],
+    ceiling: i32,
+) -> Res<String> {
+    let query = "SELECT revision FROM device_scope
+      WHERE actor=$1 AND dream=$2 AND caps=$3 AND ceiling=$4";
+    let values: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&user, &dream, &caps, &ceiling];
+    if let Some(row) = t.query_opt(query, values).await? {
+        return Ok(row.get::<_,i64>(0).to_string());
+    }
+    t.execute(
+        "INSERT INTO device_scope(actor,dream,caps,ceiling) VALUES($1,$2,$3,$4)
+         ON CONFLICT(actor,dream,caps) DO UPDATE SET revision=DEFAULT,ceiling=$4
+         WHERE device_scope.ceiling<>$4", values,
+    ).await?;
+    Ok(t.query_one(query, values).await?.get::<_,i64>(0).to_string())
+}
 pub async fn manage(
     t: &deadpool_postgres::Transaction<'_>,
     uid: Uuid,
@@ -229,13 +250,23 @@ pub async fn manage(
         budget::read(t, scope, &mut result).await?;
         result["policies"]=list(t.query("SELECT to_jsonb(p)-'dream' FROM sdk_policy p WHERE dream IS NOT DISTINCT FROM $1 ORDER BY cap",&[&scope]).await?);
         result["memberships"]=list(t.query("SELECT to_jsonb(m)-'dream' FROM sdk_membership m WHERE dream IS NOT DISTINCT FROM $1 ORDER BY person LIMIT 500",&[&scope]).await?);
-        result["quotas"]=list(t.query("SELECT to_jsonb(l) FROM record_limits l WHERE ($1 AND scope<>'member') OR (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND member=l.target)) ORDER BY scope,target LIMIT 500",&[&admin,&scope]).await?);
+        result["quotas"]=list(t.query("SELECT to_jsonb(l) FROM record_limits l WHERE ($1 AND scope<>'member') OR (scope='member' AND EXISTS(SELECT 1 FROM app_member WHERE dream=$2 AND member=l.target)) ORDER BY (scope='instance') DESC,scope,target LIMIT 500",&[&admin,&scope]).await?);
         result["people"] = if let Some(a) = scope {
             list(t.query("SELECT jsonb_build_object('id',member,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE traveler_id=account AND dream_id=$1),'reserved',(SELECT coalesce(sum(bytes),0) FROM attachment WHERE traveler_id=account AND dream_id=$1 AND committed IS NULL AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance))) FROM app_member WHERE dream=$1 ORDER BY member LIMIT 500",&[&a]).await?)
         } else {
             list(t.query("SELECT jsonb_build_object('id',id,'name',name,'used',(SELECT coalesce(sum(bytes),0) FROM billed_size WHERE traveler_id=u.id),'reserved',(SELECT coalesce(sum(bytes),0) FROM attachment WHERE traveler_id=u.id AND committed IS NULL AND NOT cancelled AND expires>now() AND epoch=(SELECT epoch FROM hotel_instance))) FROM traveler u ORDER BY name,id LIMIT 500",&[]).await?)
         };
         if admin {
+            // Both counts come from the same snapshot. Reservations are a
+            // subset of used, exactly as in the person and dream views.
+            result["instanceUsage"] = t.query_one(
+                "SELECT jsonb_build_object(
+                    'used',(SELECT coalesce(sum(bytes),0) FROM billed_size),
+                    'reserved',(SELECT coalesce(sum(bytes),0) FROM attachment
+                      WHERE committed IS NULL AND NOT cancelled AND expires>now()
+                        AND epoch=(SELECT epoch FROM hotel_instance)))",
+                &[],
+            ).await?.get(0);
             result["readers"]=list(t.query("SELECT jsonb_build_object('dream',d.id,'name',d.title,'version',e.version,'source',d.source,'digest',e.digest,'approved',x.package IS NOT NULL,'current',d.current_digest=e.digest)
               FROM dream d JOIN edition e ON d.id=e.dream_id LEFT JOIN secure_reader x ON x.dream=d.id AND x.package=e.digest
               WHERE (e.digest=d.current_digest AND NOT e.revoked) OR x.package IS NOT NULL ORDER BY x.changed DESC NULLS LAST,d.title,d.id,e.digest LIMIT 1000",&[]).await?);
@@ -348,6 +379,7 @@ pub async fn manage(
                 _ => Some(id(d, "target")?),
             };
             match level {
+                "instance" if admin && who.is_none() => (),
                 "person" | "dream" if admin => {
                     if let Some(w) = who {
                         target(
@@ -441,7 +473,7 @@ pub async fn limits(
     let stmt = t
         .prepare_cached(
             "SELECT DISTINCT ON (scope) scope,bytes,item FROM record_limits WHERE
- (scope='person' AND (target IS NULL OR target=$1)) OR (scope='dream' AND (target IS NULL OR target=$2)) OR (scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
+ scope='instance' OR (scope='person' AND (target IS NULL OR target=$1)) OR (scope='dream' AND (target IS NULL OR target=$2)) OR (scope='member' AND target=(SELECT member FROM app_member WHERE account=$1 AND dream=$2))
  ORDER BY scope,target NULLS LAST",
         )
         .await?;
@@ -455,17 +487,14 @@ pub async fn limits(
     if rows.is_empty() {
         return Ok(out);
     }
-    // Every operation has already locked its traveler. Serialize across travelers for a shared dream budget.
-    if writing && rows.iter().any(|r| r.get::<_, String>(0) == "dream") {
-        t.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1, 3))",
-            &[&app.to_string()],
-        )
-        .await?;
+    if writing {
+        let applies = |scope: &str| rows.iter().any(|r| r.get::<_, &str>(0) == scope);
+        // A delegated edit may bill a different owner from the actor.
+        budget::lock_shared(t, uid, app, "storage", applies).await?;
     }
     let used_stmt = t
         .prepare_cached(
-            "SELECT coalesce(sum(bytes),0) FROM billed_size WHERE ($3='dream' OR traveler_id=$1) AND ($3='person' OR dream_id=$2)",
+            "SELECT coalesce(sum(bytes),0) FROM billed_size WHERE ($3 IN ('instance','dream') OR traveler_id=$1) AND ($3 IN ('instance','person') OR dream_id=$2)",
         )
         .await?;
     for row in rows {
@@ -503,13 +532,21 @@ pub async fn capabilities(
     uid: Uuid,
     app: Uuid,
     cloud: Option<(Uuid, Option<&[u8]>)>,
+    login:Option<Uuid>,
 ) -> Res<Value> {
     let grants = t
         .query(
-            "SELECT cap FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2",
-            &[&uid, &app],
+            "SELECT cap,NULL::uuid FROM current_dream_grant WHERE traveler_id=$1 AND dream_id=$2
+             UNION ALL SELECT unnest(g.caps),g.run_id FROM program_run_grant g
+             JOIN dream d ON d.id=g.dream_id AND d.current_digest=g.package
+             JOIN edition e ON e.dream_id=d.id AND e.digest=g.package
+             WHERE g.traveler_id=$1 AND g.dream_id=$2 AND g.login=$3
+               AND NOT e.revoked AND NOT e.operator_hold AND g.active
+               AND g.epoch=(SELECT epoch FROM hotel_instance) AND g.expires>clock_timestamp()",
+            &[&uid, &app,&login],
         )
         .await?;
+    let run=grants.iter().find_map(|row|row.get::<_,Option<Uuid>>(1));
     let verdicts = access::check_many(t, uid, Some(app), &DREAM).await?;
     let mut available = Vec::new();
     let mut denied = json!({});
@@ -535,7 +572,7 @@ pub async fn capabilities(
                     && available.contains(&"open")
                 {
                     functions =
-                        crate::functions::authorized(t, instance, trusted, uid, app).await?;
+                        crate::functions::authorized(t, instance, trusted, uid, app,run).await?;
                 }
                 if functions.is_empty() {
                     denied[cap] = json!("FUNCTION_CONSENT_REQUIRED");

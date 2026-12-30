@@ -18,8 +18,17 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+#[path = "../native_services.rs"]
+mod native_services;
+use native_services::{Policy as NativePolicy, Service as NativeService};
+#[path = "client_native.rs"]
+mod native;
+#[path = "web.rs"]
+mod web;
 #[path = "privacy/client.rs"]
 mod cloud_consent;
+#[path="browser_proof.rs"]
+mod browser_proof;
 #[path="client_editions.rs"]
 mod editions;
 #[path="push/listen.rs"]
@@ -32,6 +41,12 @@ mod community;
 mod portal;
 #[derive(Clone)]
 struct Session {
+    // Set only on the temporary clone used to finish local confirmation.
+    confirming: bool,
+    // Set only on a request clone after the browser runtime proof was checked.
+    browser_verified: bool,
+    web_route: Option<Arc<web::Route>>,
+    web_access: Option<web::Access>,
     // Issued only by the verified hotel during the interactive identity callback.
     legal_sequence:i64,
     community: Arc<tls_channel::Window>,
@@ -41,9 +56,7 @@ struct Session {
     ws_slots: Arc<tokio::sync::Semaphore>,
     interaction: Option<cloud_consent::Interactive>,
     ordinary_restore: bool,
-    visit_required: bool,
-    tool_bound: bool,
-    visit_enforced: bool,
+    visit_verified: bool,
     operation: Option<String>,
     native_guard: Option<String>,
     subject: String,
@@ -56,7 +69,21 @@ struct Account {
     name: String,
     auth: Session,
 }
+// A remembered account is an identity hint, optionally with a verified route.
+// It never contains a login, visit proof, approval or device credential.
+struct Profile {
+    id: Uuid,
+    name: String,
+    route: Option<Arc<web::Route>>,
+    expires: u64,
+}
 struct Browser {
+    profiles: Vec<Profile>,
+    selected: Option<Uuid>,
+    windows: Option<web::windows::Windows>,
+    // Expiry can be detected by a synchronous request or a timer. Join that
+    // cleanup before handing the browser's next login a different route.
+    retiring: Option<tokio::sync::watch::Receiver<()>>,
     runs: device_runtime::Sessions,
     active: Option<Account>,
     others: Vec<Account>,
@@ -66,7 +93,11 @@ struct Browser {
 impl Browser {
     fn new(web: bool, budget: Arc<device_runtime::Budget>) -> Self {
         Self {
-            runs: device_runtime::Sessions::with_budget(budget),
+            profiles:vec![],
+            selected:None,
+            windows:None,
+            retiring: None,
+            runs: device_runtime::Sessions::for_site(web,budget),
             active: None,
             others: Vec::new(),
             context: Uuid::new_v4(),
@@ -79,48 +110,120 @@ impl Browser {
             .as_ref()
             .map(|a| s.subject_budget(&a.auth.subject))
             .unwrap_or_else(|| Arc::new(device_runtime::Budget::new(8, 2, 4)));
-        self.runs = device_runtime::Sessions::with_budget(budget);
+        self.runs = device_runtime::Sessions::for_site(self.web,budget);
     }
     fn expire(&mut self) -> bool {
+        if let Some(site) = self.windows.as_ref().and_then(web::windows::Windows::expired_site) {
+            self.end_web_visit(&site);
+        }
         let time = now();
         self.others.retain(|a| a.auth.expires > time);
+        self.profiles.retain(|p| p.expires > time);
+        if !self.profiles.iter().any(|p| Some(p.id) == self.selected) {
+            self.selected = None;
+        }
         if self.active.as_ref().is_some_and(|a| a.auth.expires <= time) {
+            self.windows = None;
             self.active = None;
-            self.runs = device_runtime::Sessions::with_budget(Arc::new(
+            self.runs = device_runtime::Sessions::for_site(self.web,Arc::new(
                 device_runtime::Budget::new(8, 2, 4),
             ));
             self.context = Uuid::new_v4();
         }
-        self.active.is_some() || !self.others.is_empty()
+        self.active.is_some() || !self.others.is_empty() || !self.profiles.is_empty()
+    }
+    fn restore_web(&mut self, s: &Shared, h: &HeaderMap) {
+        let Some(current) = self.active.as_ref() else { return };
+        let Some(access) = current.auth.web_access.as_ref() else { return };
+        if access.expired_visit(s,h) { self.end_web_visit(s); }
+    }
+    fn end_web_visit(&mut self, s: &Shared) {
+        self.windows = None;
+        let Some(current) = self.active.as_mut() else { return };
+        let Some(access) = current.auth.web_access.as_ref() else { return };
+        let (keep, auto) = (access.keep(), access.auto_login());
+        let prior = current.auth.clone();
+        let (done, signal) = tokio::sync::watch::channel(());
+        let previous = self.retiring.replace(signal);
+        let site = s.clone();
+        tokio::spawn(async move {
+            retire_visit(site, prior).await;
+            wait_for_retirement(previous).await;
+            drop(done);
+        });
+        if let Some(access) = current.auth.web_access.as_mut() { access.suspend(); }
+        current.auth.operation = None;
+        current.auth.interaction = None;
+        if !keep {
+            self.active = None;
+        } else if !auto {
+            self.others.push(self.active.take().unwrap());
+        }
+        self.context = Uuid::new_v4();
+        self.reset_runs(s);
     }
     fn guard(&self, h: &HeaderMap) -> Res<()> {
         if self.web
-            && !h
+            && (h.get_all("x-daydream-context").iter().count() != 1 || !h
                 .get("x-daydream-context")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<Uuid>().ok())
-                .is_some_and(|parsed| ct_eq_bytes(parsed.as_bytes(), self.context.as_bytes()))
+                .is_some_and(|parsed| ct_eq_bytes(parsed.as_bytes(), self.context.as_bytes())))
         {
             return Err(Fault(409, "ACCOUNT_CHANGED"));
         }
         Ok(())
     }
-    fn describe(&self) -> Value {
-        let accounts: Vec<_> = self
-            .others
-            .iter()
-            .map(|a| json!({"id":a.id,"name":a.name}))
-            .collect();
-        json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),"others":accounts})
+    fn remembered(&self) -> impl Iterator<Item=&Profile> {
+        self.profiles.iter().filter(move |profile| {
+            !self.active.iter().chain(&self.others).any(|a| a.id == profile.id)
+        })
     }
-    fn install(mut self, s: &Site, lock: &mut HashMap<String, Browser>, r: &mut Response) {
+    fn selected_profile(&self) -> Option<(Uuid, Option<Arc<web::Route>>)> {
+        let target = self.selected?;
+        let profile = self.profiles.iter().find(|p| p.id == target)?;
+        // A custom login may keep its session without retaining local data.
+        // Its route lives only as long as that particular login.
+        let route = self.others.iter().find(|a| a.id == target)
+            .and_then(|a| a.auth.web_route.clone())
+            .or_else(|| profile.route.clone());
+        Some((target, route))
+    }
+    fn can_reconfigure(&self, target: Uuid) -> bool {
+        self.active.as_ref().is_some_and(|a| a.id == target
+            && a.auth.web_access.as_ref().is_some_and(web::Access::remember))
+            && self.profiles.iter().any(|p| p.id == target)
+    }
+    fn describe(&self) -> Value {
+        let accounts: Vec<_> = self.others.iter()
+            .filter(|a| !self.active.as_ref().is_some_and(|current| current.id == a.id))
+            .map(|a| json!({"id":a.id,"name":a.name,"hasRoute":a.auth.web_route.is_some()}))
+            .chain(self.remembered().map(|a| json!({"id":a.id,"name":a.name,
+                "requiresLogin":true,"hasRoute":a.route.is_some()})))
+            .collect();
+        json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),
+            "selected":self.selected, "others":accounts,
+            "canReconfigure":self.active.as_ref().is_some_and(|a|self.can_reconfigure(a.id))})
+    }
+    fn park(&mut self) {
+        let Some(mut old) = self.active.take() else { return };
+        old.auth.operation = None;
+        old.auth.interaction = None;
+        if let Some(access) = old.auth.web_access.as_mut() {
+            access.suspend();
+            if access.keep() { self.others.push(old); }
+        }
+    }
+    fn install(mut self, s: &Shared, lock: &mut HashMap<String, Browser>, r: &mut Response) {
         self.reset_runs(s);
         self.context = Uuid::new_v4();
+        self.windows = None;
         let until = self
             .others
             .iter()
             .chain(self.active.iter())
             .map(|a| a.auth.expires)
+            .chain(self.profiles.iter().map(|p| p.expires))
             .max()
             .unwrap_or(0);
         if until <= now() {
@@ -128,91 +231,148 @@ impl Browser {
             return;
         }
         let sid = secret();
-        s.set(r, "session", &sid, until.saturating_sub(now()));
-        lock.insert(digest(sid.as_bytes()), self);
+        let key = digest(sid.as_bytes());
+        let transient = self.active.as_ref().and_then(|a| a.auth.web_access.as_ref()).is_some_and(|v| !v.keep());
+        if transient {
+            self.windows = Some(web::windows::Windows::start(s, key.clone(), self.context));
+        }
+        if self.profiles.is_empty() && transient {
+            web::session_cookie(s, r, "session", &sid);
+        } else {
+            s.set(r, "session", &sid, until.saturating_sub(now()));
+        }
+        lock.insert(key, self);
     }
 }
+// A successful account change invalidates the prior browser context before
+// any I/O. Finish its cleanup on the original route before acknowledging the
+// change. Disconnecting the browser must not cancel the cleanup.
+async fn wait_for_retirement(signal: Option<tokio::sync::watch::Receiver<()>>) {
+    if let Some(mut signal) = signal {
+        // Only the retirement task holds a sender. Its drop also releases
+        // waiters if the upstream failed or the runtime cancelled the task.
+        let _ = signal.changed().await;
+    }
+}
+
+async fn retire_visit(site: Shared, prior: Session) {
+    prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
+    if site.product == "traveler" {
+        let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
+    }
+    if site.product == "traveler" || prior.interaction.is_some() || prior.operation.is_some() {
+        let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
+    }
+}
+
 async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Res<Response> {
     s.source(&h)?;
     if s.client.is_empty() {
         return Err(Fault(403, "WEB_DISABLED"));
     }
     let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
-    let mut lock = s.sessions.lock().unwrap();
-    let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
-    if !b.expire() {
-        return Err(Fault(401, "SIGNED_OUT"));
-    }
-    if !b.web {
-        return Err(Fault(403, "WEB_DISABLED"));
-    }
-    if v["action"] == "list" {
-        return Ok(Json(b.describe()).into_response());
-    }
-    b.guard(&h)?;
-    let prior = b.active.as_ref().map(|a| a.auth.clone());
-    match v["action"].as_str() {
-        Some("add") => {
-            if b.others.len() >= 7 {
-                return Err(Fault(409, "ACCOUNT_LIMIT"));
+    let (r, prior, retiring) = {
+        let mut lock = s.sessions.lock().unwrap();
+        let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
+        if v["action"] == "presence" {
+            return web::windows::update(b, &s, &h, &v);
+        }
+        b.restore_web(&s, &h);
+        if !b.expire() {
+            return Err(Fault(401, "SIGNED_OUT"));
+        }
+        if !b.web {
+            return Err(Fault(403, "WEB_DISABLED"));
+        }
+        if v["action"] == "list" {
+            return Ok(Json(b.describe()).into_response());
+        }
+        b.guard(&h)?;
+        let prior = b.active.as_ref().map(|a| a.auth.clone());
+        match v["action"].as_str() {
+            Some("add") => {
+                if b.others.len() + b.remembered().count() >= 7 {
+                    return Err(Fault(409, "ACCOUNT_LIMIT"));
+                }
+                if b.active.is_none() { return Err(Fault(409, "ACCOUNT_CHANGED")); }
+                b.selected = None;
+                b.park();
             }
-            let mut old = b.active.take().ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
-            old.auth.operation = None;
-            old.auth.interaction = None;
-            b.others.push(old);
-        }
-        Some(action @ ("switch" | "forget")) => {
-            let target = hotel::id(&v, "target")?;
-            let index = b
-                .others
-                .iter()
-                .position(|a| a.id == target)
-                .ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
-            let next = b.others.remove(index);
-            if action == "switch"
-                && let Some(mut old) = b.active.replace(next)
-            {
-                old.auth.operation = None;
-                old.auth.interaction = None;
-                b.others.push(old)
+            Some("switch") => {
+                let target = hotel::id(&v, "target")?;
+                if b.active.as_ref().is_some_and(|a| a.id == target) {
+                    return Err(Fault(409, "ACCOUNT_CHANGED"));
+                }
+                let index = b.others.iter().position(|a| a.id == target)
+                    .ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
+                let next = b.others.remove(index);
+                b.park();
+                b.selected = None;
+                b.active = Some(next);
             }
+            Some("reconfigure") => {
+                let target = hotel::id(&v, "target")?;
+                if !b.can_reconfigure(target) { return Err(Fault(409, "ACCOUNT_CHANGED")); }
+                b.park();
+                b.selected = Some(target);
+            }
+            Some("reenter") => {
+                let target = hotel::id(&v, "target")?;
+                if !b.remembered().any(|a| a.id == target) {
+                    return Err(Fault(409, "ACCOUNT_CHANGED"));
+                }
+                b.park();
+                b.selected = Some(target);
+            }
+            Some("deselect") if b.active.is_none() => { b.selected = None; }
+            Some("forget") => {
+                let target = hotel::id(&v, "target")?;
+                if b.active.as_ref().is_some_and(|a| a.id == target)
+                    || (!b.others.iter().any(|a| a.id == target)
+                        && !b.remembered().any(|a| a.id == target))
+                { return Err(Fault(409, "ACCOUNT_CHANGED")); }
+                b.others.retain(|a| a.id != target);
+                b.profiles.retain(|a| a.id != target);
+                if b.selected == Some(target) { b.selected = None; }
+            }
+            Some("clear") => {
+                b.active = None;
+                b.selected = None;
+                b.others.clear();
+                b.profiles.clear();
+            }
+            _ => return Err(Fault(400, "INVALID_COMMAND")),
         }
-        Some("clear") => {
-            b.active = None;
-            b.others.clear();
+        // Removing a parked account neither changes the current authority nor
+        // restarts its running programs. Other tabs may have unsaved work.
+        if v["action"] == "forget" {
+            let mut r = Json(b.describe()).into_response();
+            if b.active.is_none() && b.others.is_empty() && b.profiles.is_empty() {
+                lock.remove(&id);
+                s.set(&mut r, "session", "", 0);
+            }
+            return Ok(r);
         }
-        _ => return Err(Fault(400, "INVALID_COMMAND")),
-    }
-    // Removing a parked account neither changes the current authority nor
-    // restarts its running programs. Other tabs may have unsaved work.
-    if v["action"] == "forget" {
-        let mut r = Json(b.describe()).into_response();
-        if b.active.is_none() && b.others.is_empty() {
-            lock.remove(&id);
-            s.set(&mut r, "session", "", 0);
-        }
-        return Ok(r);
-    }
+        let mut r = Json(json!({"changed":true})).into_response();
+        let mut b = lock.remove(&id).unwrap();
+        let retiring = b.retiring.take();
+        b.install(&s, &mut lock, &mut r);
+        s.set(&mut r, "visit", "", 0);
+        (r, prior, retiring)
+    };
+    wait_for_retirement(retiring).await;
     if let Some(prior) = prior {
-        prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
-        let site = s.clone();
-        tokio::spawn(async move {
-            let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
-            if prior.interaction.is_some(){
-                let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
-            }
-        });
+        let _ = tokio::spawn(retire_visit(s, prior)).await;
     }
-    let mut r = Json(json!({"changed":true})).into_response();
-    let b = lock.remove(&id).unwrap();
-    b.install(&s, &mut lock, &mut r);
     Ok(r)
 }
 
 struct Pending {
+    web_route: Option<Arc<web::Route>>,
+    web_isolation: Option<String>,
+    web_profile: Option<Uuid>,
     legal: Value,
     enrollment: bool,
-    tool_bound: bool,
     tunnel: Option<tls_channel::Window>,
     browser: Option<String>,
     web: bool,
@@ -222,17 +382,19 @@ struct Pending {
     state: String,
     nonce: String,
     verifier: String,
-    gated: bool,
     method: String,
     policy_revision: i64,
 }
 struct Site {
+    native_policy: NativePolicy,
+    native_waiting: Mutex<HashMap<String, native::Waiting>>,
+    web: web::Gateway,
     portal: Option<portal::Portal>,
     web_prefix: String,
     tunnel: bool,
     product: &'static str,
     modes: Vec<String>,
-    identity: Option<String>,
+    identity: String,
     identity_key: String,
     origin: String,
     upstream: String,
@@ -293,6 +455,12 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
     Ok(value)
 }
 impl Site {
+    fn require_native(&self, service: NativeService) -> Res<()> {
+        if self.native_policy.business.revoked || self.native_policy.service(service).revoked {
+            return Err(Fault(503, "SERVICE_REVOKED"));
+        }
+        Ok(())
+    }
     fn subject_budget(&self, subject: &str) -> Arc<device_runtime::Budget> {
         let mut map = self.budgets.lock().unwrap();
         let t = now();
@@ -305,7 +473,7 @@ impl Site {
         entry.1 = t;
         entry.0.clone()
     }
-    async fn fetch_jwk(&self, kid: &str) -> Res<jsonwebtoken::jwk::Jwk> {
+    async fn fetch_jwk(&self, kid: &str, route: Option<&Arc<web::Route>>) -> Res<jsonwebtoken::jwk::Jwk> {
         let bad = || Fault(401, "INVALID_IDENTITY");
         let mut cache = self.jwks_cache.lock().await;
         if let Some((keys, fetched)) = cache.as_ref()
@@ -314,11 +482,7 @@ impl Site {
         {
             return Ok(jwk.clone());
         }
-        let mut res = self
-            .http
-            .get(&self.jwks)
-            .send()
-            .await?
+        let mut res = web::execute(self, route, self.http.get(&self.jwks)).await?
             .error_for_status()?;
         let mut buf = Vec::new();
         while let Some(chunk) = res.chunk().await? {
@@ -332,16 +496,12 @@ impl Site {
         *cache = Some((keys, Instant::now()));
         found.ok_or_else(bad)
     }
-    async fn retire(&self, handle: &str) -> Option<(Option<String>, Option<String>)> {
-        let base = self.identity.as_ref()?;
-        let res = self
-            .http
-            .post(format!("{base}/private/finish"))
+    async fn retire_on(&self, handle: &str, route: Option<&Arc<web::Route>>) -> Option<(Option<String>, Option<String>)> {
+        let base = &self.identity;
+        let request = self.http.post(format!("{base}/private/finish"))
             .header("x-identity-key", &self.identity_key)
-            .json(&json!({"handle":handle}))
-            .send()
-            .await
-            .ok()?;
+            .json(&json!({"handle":handle}));
+        let res = web::execute(self, route, request).await.ok()?;
         if res.status() != StatusCode::NO_CONTENT {
             return None;
         }
@@ -388,6 +548,11 @@ impl Site {
     async fn rpc(&self, session: &Session, command: &str, data: Value) -> Res<Response> {
         self.send(session, command, data, None, false).await
     }
+    async fn confirmed_login(&self, session: &Session) -> Res<Response> {
+        let mut verified = session.clone();
+        verified.confirming = true;
+        self.rpc(&verified, "me", json!({})).await
+    }
     async fn send(
         &self,
         session: &Session,
@@ -415,22 +580,27 @@ impl Site {
         interactive: bool,
         timeout: Duration,
     ) -> Res<Response> {
+        let delivery = command == "sealed" && data["sealed"]["action"] == "send"
+            && session.web_route.is_some() && !session.browser_verified;
         let payload = json!({"subject":session.subject,"authenticated":session.auth_time,"instance":self.instance,"product":self.product,"command":command,"data":data,
-           "fromClientProxy":true,"visitRequired":session.visit_required,"visitEnforced":session.visit_enforced,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
-        let mut res = self
-            .http
-            .post(format!("{}/v2", self.upstream))
+           "fromClientProxy":true,"browserBackend":session.browser_verified,"visitRequired":true,"visitVerified":session.visit_verified,"legalSequence":session.legal_sequence,"pushSession":session.push,"visit":session.operation,"visitReceipt":proof,"visitExpires":session.expires,"interactive":interactive,"confirmedLogin":session.confirming,"ordinaryRestore":session.ordinary_restore,"privacySession":session.interaction.as_ref().map(|i|&i.envelope)});
+        let request = self.http.post(format!("{}/v2", self.upstream))
             .header("x-hotel-key", &self.key)
             .timeout(timeout)
-            .json(&payload)
-            .send()
-            .await?;
+            .json(&payload);
+        let mut res = web::execute(self, session.web_route.as_ref(), request).await
+            .map_err(|e| if delivery && e.1 == "UPSTREAM_UNAVAILABLE" {
+                Fault(502, "DELIVERY_TRANSPORT_LOST")
+            } else { e })?;
         let status = res.status();
         if status.is_redirection() {
             return Err(Fault(502, "UPSTREAM_REDIRECT"));
         }
         let mut buf = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
+        while let Some(chunk) = res.chunk().await.map_err(|e| {
+            if delivery && status.is_success() { Fault(502, "DELIVERY_TRANSPORT_LOST") }
+            else { Fault::from(e) }
+        })? {
             if buf.len() + chunk.len() > MAX_UPSTREAM_JSON_BYTES {
                 return Err(Fault(502, "UPSTREAM_RESPONSE"));
             }
@@ -438,6 +608,9 @@ impl Site {
         }
         let body: Value =
             serde_json::from_slice(&buf).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+        if delivery && body["error"] == "DELIVERY_TRANSPORT_LOST" {
+            return Err(Fault(502, "UPSTREAM_RESPONSE"));
+        }
         Ok((status, Json(body)).into_response())
     }
 }
@@ -488,30 +661,19 @@ pub async fn start(product: &'static str) {
                 && origin.starts_with("https://")),
         "identity tunnel requires a native HTTPS product with internal sign-in"
     );
-    let identity = env::var("IDENTITY_GATEWAY").ok();
-    let identity_key = if identity.is_some() {
-        let secret = required("IDENTITY_KEY");
-        assert!(
-            secret.len() >= 32 && secret != key,
-            "set a separate IDENTITY_KEY"
-        );
-        secret
-    } else {
-        String::new()
-    };
-    assert!(
-        !modes.iter().any(|s| s == "internal") || identity.is_some(),
-        "internal login requires an identity gateway"
+    // Both login methods begin with the hotel's one-use ticket. Neither
+    // the browser nor a native shell receives the provider's raw URL.
+    let identity = required("IDENTITY_GATEWAY");
+    let identity_key = required("IDENTITY_KEY");
+    assert!(identity_key.len() >= 32 && identity_key != key, "set a separate IDENTITY_KEY");
+    assert_eq!(web_url(&identity).unwrap().origin().ascii_serialization(), identity);
+    assert_eq!(authorize, format!("{auth_origin}/auth/v1/oidc/authorize"));
+    assert_eq!(issuer, format!("{auth_origin}/auth/v1/"));
+    assert!(auth_origin.starts_with("https://"));
+    let instance = required("HOTEL_ID").parse().unwrap();
+    let web_gateway = web::Gateway::configure(
+        web, product, &origin, &web_prefix, &auth_origin, instance,
     );
-    if let Some(ref base) = identity {
-        assert_eq!(web_url(base).unwrap().origin().ascii_serialization(), *base);
-        assert_eq!(authorize, format!("{auth_origin}/auth/v1/oidc/authorize"));
-        assert_eq!(issuer, format!("{auth_origin}/auth/v1/"));
-        assert!(auth_origin.starts_with("https://"));
-    }
-    if web {
-        assert_ne!(auth_origin, origin, "isolate authentication origin");
-    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -519,7 +681,16 @@ pub async fn start(product: &'static str) {
         .build()
         .unwrap();
     let portal=portal::configure(web,product,&origin,&auth_origin);
+    let native_policy: NativePolicy = match env::var("NATIVE_SERVICE_POLICY") {
+        Ok(value) => serde_json::from_str(&value).expect("invalid NATIVE_SERVICE_POLICY"),
+        Err(env::VarError::NotPresent) => NativePolicy::default(),
+        Err(_) => panic!("invalid NATIVE_SERVICE_POLICY"),
+    };
+    assert!(native_policy.valid(), "invalid native service lifetime or trust revision");
     let state = Arc::new(Site {
+        native_policy,
+        native_waiting: Mutex::default(),
+        web: web_gateway,
         portal,
         web_prefix,
         tunnel,
@@ -529,7 +700,7 @@ pub async fn start(product: &'static str) {
         identity_key,
         origin,
         upstream,
-        instance: required("HOTEL_ID").parse().unwrap(),
+        instance,
         key,
         client: if web {
             required("OIDC_CLIENT")
@@ -555,6 +726,8 @@ pub async fn start(product: &'static str) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let t = now();
+            native::prune(&reaper);
+            reaper.web.prune(t);
             reaper.pending.lock().unwrap().retain(|_, p| p.expires > t);
             let live_runs: Vec<device_runtime::Sessions> = {
                 let mut sessions = reaper.sessions.lock().unwrap();
@@ -573,26 +746,32 @@ pub async fn start(product: &'static str) {
         }
     });
     let probe_state = state.clone();
-    if probe_state.identity.is_some() {
-        tokio::spawn(async move {
-            probe_identity_readiness(&probe_state).await;
-        });
-    }
+    tokio::spawn(async move {
+        probe_identity_readiness(&probe_state).await;
+    });
     let _community=portal::start(&state).await;
     let app = Router::new()
         .route("/client/info", get(info))
+        .route("/index.html-runtime/browser-worker.js", get(browser_proof::bootstrap))
         .route("/client/legal/{digest}",get(snapshot))
         .route("/client/versions", get(editions::upgrade))
         .route("/client/community", post(portal::control))
         .route("/client/community-open", get(portal::open))
         .route("/client/forge-ui", get(community::route))
         .route("/client/git", post(git::route))
+        .route("/client/native-summary", post(native::summary))
+        .route("/client/native-confirm", post(native::confirm))
         .route("/client/identity-tunnel", get(identity_tunnel))
         .route("/client/privacy-tunnel", get(cloud_consent::tunnel))
-        .route("/client/privacy-activate", post(cloud_consent::activate))
         .route("/client/login", post(login))
         .route("/client/callback", get(callback))
         .route("/client/logout", post(logout))
+        .route("/client/connection", post(web::connect))
+        .route("/client/channel", post(web::channel))
+        .route("/client/cancel", post(web::cancel))
+        .route("/client/confirmation", get(web::confirmation))
+        .route("/client/confirm", post(web::confirm))
+        .route("/client/permissions", get(web::permissions).post(web::revoke))
         .route("/client/accounts", post(accounts))
         .route("/client/rpc", post(call));
     let app = if web {
@@ -635,6 +814,10 @@ async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollme
         .error_for_status()?
         .json()
         .await?;
+    policy_from_ready(s,value)
+}
+
+fn policy_from_ready(s: &Site, value: Value) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>,Value)> {
     if id_check(&value) != Some(s.instance) {
         return Err(Fault(409, "INSTANCE_CHANGED"));
     }
@@ -655,12 +838,51 @@ async fn login_policy(s: &Site) -> Res<(Vec<String>, i64, Option<hotel::enrollme
         value["legal"].clone(),
     ))
 }
+/// Report only sign-in modes supported by the gateway that is actually
+/// serving this product. Issuance, callback and every tunnel operation still
+/// check the live policy; an explicit attempt gets the underlying error.
+async fn advertised_login_policy(
+    s: &Site,
+) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>, Value)> {
+    let mut policy = login_policy(s).await?;
+    if s.tunnel && policy.0.iter().any(|mode| mode == "internal")
+        && !identity_transport_ready(s).await
+    {
+        policy.0.retain(|mode| mode != "internal");
+    }
+    Ok(policy)
+}
+
+async fn identity_transport_ready(s: &Site) -> bool {
+    let base = &s.identity;
+    let Ok(response) = s.http.get(format!("{base}/private/status"))
+        .header("x-identity-key", &s.identity_key)
+        .timeout(Duration::from_secs(2))
+        .send().await
+    else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(status) = response.json::<Value>().await else {
+        return false;
+    };
+    status["product"] == s.product
+        && status["origin"].as_str().is_some_and(|origin| {
+            s.authorize == format!("{origin}/auth/v1/oidc/authorize")
+        })
+        && (!s.tunnel || status["tls"] == true)
+        && (status["visitKeyConfigured"] != true || status["privacyEntryConfigured"] == true)
+}
+
 /// This route carries a second TLS connection. Never derive its destination
 /// from browser input. The product only knows its configured private gateway.
 async fn identity_tunnel(
     State(s): State<Shared>,
     mut request: axum::extract::Request,
 ) -> Res<Response> {
+    s.require_native(NativeService::Identity)?;
     if !s.tunnel || !channel_server::requested(&request) {
         return Err(Fault(403, "TUNNEL_DISABLED"));
     }
@@ -671,7 +893,7 @@ async fn identity_tunnel(
         let pending = s.pending.lock().unwrap();
         let p = pending
             .get(&digest(handle.as_bytes()))
-            .filter(|p| !p.web && p.gated && p.method == "internal" && p.expires > now())
+            .filter(|p| !p.web && p.method == "internal" && p.expires > now())
             .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
         let lease = p
             .tunnel
@@ -685,10 +907,7 @@ async fn identity_tunnel(
     if rev != revision || !allowed.iter().any(|v| v == "internal") {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
     }
-    let base = s
-        .identity
-        .as_deref()
-        .ok_or(Fault(503, "GATEWAY_REQUIRED"))?;
+    let base = &s.identity;
     let reply = s
         .http
         .get(format!("{base}/private/tunnel"))
@@ -741,9 +960,7 @@ fn identity_config_warnings(product: &str, tunnel: bool, status: &Value) -> Vec<
 }
 
 async fn probe_identity_readiness(s: &Site) {
-    let Some(base) = s.identity.as_deref() else {
-        return;
-    };
+    let base = &s.identity;
     let url = format!("{base}/private/status");
     for attempt in 0..3 {
         match s
@@ -803,10 +1020,10 @@ fn browser_auth_flags(b: &mut Browser) -> (bool, bool) {
     if !b.expire() {
         return (false, false);
     }
-    (b.active.is_some(), b.active.is_some() || !b.others.is_empty())
+    (b.active.is_some(), b.active.is_some() || !b.others.is_empty() || !b.profiles.is_empty())
 }
 
-fn session_auth_flags(s: &Site, h: &HeaderMap) -> (bool, bool) {
+fn session_auth_flags(s: &Shared, h: &HeaderMap) -> (bool, bool) {
     let Ok(sid) = cookie(h, &s.name("session")) else {
         return (false, false);
     };
@@ -815,6 +1032,7 @@ fn session_auth_flags(s: &Site, h: &HeaderMap) -> (bool, bool) {
     let Some(b) = lock.get_mut(&id) else {
         return (false, false);
     };
+    b.restore_web(s,h);
     browser_auth_flags(b)
 }
 
@@ -834,15 +1052,27 @@ async fn info(State(s): State<Shared>, h: HeaderMap) -> Res<Json<Value>> {
         {
             cached.clone()
         } else {
-            let (modes, rev, _, legal) = login_policy(&s).await?;
+            let (modes, rev, _, legal) = advertised_login_policy(&s).await?;
             let fresh = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
             *cache = Some((fresh.clone(), Instant::now()));
             fresh
         }
     };
+    if let Some(client) = &s.native {
+        payload["nativeServices"] = json!(s.native_policy);
+        payload["nativeClient"] = json!(client);
+        payload["nativeIssuer"] = json!(s.issuer);
+        let available: Vec<_> = payload["modes"].as_array().into_iter().flatten()
+            .filter(|m| s.require_native(NativeService::Identity).is_ok()
+                && (*m != "internal" || s.tunnel))
+            .cloned().collect();
+        payload["nativeModes"] = json!(available);
+    }
     let (authenticated, has_accounts) = session_auth_flags(&s, &h);
     payload["authenticated"] = json!(authenticated);
     payload["hasAccounts"] = json!(has_accounts);
+    payload["communityOrigin"] = json!(s.portal.as_ref().map(|p| p.origin.as_str()));
+    if !s.client.is_empty() { s.web.describe(&mut payload); }
     Ok(Json(payload))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
@@ -871,8 +1101,43 @@ async fn login(
         return Err(Fault(429, "BUSY"));
     }
     let mode = q.mode.as_deref().unwrap_or("external");
-    let (available, policy_revision, policy, snapshot) = login_policy(&s).await?;
-    let selected=if body.is_empty(){Value::Null}else{serde_json::from_slice::<Value>(&body).map_err(|_|Fault(400,"INVALID_ISSUE"))?["legal"].clone()};
+    let web = !h.contains_key("x-loopback-port");
+    let input = if body.is_empty() { Value::Null } else {
+        serde_json::from_slice::<Value>(&body).map_err(|_| Fault(400, "INVALID_ISSUE"))?
+    };
+    let mut browser = None;
+    let mut profile = None;
+    let mut retiring = None;
+    if web && let Ok(old) = cookie(&h, &s.name("session")) {
+        let id = digest(old.as_bytes());
+        let mut sessions = s.sessions.lock().unwrap();
+        if let Some(b) = sessions.get_mut(&id) {
+            b.restore_web(&s,&h);
+            retiring = b.retiring.clone();
+            if b.expire() {
+                if !b.web || b.active.is_some() { return Err(Fault(409, "ACCOUNT_CHANGED")); }
+                profile = b.selected_profile();
+                browser = Some(id);
+            }
+        }
+    }
+    wait_for_retirement(retiring).await;
+    let web_route = if web {
+        if s.client.is_empty() { return Err(Fault(403, "WEB_DISABLED")); }
+        let expected = input.get("route").map(|v| v.as_str().ok_or(Fault(400,"CONNECTION_FORMAT"))).transpose()?;
+        if let Some((_, Some(route))) = &profile && expected.is_none() {
+            if h.get_all("x-daydream-route").iter().count() > 1 {
+                return Err(Fault(409, "ACCOUNT_CHANGED"));
+            }
+            if h.contains_key("x-daydream-route") { check(&h, "x-daydream-route",&route.id)?; }
+            Some(route.clone())
+        } else {
+            Some(s.web.select(&s, &h, expected, &browser)?)
+        }
+    } else { None };
+    let isolation = (web && s.web.isolated()).then(secret);
+    let (available, policy_revision, policy, snapshot) = web::policy_for(&s, web_route.as_ref()).await?;
+    let selected = input["legal"].clone();
     let legal=if snapshot.is_null(){
       if s.product!="admin"{return Err(Fault(409,"POLICY_NOT_PUBLISHED"))}
       Value::Null
@@ -907,9 +1172,8 @@ async fn login(
         return Err(Fault(403, "WEB_DISABLED"));
     };
     let handle = secret();
-    let web = !h.contains_key("x-loopback-port");
     let tool=if let Some(raw)=h.get("x-hotel-login-tool"){
-        if web || s.product!="traveler" || s.identity.is_none() || raw.as_bytes().len()>512 || h.get_all("x-hotel-login-tool").iter().count()!=1 {
+        if web || s.product!="traveler" || raw.as_bytes().len()>512 || h.get_all("x-hotel-login-tool").iter().count()!=1 {
             return Err(Fault(403,"LOGIN_TOOL_DENIED"));
         }
         let bytes=URL_SAFE_NO_PAD.decode(raw.as_bytes()).map_err(|_|Fault(400,"INVALID_LOGIN_TOOL"))?;
@@ -917,18 +1181,11 @@ async fn login(
         if !selected.valid(){return Err(Fault(400,"INVALID_LOGIN_TOOL"));}
         Some(selected)
     } else {None};
-    let mut browser = None;
-    if web && let Ok(old) = cookie(&h, &s.name("session")) {
-        let id = digest(old.as_bytes());
-        let mut sessions = s.sessions.lock().unwrap();
-        if let Some(b) = sessions.get_mut(&id)
-            && b.expire()
-        {
-            if !b.web || b.active.is_some() {
-                return Err(Fault(409, "ACCOUNT_CHANGED"));
-            }
-            browser = Some(id);
-        }
+    if !web {
+        s.require_native(NativeService::Identity)?;
+    }
+    if !web && mode == "internal" && !s.tunnel {
+        return Err(Fault(403, "IDENTITY_TRANSPORT_UNAVAILABLE"));
     }
     let tunnel = s.tunnel && !web && mode == "internal";
     if tunnel {
@@ -947,9 +1204,11 @@ async fn login(
         }
     }
     let p = Pending {
+        web_route: web_route.clone(),
+        web_isolation: isolation.as_deref().map(|v| digest(v.as_bytes())),
+        web_profile: profile.map(|p| p.0),
         legal,
         enrollment: policy.is_some_and(|p| p.allows(s.product, &s.issuer, &client)),
-        tool_bound: tool.is_some(),
         tunnel: tunnel.then(tls_channel::Window::new),
         web,
         browser,
@@ -958,7 +1217,6 @@ async fn login(
         state: secret(),
         nonce: secret(),
         verifier: secret(),
-        gated: s.identity.is_some(),
         method: mode.to_string(),
         policy_revision,
         expires: now() + 300,
@@ -977,15 +1235,12 @@ async fn login(
             &URL_SAFE_NO_PAD.encode(Sha256::digest(p.verifier.as_bytes())),
         );
     let mut login_expires_at = p.expires.saturating_mul(1000);
-    let mut ticket_expires_at: Option<u64> = None;
-    let gate = if let Some(base) = &s.identity {
-        let resp = s
-            .http
-            .post(format!("{base}/private/grant"))
+    let (gate, ticket_expires_at) = {
+        let base = &s.identity;
+        let request = s.http.post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web,"tool":tool}))
-            .send()
-            .await?;
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web,"tool":tool,"isolation":p.web_isolation}));
+        let resp = web::execute(&s, web_route.as_ref(), request).await?;
         if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
             let err_body = resp.json::<Value>().await.unwrap_or_default();
             if err_body["error"].as_str() == Some("IDENTITY_TLS_NOT_CONFIGURED") {
@@ -1008,29 +1263,37 @@ async fn login(
         if let Some(exp) = v["loginExpiresAt"].as_u64() {
             login_expires_at = login_expires_at.min(exp);
         }
-        ticket_expires_at = v["ticketExpiresAt"]
+        let ticket_expires_at = v["ticketExpiresAt"]
             .as_u64()
             .map(|t| t.min(login_expires_at));
-        Some(format!(
-            "{}/_ddh/start/{id}",
-            u.origin().ascii_serialization()
-        ))
-    } else {
-        None
+        (format!("{}/_ddh/start/{id}", u.origin().ascii_serialization()), ticket_expires_at)
     };
     let mut value = json!({
-        "authorize": gate.as_deref().unwrap_or(u.as_str()),
+        "authorize": gate,
         "mode": mode,
         "loginExpiresAt": login_expires_at,
     });
     if let Some(ticket_exp) = ticket_expires_at {
         value["ticketExpiresAt"] = json!(ticket_exp);
     }
-    if gate.is_some() && h.contains_key("x-loopback-port") {
+    if h.contains_key("x-loopback-port") {
         value["nativeState"] = json!(p.state);
         if tunnel {
             value["nativeIdentityTransport"] = json!("tunnel");
         }
+    }
+    if web {
+        if let Ok(previous) = cookie(&h, &s.name("pending")) {
+            let key = digest(previous.as_bytes());
+            s.web.discard(&key);
+            let old = s.pending.lock().unwrap().remove(&key);
+            if let Some(old) = old && old.web {
+                let _ = s.retire_on(&previous, old.web_route.as_ref()).await;
+            }
+        }
+        s.web.begin(&handle)?;
+        value["loginAttempt"] = json!(digest(handle.as_bytes()));
+        value["webIsolation"] = json!(if isolation.is_some() { "firefox-container" } else { "separate-origin" });
     }
     let inserted = {
         let mut pending = s.pending.lock().unwrap();
@@ -1044,13 +1307,15 @@ async fn login(
     };
     drop(inflight);
     if !inserted {
-        if s.identity.is_some() {
-            let _ = s.retire(&handle).await;
-        }
+        s.web.discard(&digest(handle.as_bytes()));
+        let _ = s.retire_on(&handle, web_route.as_ref()).await;
         return Err(Fault(429, "BUSY"));
     }
     let mut r = Json(value).into_response();
     s.set(&mut r, "pending", &handle, 300);
+    if let Some(isolation) = isolation {
+        s.set(&mut r, "isolation", &isolation, 300);
+    }
     Ok(r)
 }
 #[derive(Deserialize)]
@@ -1093,18 +1358,21 @@ async fn callback(
     Query(q): Query<Callback>,
 ) -> Res<Response> {
     let handle = cookie(&h, &s.name("pending"))?;
-    let pending = s
-        .pending
-        .lock()
-        .unwrap()
-        .remove(&digest(handle.as_bytes()))
-        .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-    let (proof, interaction) = if pending.gated {
-        s.retire(&handle).await.unwrap_or_default()
-    } else {
-        (None, None)
+    let pending = {
+        let key = digest(handle.as_bytes());
+        let mut map = s.pending.lock().unwrap();
+        let current = map.get(&key).ok_or(Fault(401, "LOGIN_EXPIRED"))?;
+        web::verify_isolation(&h, current.web_isolation.as_deref())?;
+        // An old tab must not consume a newer pending login on a state mismatch.
+        if !ct_eq_str(&q.state, &current.state) { return Err(Fault(401, "INVALID_LOGIN")); }
+        map.remove(&key).ok_or(Fault(401, "LOGIN_EXPIRED"))?
     };
-    let (modes, rev, policy, snapshot) = login_policy(&s).await?;
+    let (proof, interaction) = s.retire_on(&handle, pending.web_route.as_ref()).await
+        .ok_or(Fault(503, "GATEWAY_UNAVAILABLE"))?;
+    if !pending.web {
+        s.require_native(NativeService::Identity)?;
+    }
+    let (modes, rev, policy, snapshot) = web::policy_for(&s, pending.web_route.as_ref()).await?;
     if snapshot["digest"]!=pending.legal["issue"]{return Err(Fault(409,"LEGAL_REVIEW_STALE"))}
     if rev != pending.policy_revision || !modes.contains(&pending.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
@@ -1117,20 +1385,23 @@ async fn callback(
     }
     let home = if pending.web { &*s.web_prefix } else { "/" };
     let Some(code) = q.code else {
-        return Ok(Redirect::to(&format!("{home}?cancelled")).into_response());
+        let mut r = Redirect::to(&format!("{home}?cancelled")).into_response();
+        if pending.web {
+            s.web.discard(&digest(handle.as_bytes()));
+            s.set(&mut r, "pending", "", 0);
+            s.set(&mut r, "isolation", "", 0);
+        }
+        return Ok(r);
     };
-    let reply: Value = s
-        .http
-        .post(&s.token)
+    let request = s.http.post(&s.token)
         .form(&[
             ("grant_type", "authorization_code"),
             ("code", &code),
             ("redirect_uri", &pending.redirect),
             ("client_id", &pending.client),
             ("code_verifier", &pending.verifier),
-        ])
-        .send()
-        .await?
+        ]);
+    let reply: Value = web::execute(&s, pending.web_route.as_ref(), request).await?
         .error_for_status()?
         .json()
         .await?;
@@ -1143,7 +1414,7 @@ async fn callback(
     ) {
         return Err(bad());
     }
-    let jwk = s.fetch_jwk(header.kid.as_deref().ok_or_else(bad)?).await?;
+    let jwk = s.fetch_jwk(header.kid.as_deref().ok_or_else(bad)?, pending.web_route.as_ref()).await?;
     let key = DecodingKey::from_jwk(&jwk).map_err(|_| bad())?;
     let mut validation = Validation::new(header.alg);
     validation.set_audience(&[&pending.client]);
@@ -1194,6 +1465,10 @@ async fn callback(
     let guard = (!pending.web && proof.is_some()).then(secret);
     let mut r = Redirect::to(home).into_response();
     let mut session = Session {
+        confirming: false,
+        browser_verified:false,
+        web_route: pending.web_route.clone(),
+        web_access: None,
         legal_sequence:0,
         community: Arc::new(tls_channel::Window::new()),
         push: Uuid::new_v4(),
@@ -1201,9 +1476,7 @@ async fn callback(
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
         ws_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         ordinary_restore: false,
-        visit_required: s.identity.is_some(),
-        tool_bound: pending.tool_bound,
-        visit_enforced: pending.tool_bound,
+        visit_verified: false,
         interaction: cloud_consent::Interactive::create(
             &s,
             &pending,
@@ -1221,8 +1494,12 @@ async fn callback(
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
-    admission["legal"]=pending.legal;
-    let check = s.send(&session, "me", admission, proof, true).await?;
+    admission["legal"]=pending.legal.clone();
+    // Verify admission and redeem the login choices now. The cloud privacy
+    // session is established only by confirmed_login, never by this callback.
+    let mut preview = session.clone();
+    preview.interaction = None;
+    let check = s.send(&preview, "me", admission, proof, true).await?;
     if !check.status().is_success() {
         if pending.web
             && check.status() == axum::http::StatusCode::FORBIDDEN
@@ -1246,12 +1523,10 @@ async fn callback(
     session.legal_sequence=me["legalSequence"].as_i64().unwrap_or(0);
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
-    let preset = me["loginChoices"]["preset"].as_str().unwrap_or("personal");
-    let visit_active = me["visitActive"] == true || has_active_visit(&me["loginChoices"]);
-    let visit_unverified = pending.gated && me["visitConfigured"] == true && !visit_active;
-    let server_enforced = me["visitEnforced"] == true;
-    session.visit_enforced =
-        session_enforces_visit(session.tool_bound, preset, visit_unverified || server_enforced);
+    let visit_active = session.operation.is_some() && me["visitActive"] == true;
+    // Only the private hotel response can attest to the interactive login.
+    // A tool selection and the preset label have no effect on this check.
+    session.visit_verified = me["visitConfigured"] != true || visit_active;
     if !visit_active {
         session.operation = None;
         session.native_guard = None;
@@ -1260,34 +1535,16 @@ async fn callback(
         header.set_sensitive(true);
         r.headers_mut().insert("x-hotel-visit", header);
     }
-    let budget = s.subject_budget(&subject);
-    let mut sessions = s.sessions.lock().unwrap();
-    sessions.retain(|_, p| p.expire());
-    if pending.browser.is_none() {
-        let per_subject = sessions
-            .values()
-            .filter(|b| b.active.as_ref().is_some_and(|a| a.auth.subject == subject))
-            .count();
-        if sessions.len() >= 10000 || per_subject >= MAX_SESSIONS_PER_SUBJECT {
-            return Err(Fault(429, "BUSY"));
-        }
+    if !pending.web {
+        return native::stage(
+            &s, Account { id, name, auth: session }, &me, pending.method, pending.policy_revision, r,
+        );
     }
-    let mut b = match pending.browser {
-        Some(old) => sessions.remove(&old).ok_or(Fault(409, "ACCOUNT_CHANGED"))?,
-        None => Browser::new(pending.web, budget),
-    };
-    b.others.retain(|a| a.id != id);
-    b.active = Some(Account {
-        id,
-        name,
-        auth: session,
-    });
-    b.install(&s, &mut sessions, &mut r);
-    s.set(&mut r, "pending", "", 0);
-    Ok(r)
-}
+    web::stage(&s, &handle, pending, session, id, name, me)
+    }
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     s.source(&h)?;
+    native::cancel(&s, &h).await;
     let mut r = Json(json!({"signedOut":true})).into_response();
     let mut prior = None;
     if let Ok(sid) = cookie(&h, &s.name("session")) {
@@ -1299,40 +1556,68 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
         {
             b.guard(&h)?;
             let mut b = lock.remove(&id).unwrap();
+            // Signing out ends this login only. Saved accounts, including a
+            // matching one beneath a private login, require explicit removal.
             prior = b.active.take().map(|a| a.auth);
             b.install(&s, &mut lock, &mut r);
         }
     }
     if let Some(prior) = prior {
-        prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
-        if s.product=="traveler" {
-            let _ = s.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
-        }
-        if prior.interaction.is_some(){
-            let _ = s.rpc(&prior, "endCloudLogin", Value::Null).await;
-        }
+        let _ = tokio::spawn(retire_visit(s.clone(), prior)).await;
     }
     if let Ok(id) = cookie(&h, &s.name("pending")) {
-        s.pending.lock().unwrap().remove(&digest(id.as_bytes()));
-        s.retire(&id).await;
+        let attempt = digest(id.as_bytes());
+        s.web.discard(&attempt);
+        let pending = s.pending.lock().unwrap().remove(&attempt);
+        if let Some(p) = pending {
+            if let Some(route) = &p.web_route { s.web.retire_candidate(route); }
+            s.retire_on(&id, p.web_route.as_ref()).await;
+        }
     }
     s.set(&mut r, "pending", "", 0);
+    if cookie(&h, &s.name("route")).is_ok() {
+        s.set(&mut r, "route", "", 0);
+    }
+    s.set(&mut r, "visit", "", 0);
+    s.set(&mut r, "isolation", "", 0);
     Ok(r)
 }
-async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Res<Response> {
+// A signed MLS page may contain 2 MiB of encoded commits or welcomes,
+// plus JSON coordinates. Other local control replies stay at 1 MiB.
+fn local_reply_limit(mls: bool) -> usize {
+    if mls { 3 * 1024 * 1024 } else { 1024 * 1024 }
+}
+
+async fn call(State(s): State<Shared>, h: HeaderMap, body: axum::body::Bytes) -> Res<Response> {
     s.source(&h)?;
-    let id = digest(cookie(&h, &s.name("session"))?.as_bytes());
-    let cmd = v["command"].as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
+    if !h.get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok())
+        .and_then(|v|v.split(';').next()).is_some_and(|v|v.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(Fault(415,"INVALID_COMMAND"));
+    }
+    let mut v: Value = serde_json::from_slice(&body).map_err(|_|Fault(400,"INVALID_COMMAND"))?;
+    let inactive = web::inactive(&s,&h,&v);
+    let id = digest(cookie(&h, &s.name("session")).map_err(|e| {
+        if e.1 == "SIGNED_OUT" { Fault(inactive.0,inactive.1) } else { e }
+    })?.as_bytes());
+    let command = v["command"].clone();
+    let cmd = command.as_str().ok_or(Fault(400, "INVALID_COMMAND"))?;
+    if cmd == "me" && let Some(response) = native::accept(&s, &h, &id).await? {
+        return Ok(response);
+    }
     if cmd == "endCloudLogin" {
         return Err(Fault(403, "OPERATION_DENIED"));
     }
     if matches!(cmd, "closeLoginChoice" | "forgetPrivacy") {
         return Err(Fault(403, "HIGHER_PRIVILEGE_REQUIRED"));
     }
-    let (actor, context, generation, runs) = {
+    let (mut actor, context, generation, runs) = {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
+        if !b.web {
+            s.require_native(NativeService::command(cmd))?;
+        }
+        b.restore_web(&s,&h);
         if cmd != "me" {
             b.guard(&h)?;
         }
@@ -1340,15 +1625,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             && !h.contains_key(privacy::GUARD)
             && !h.contains_key(visit::HEADER)
             && !h.contains_key("x-hotel-visit");
-        let current = b.active.as_mut().ok_or(Fault(401, "SIGNED_OUT"))?;
+        let current = b.active.as_mut().ok_or(inactive)?;
         let mut auth = current.auth.clone();
-        // Record whether this session is bound to an identity visit BEFORE stripping
-        // unverified native headers so omitting headers cannot bypass SEC-24 checks.
-        auth.visit_required = auth.visit_required
-            || s.identity.is_some()
-            || auth.operation.is_some()
-            || auth.interaction.is_some()
-            || auth.native_guard.is_some();
+        // A saved cookie alone never restores interactive grants or proofs.
         let privacy_invalid = auth
             .interaction
             .as_ref()
@@ -1357,15 +1636,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             !h.get("x-hotel-visit")
                 .is_some_and(|v| ct_eq_str(&digest(v.as_bytes()), guard))
         });
-        let tampered_native = !b.web
-            && ((h.contains_key("x-hotel-visit") && visit_invalid)
-                || (h.contains_key(privacy::GUARD) && privacy_invalid));
-        auth.visit_enforced = request_enforces_visit(
-            auth.visit_enforced || auth.tool_bound,
-            &h,
-            &v["data"],
-            tampered_native,
-        );
+        auth.visit_verified &= !visit_invalid && !privacy_invalid;
+        validate_tool_request(&h, cmd, &v["data"], b.web)?;
         // Only the per-request clone may mark a cookie-only native restore.
         // Never recover the visit, an approval, or a private run from disk.
         auth.ordinary_restore = native_profile
@@ -1383,6 +1655,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
         // Native clients do not expose the web context header.
         (auth, b.web.then_some(b.context), b.context, b.runs.clone())
     };
+    if context.is_some() && s.web.browser() {
+        if matches!(cmd, "local" | "peer") {
+            return Err(Fault(403, "OPERATION_DENIED"));
+        }
+        browser_proof::verify(&s,&h,&body,generation,cmd,actor.expires)?;
+        actor.browser_verified = true;
+    }
     if cmd == "setLoginPolicy"
         && s.product == "admin"
         && !v["data"]["modes"]
@@ -1391,23 +1670,85 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     {
         return Err(Fault(409, "ADMIN_LOCKOUT"));
     }
-    let local = context.is_some() && s.product == "traveler";
+    if cmd == "setLoginPolicy" && s.product == "admin"
+        && v["data"]["modes"].as_array().is_some_and(|a| a.iter().any(|m| m == "internal"))
+        && s.modes.iter().any(|m| m == "internal")
+        && !identity_transport_ready(&s).await
+    {
+        return Err(Fault(503, "IDENTITY_TRANSPORT_UNAVAILABLE"));
+    }
+    if context.is_some() {
+        if actor.web_route.is_none() { return Err(Fault(401, "SIGNED_OUT")); }
+        web::check_access(&s, &actor, &h, cmd, &v["data"])?;
+        if cmd == "manageLocalPermissions" {
+            let mut sessions = s.sessions.lock().unwrap();
+            let b = sessions.get_mut(&id).filter(|b| b.context == generation)
+                .ok_or(Fault(409,"ACCOUNT_CHANGED"))?;
+            let access = b.active.as_mut().and_then(|a| a.auth.web_access.as_mut())
+                .ok_or(Fault(401,"SIGNED_OUT"))?;
+            return access.management(&v["data"]);
+        }
+    }
+    let local = context.is_some() && s.product == "traveler" && !s.web.browser();
+    if local {
+        runs.preflight(cmd, &v["data"]).map_err(|e| Fault(403, e))?;
+    }
     let still_active = || -> Res<()> {
         let mut lock = s.sessions.lock().unwrap();
         let b = lock.get_mut(&id).ok_or(Fault(401, "SIGNED_OUT"))?;
         b.expire();
-        if b.active.is_none() || b.context != generation {
+        if b.active.is_none() || b.context != generation
+            || actor.web_access.as_ref().is_some_and(|prior| {
+                !b.active.as_ref().and_then(|a| a.auth.web_access.as_ref())
+                    .is_some_and(|current| current.unchanged(prior))
+            })
+        {
             return Err(Fault(409, "ACCOUNT_CHANGED"));
         }
         Ok(())
     };
-    if cmd=="versionChannel" && local {
+    if cmd=="versionChannel" && context.is_some() && s.product=="traveler" {
         return editions::issue(s,id,actor,generation,v["data"]["bindings"].clone());
     }
     if cmd=="watchEditions" && (context.is_some() || s.product!="traveler") {
         return Err(Fault(403,"OPERATION_DENIED"));
     }
     let failure = |e| Fault(403, e);
+    // A device worker obtains authorization directly. The same request is
+    // checked in the browser backend or in this compatibility session.
+    // Never forward a local-device authorization to the cloud.
+    if cmd=="roomDevice" {
+        let data=&v["data"];
+        let denied=|| Fault(403, "OPERATION_DENIED");
+        if context.is_none() || s.product!="traveler" || (!local && !actor.browser_verified) {
+            return Err(denied());
+        }
+        let op=data["op"].as_str().ok_or_else(denied)?;
+        let nonce=data["nonce"].as_str().ok_or_else(denied)?;
+        let device=data["device"].as_str().ok_or_else(denied)?;
+        if [nonce,device].iter().any(|id| Uuid::parse_str(id).is_err()) {return Err(denied())}
+        let args=&data["args"];
+        if local {
+            runs.verify_web_room_device(op,data,args).map_err(failure)?;
+        } else if !data["requestDigest"].as_str().is_some_and(|hash|hash.len()==64&&hash.bytes().all(|b|b.is_ascii_hexdigit()))
+            || data.get("ref").is_some_and(|v|*v!=true)
+            || !data.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"op"|"nonce"|"device"|"args"|"ref"|"requestDigest")))
+            || !args.as_object().is_some_and(|o|o.keys().all(|k|k=="groupIdB64")){
+            return Err(denied());
+        }
+        still_active()?;
+        let mut reply=json!({"approved":true,"nonce":nonce,"op":op,"device":device});
+        if let Some(group)=args.get("groupIdB64") { reply["groupIdB64"]=group.clone(); }
+        return Ok(Json(reply).into_response());
+    }
+    let mls_ticket = if local {
+        device_runtime::Sessions::mls_ticket(cmd, &v["data"])
+    } else {
+        None
+    };
+    if local {
+        runs.verify_business(cmd,&mut v["data"]).map_err(failure)?;
+    }
     if cmd=="peer"{
         if !local{return Err(Fault(403,"OPERATION_DENIED"))}
         let request=&v["data"];
@@ -1440,7 +1781,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             still_active()?;
             if !response.status().is_success() {
                 if response.status().is_client_error() {
-                    runs.forget(&check["dream"])
+                    runs.forget_checked(&check)
                 }
                 return Ok(response);
             }
@@ -1460,7 +1801,18 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     if cmd=="pushListen"{
         return listen::listen(s,id,actor).await
     }
-    let response = s.rpc(&actor, cmd, v["data"].clone()).await?;
+    if local && cmd == "close" {
+        runs.close_view(&v["data"]).map_err(failure)?;
+    }
+    let response = match s.rpc(&actor, cmd, device_runtime::remote_data(cmd, &v["data"])).await {
+        Err(e @ Fault(502, "DELIVERY_TRANSPORT_LOST")) if local && cmd == "sealed" => {
+            still_active()?;
+            let ticket = mls_ticket.as_deref().ok_or(Fault(403, "OPERATION_DENIED"))?;
+            runs.lost_room_receipt(ticket, &v["data"]).map_err(failure)?;
+            return Err(e);
+        }
+        result => result?,
+    };
     still_active()?;
     if cmd == "pushDevice" && v["data"]["op"] == "forget" && response.status().is_success() {
         actor.push_wake.send_modify(|n| *n = n.wrapping_add(1));
@@ -1468,22 +1820,58 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
     if matches!(cmd, "setLoginPolicy" | "legalPublish") && response.status().is_success() {
         *s.info_cache.lock().await = None;
     }
-    if local && matches!(cmd, "open" | "check" | "revoke" | "close" | "legalWithdraw") {
+    if context.is_some() && s.product=="traveler"
+        && (mls_ticket.is_some() || matches!(cmd, "open" | "check" | "revoke" | "legalWithdraw")) {
         let status = response.status();
+        if cmd == "mlsSubmitCommit" && status == StatusCode::CONFLICT && let Some(ticket) = mls_ticket.as_deref() {
+            let bytes = axum::body::to_bytes(response.into_body(), local_reply_limit(true))
+                .await.map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
+            still_active()?;
+            if value["error"] == "MLS_EPOCH_CONFLICT" {
+                runs.mls_conflict(ticket, &v["data"], &value).map_err(failure)?;
+            }
+            still_active()?;
+            return Ok((status, Json(value)).into_response());
+        }
         if status.is_success() {
-            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            let bytes = axum::body::to_bytes(response.into_body(), local_reply_limit(mls_ticket.is_some()))
                 .await
                 .map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
             let mut value: Value =
                 serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
-            runs.accepted(cmd, &v["data"], &mut value)
-                .await
-                .map_err(failure)?;
+            if cmd == "open" {
+                actor.web_access.as_ref().ok_or(Fault(401,"SIGNED_OUT"))?.check_package(&value["result"])?;
+            }
+            if cmd == "check" { web::device_answer(&actor, &v["data"], &mut value)?; }
+            if let Some(ticket) = mls_ticket {
+                still_active()?;
+                runs.accepted_mls(&ticket, cmd, &v["data"], &value).map_err(failure)?;
+            } else if local {
+                runs.accepted(cmd, &v["data"], &mut value)
+                    .await
+                    .map_err(failure)?;
+            }
             still_active()?;
             return Ok((status, Json(value)).into_response());
         }
-        if status.is_client_error() && matches!(cmd, "check" | "open") {
-            runs.forget(&v["data"]["dream"])
+        if local && status.is_client_error() && cmd == "check" {
+            // A denied device operation must stop its own flow without
+            // terminating unrelated work while the package remains valid.
+            if cmd=="check" && status==StatusCode::FORBIDDEN
+                && let Some(base)=runs.revoke_device_probe(&v["data"])
+                && let Ok(reply)=s.rpc(&actor,"check",base.clone()).await
+                && reply.status().is_success()
+                && let Ok(bytes)=axum::body::to_bytes(reply.into_body(),16384).await
+                && let Ok(mut verified)=serde_json::from_slice::<Value>(&bytes)
+                && matches!(verified["state"].as_str(),Some("CURRENT"|"UPDATE_AVAILABLE"))
+                && verified["epoch"]==base["epoch"]
+                && runs.accepted("check",&base,&mut verified).await.is_ok()
+            {
+                still_active()?;
+                return Ok(response)
+            }
+            runs.forget_checked(&v["data"])
         }
     }
     if cmd == "me"
@@ -1497,45 +1885,45 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Re
             serde_json::from_slice(&bytes).map_err(|_| Fault(502, "UPSTREAM_RESPONSE"))?;
         still_active()?;
         me["context"] = json!(context);
+        me["route"] = json!(actor.web_route.as_ref().map(|r| &r.id));
+        if let Some(access) = &actor.web_access { access.describe(&mut me); }
         return Ok(Json(me).into_response());
     }
     Ok(response)
 }
 
-fn has_active_visit(choices: &Value) -> bool {
-    choices["cloudPrivacy"] == true
-        || choices["preset"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && s != "personal")
-        || choices["cloudAllowed"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-}
-
-fn session_enforces_visit(tool_bound: bool, preset: &str, visit_unverified: bool) -> bool {
-    visit_unverified || tool_bound || preset == "script"
-}
-
-fn request_enforces_visit(
-    session_enforced: bool,
-    headers: &HeaderMap,
-    data: &Value,
-    tampered_native: bool,
-) -> bool {
-    session_enforced
-        || data.get("pairedReader").is_some()
-        || headers.contains_key("x-hotel-automation")
-        || tampered_native
-}
-
-#[cfg(test)]
-fn clears_visit_operation(scope: Option<&str>) -> bool {
-    matches!(scope, Some("all" | "cloudPrivacy"))
+// A paired reader uses a separate, read-only native protocol. Both markers
+// must travel together. The cloud validates the precise object, run and proof.
+fn validate_tool_request(h: &HeaderMap, cmd: &str, data: &Value, web: bool) -> Res<()> {
+    let paired = data.get("pairedReader").is_some();
+    let header = h.get("x-hotel-automation");
+    if !paired && header.is_none() {
+        return Ok(());
+    }
+    if !web && paired && data["pairedReader"].is_object()
+        && header.is_some_and(|v| v == "1")
+        && h.get_all("x-hotel-automation").iter().count() == 1
+        && matches!(cmd, "startPrivacyRun" | "privacyRead" | "cancelPrivacy" | "endPrivacyRun")
+    {
+        return Ok(());
+    }
+    Err(Fault(403, "LOGIN_PERMISSION_DENIED"))
 }
 
 #[cfg(test)]
 mod visit_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_mls_pages_fit_without_expanding_other_control_responses() {
+        use axum::body::{Body, to_bytes};
+        let page = vec![b'x'; 2 * 1024 * 1024 + 4096];
+        assert!(to_bytes(Body::from(page.clone()), local_reply_limit(true)).await.is_ok());
+        assert!(to_bytes(Body::from(page), local_reply_limit(false)).await.is_err());
+        let oversized = Body::from(vec![0u8; local_reply_limit(true) + 1]);
+        assert!(to_bytes(oversized, local_reply_limit(true)).await.is_err());
+        assert!(local_reply_limit(true) <= MAX_UPSTREAM_JSON_BYTES);
+    }
 
     #[tokio::test]
     async fn role_rejection_retains_error_and_safe_navigation() {
@@ -1550,66 +1938,20 @@ mod visit_tests {
         }
     }
     #[test]
-    fn v2_preset_and_granular_capabilities_retain_visit_operation() {
-        assert!(!has_active_visit(&json!({"cloudPrivacy": false, "localPrivacy": false, "device": false})));
-        assert!(has_active_visit(&json!({"cloudPrivacy": true, "localPrivacy": false, "device": false})));
-        assert!(has_active_visit(&json!({"cloudPrivacy": false, "preset": "temporary", "cloudAllowed": []})));
-        assert!(has_active_visit(&json!({"cloudPrivacy": false, "preset": "incognito", "cloudAllowed": []})));
-        assert!(has_active_visit(&json!({"cloudPrivacy": false, "cloudAllowed": ["studioPublish"]})));
-        assert!(clears_visit_operation(Some("all")));
-        assert!(clears_visit_operation(Some("cloudPrivacy")));
-        assert!(!clears_visit_operation(Some("studioPublish")));
-        assert!(!clears_visit_operation(Some("cloudPrivacyRead")));
-        assert!(!clears_visit_operation(Some("payment")));
-        assert!(!clears_visit_operation(Some("localPrivacy")));
-        assert!(!clears_visit_operation(Some("device")));
-    }
-
-    #[test]
-    fn provenance_enforces_script_tool_and_automation_without_trusting_body_flags() {
-        assert!(!session_enforces_visit(false, "personal", false));
-        assert!(!session_enforces_visit(false, "temporary", false));
-        assert!(!session_enforces_visit(false, "incognito", false));
-        assert!(!session_enforces_visit(false, "custom", false));
-        assert!(session_enforces_visit(false, "script", false));
-        assert!(session_enforces_visit(true, "personal", false));
-        assert!(session_enforces_visit(true, "custom", false));
-        // Stripping or tampering `&visit=` on an identity-gated callback MUST fail closed.
-        assert!(session_enforces_visit(false, "personal", true));
-
-        let empty_headers = HeaderMap::new();
-        assert!(!request_enforces_visit(
-            false,
-            &empty_headers,
-            &json!({"interactive": true}),
-            false
-        ));
-        assert!(request_enforces_visit(
-            true,
-            &empty_headers,
-            &json!({"interactive": true}),
-            false
-        ));
-        assert!(request_enforces_visit(
-            false,
-            &empty_headers,
-            &json!({"pairedReader": {"pair": "1"}, "interactive": true}),
-            false
-        ));
-        let mut auto_headers = HeaderMap::new();
-        auto_headers.insert("x-hotel-automation", HeaderValue::from_static("1"));
-        assert!(request_enforces_visit(
-            false,
-            &auto_headers,
-            &json!({"interactive": true}),
-            false
-        ));
-        assert!(request_enforces_visit(
-            false,
-            &empty_headers,
-            &json!({"interactive": true}),
-            true
-        ));
+    fn paired_requests_are_bound_to_the_read_protocol_not_the_login_preset() {
+        let body = json!({"interactive": true});
+        let reader = json!({"pairedReader":{"pair":"fixture"}, "interactive":true});
+        let mut h = HeaderMap::new();
+        assert!(validate_tool_request(&h, "publish", &body, false).is_ok());
+        assert!(validate_tool_request(&h, "privacyRead", &reader, false).is_err());
+        h.insert("x-hotel-automation", HeaderValue::from_static("1"));
+        assert!(validate_tool_request(&h, "publish", &body, false).is_err());
+        assert!(validate_tool_request(&h, "privacyRead", &body, false).is_err());
+        assert!(validate_tool_request(&h, "check", &reader, false).is_err());
+        assert!(validate_tool_request(&h, "privacyRead", &reader, true).is_err());
+        assert!(validate_tool_request(&h, "privacyRead", &reader, false).is_ok());
+        h.append("x-hotel-automation", HeaderValue::from_static("1"));
+        assert!(validate_tool_request(&h, "privacyRead", &reader, false).is_err());
     }
 
     #[test]
@@ -1643,6 +1985,10 @@ mod visit_tests {
             id: Uuid::new_v4(),
             name: "Alice".to_owned(),
             auth: Session {
+                confirming: false,
+                browser_verified:false,
+                web_route: None,
+                web_access: None,
                 legal_sequence: 1,
                 community: Arc::new(tls_channel::Window::new()),
                 push: Uuid::new_v4(),
@@ -1651,9 +1997,7 @@ mod visit_tests {
                 ws_slots: Arc::new(tokio::sync::Semaphore::new(1)),
                 interaction: None,
                 ordinary_restore: false,
-                visit_required: false,
-                tool_bound: false,
-                visit_enforced: false,
+                visit_verified: true,
                 operation: None,
                 native_guard: None,
                 subject: "alice".to_owned(),

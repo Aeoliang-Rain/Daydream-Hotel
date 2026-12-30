@@ -3,9 +3,9 @@ import { FluentProvider, webLightTheme } from "@fluentui/react-components";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NumberStepper } from "../../../packages/ui/src/primitives";
 import type { Account } from "../../../platform/sdk/src/client";
 import { sdkVersion } from "../../../platform/sdk/src/index";
+import { NumberStepper } from "./NumberStepper";
 
 const rpcMock = vi.fn();
 const postMock = vi.fn();
@@ -101,7 +101,114 @@ describe("Web UI, Performance & Requirement regressions", () => {
     }
   });
 
-  it("LoginMethods filters internal mode on Web (B1) and preserves legal receipt on cancel (B4, C5.5)", async () => {
+  it.each([
+    "cancel",
+    "cancel-retry",
+    "deadline",
+    "ticket",
+    "LOGIN_CANCELLED",
+    "LOGIN_EXPIRED",
+    "LOGIN_SUPERSEDED",
+    "ACCOUNT_CHANGED",
+    "CONNECTION_EXPIRED",
+  ])("requires a fresh Web route after %s during internal sign-in", async (reason) => {
+    vi.useFakeTimers();
+    const reset = vi.fn();
+    const previous = import.meta.env.VITE_PRODUCT;
+    import.meta.env.VITE_PRODUCT = "admin";
+    const route = "r".repeat(43);
+    const loginAttempt = "a".repeat(64);
+    const approvalOrigin = "https://id.example.test";
+    const authorize = `${approvalOrigin}/_ddh/start/${"t".repeat(43)}`;
+    const webSite = {
+      architecture: "compatibility" as const,
+      site: "hotel" as const,
+      approvalOrigin,
+      instance: baseAccount.instance,
+      connection: { entry: "https://hotel.example.test", proxies: [], headers: [], cookies: [] },
+      webIsolation: "separate-origin" as const,
+    };
+    const popup = {
+      opener: window as Window | null,
+      closed: false,
+      close: vi.fn(),
+      location: { replace: vi.fn() },
+    };
+    const open = vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+    if (reason === "CONNECTION_EXPIRED") postMock.mockRejectedValueOnce(Error(reason));
+    postMock.mockResolvedValueOnce({
+      mode: "internal",
+      loginAttempt,
+      authorize,
+      ticketExpiresAt: Date.now() + 1000,
+      loginExpiresAt: Date.now() + 3000,
+      webIsolation: webSite.webIsolation,
+    });
+    if (reason === "cancel-retry") postMock.mockRejectedValueOnce(Error("REQUEST_TIMEOUT"));
+    postMock.mockResolvedValueOnce({ cancelled: true });
+    const ended = reason.startsWith("LOGIN_") || reason === "ACCOUNT_CHANGED";
+    rpcMock.mockRejectedValue(Error(ended ? reason : "SIGNED_OUT"));
+    try {
+      render(
+        <LoginMethods
+          webSite={webSite}
+          route={route}
+          available={["internal"]}
+          onChange={vi.fn()}
+          reset={reset}
+        />,
+      );
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "内置认证" }));
+      });
+      expect(postMock).toHaveBeenCalledWith(
+        "login?mode=internal",
+        expect.objectContaining({ route }),
+      );
+      expect(popup.opener).toBeNull();
+      if (reason === "CONNECTION_EXPIRED") {
+        expect(popup.close).toHaveBeenCalled();
+        expect(rpcMock).not.toHaveBeenCalled();
+      } else {
+        expect(popup.location.replace).toHaveBeenCalledWith(authorize);
+        expect(rpcMock).toHaveBeenCalledWith("me", { loginAttempt }, expect.any(AbortSignal));
+      }
+      if (reason === "cancel-retry") {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "取消登录" }));
+        });
+        expect(reset).not.toHaveBeenCalled();
+        expect(screen.queryByRole("button", { name: /内置认证|重新发起登录/ })).toBeNull();
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "重试取消登录" }));
+        });
+        expect(postMock.mock.calls.slice(1)).toEqual([
+          ["cancel", { loginAttempt }],
+          ["cancel", { loginAttempt }],
+        ]);
+      } else if (reason === "cancel" || reason === "deadline" || reason === "ticket") {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(reason === "deadline" ? 3000 : 1000);
+        });
+        if (reason !== "deadline") {
+          const name = reason === "ticket" ? "取消并重新核对连接" : "取消登录";
+          await act(async () => {
+            fireEvent.click(screen.getByRole("button", { name }));
+          });
+        }
+        expect(postMock).toHaveBeenLastCalledWith("cancel", { loginAttempt });
+        expect(postMock).toHaveBeenCalledTimes(2);
+      } else {
+        expect(postMock).toHaveBeenCalledTimes(1);
+      }
+      expect(reset).toHaveBeenCalledTimes(1);
+    } finally {
+      open.mockRestore();
+      import.meta.env.VITE_PRODUCT = previous;
+    }
+  });
+
+  it("shows only enabled Web login modes and preserves the legal receipt on cancel", async () => {
     nativeFlag.value = false;
     const policy = {
       digest: "d".repeat(64),
@@ -127,14 +234,14 @@ describe("Web UI, Performance & Requirement regressions", () => {
         reset={vi.fn()}
       />,
     );
-    expect(screen.queryByRole("button", { name: "内置认证" })).toBeNull();
+    expect(screen.getByRole("button", { name: "内置认证" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "外部认证" })).toBeTruthy();
 
     rerender(
       <LoginMethods policy={policy} available={["internal"]} onChange={vi.fn()} reset={vi.fn()} />,
     );
-    expect(screen.getByText(/此酒店当前仅支持原生客户端登录/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "内置认证" })).toBeNull();
+    expect(screen.getByRole("button", { name: "内置认证" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "外部认证" })).toBeNull();
     cleanup();
 
     // Uninitialized legal on Traveler shows friendly hint card instead of dead-gray buttons (C3)
@@ -333,6 +440,40 @@ describe("Web UI, Performance & Requirement regressions", () => {
     "StoragePanel keeps audit details accessible with database size $size (REQ-05)",
     async ({ size, hour, expected }) => {
       rpcMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "reviewCleanup") {
+          return {
+            plan: "preview-only",
+            estimated: 0,
+            shared: 1,
+            staged: 1,
+            expired: 1,
+            references: 2,
+            objects: 0,
+            candidates: [
+              {
+                id: "0123456789abcdef",
+                traveler: "owner-a",
+                dream: "library",
+                bytes: 4096,
+                estimated: 0,
+                shared: 1,
+                staged: 2,
+                quarantined: false,
+                references: [
+                  { file: "file-a", part: -1, kind: "image/png", reason: "expired", room: null },
+                  {
+                    file: "file-b",
+                    part: 0,
+                    kind: "image/png",
+                    reason: "unreferenced",
+                    room: "chat",
+                  },
+                ],
+              },
+            ],
+            protected: [{ file: "saved", point: null, captured: null, bytes: 4, locked: null }],
+          };
+        }
         if (cmd === "fileStorage") {
           return {
             thresholds: null,
@@ -359,6 +500,7 @@ describe("Web UI, Performance & Requirement regressions", () => {
             places: 0,
             references: 0,
             reclaimable: 0,
+            stagingOverlap: 4096,
             target: null,
             previewCache: { bytes: 0, entries: 0, maxBytes: 1024, hits: 0 },
             metrics: {
@@ -368,6 +510,7 @@ describe("Web UI, Performance & Requirement regressions", () => {
               metadata: 0,
               historical: 0,
               staged: 0,
+              reservedChunks: 4096,
               audit: 0,
               source: 0,
               packages: 0,
@@ -416,7 +559,7 @@ describe("Web UI, Performance & Requirement regressions", () => {
                   at: "2026-12-22T00:03:00Z",
                   actor: null,
                   action: "verifyPoint",
-                  detail: { point: "legacy", valid: false, problem: "CHECK_FAILED", repairs: 0 },
+                  detail: { point: "damaged", valid: false, problem: "CHECK_FAILED", repairs: 0 },
                 },
                 {
                   at: "2026-12-22T00:04:00Z",
@@ -460,8 +603,21 @@ describe("Web UI, Performance & Requirement regressions", () => {
       expect(database?.textContent?.includes("每小时采样")).toBe(hour !== null);
       expect(rpcMock.mock.calls.find(([c]) => c === "fileStorage")?.[1]).toMatchObject({
         includeTables: false,
-        allowPendingDatabaseSize: true,
+        state: "live",
+        role: "owner",
       });
+      expect(screen.getByText(/其中 4 KiB 仍有上传暂存引用/)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "预览可清理空间" }));
+      const candidate = await screen.findByText(/对象 0123456789ab · 4 KiB/);
+      expect(candidate.textContent).toContain("本批移除 2 条引用 · 可回收 0 B");
+      fireEvent.click(candidate);
+      expect(screen.getByText("仍有 2 条上传暂存引用。")).toBeTruthy();
+      expect(screen.getByText(/附件 file-a · image\/png · 基础缩略图 · 已过期或取消/)).toBeTruthy();
+      expect(
+        screen.getByText(/附件 file-b · image\/png · 分片 0 · 无引用 · 会话 chat/),
+      ).toBeTruthy();
+      expect(screen.getByText(/附件 saved · 4 B · 受保留规则保护/)).toBeTruthy();
+      expect(rpcMock.mock.calls.some(([cmd]) => cmd === "cleanStorage")).toBe(false);
       expect(queued).toContain(
         "恢复点 point-a · 任务号 job-1 · 已入队 · 已核对 0 项 · 已修复 0 项",
       );
@@ -473,8 +629,8 @@ describe("Web UI, Performance & Requirement regressions", () => {
       expect(screen.getByText(/任务号 job-2/).textContent).toContain(
         "校验通过 · 已核对 15 项 · 已修复 2 项",
       );
-      expect(screen.getByText(/恢复点 legacy/).textContent).toBe(
-        "恢复点 legacy · 校验未通过 · 已修复 0 项 · CHECK_FAILED",
+      expect(screen.getByText(/恢复点 damaged/).textContent).toBe(
+        "恢复点 damaged · 校验未通过 · 已修复 0 项 · CHECK_FAILED",
       );
       expect(screen.getByText("恢复点 unknown")).toBeTruthy();
       const other = screen.getByText("新建保护点").closest(".panel")?.textContent;
@@ -482,6 +638,28 @@ describe("Web UI, Performance & Requirement regressions", () => {
       expect(other).not.toMatch(/任务号|校验通过|已核对/);
     },
   );
+
+  it("shows a delegated empty guard without offering hotel-wide controls", async () => {
+    rpcMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "points") {
+        return [
+          {
+            id: "project-guard",
+            captured: "2026-12-22T00:00:00Z",
+            guardKind: "import",
+            records: 0,
+          },
+        ];
+      }
+      throw Error(cmd);
+    });
+    render(<History dream={baseAccount.id} run={vi.fn()} delegated />);
+    expect(await screen.findByText(/导入前空保护点/)).toBeTruthy();
+    expect(screen.getByText(/此时梦境为空/)).toBeTruthy();
+    expect(screen.getByText(/project-guard · 0 条记录/)).toBeTruthy();
+    expect(screen.queryByText("创建全酒店保护点")).toBeNull();
+    expect(rpcMock.mock.calls.map(([cmd]) => cmd)).toEqual(["points"]);
+  });
 
   it("RecoveryPanel hydrates activeVerifyJobs from checkpointStatus on mount (REQ-10)", async () => {
     const pointId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -619,7 +797,7 @@ describe("Web UI, Performance & Requirement regressions", () => {
 
     render(<AdminView account={{ ...baseAccount, product: "admin" }} run={(fn) => void fn()} />);
     await waitFor(() => {
-      expect(rpcMock).toHaveBeenCalledWith("catalog");
+      expect(rpcMock).toHaveBeenCalledWith("catalog", { q: "", offset: 0, limit: 25 });
     });
     // Only default catalog tab mounts -> no loginPolicy/offlinePolicy/fileStorage/points/sdkPolicy storm!
     const initialCommands = rpcMock.mock.calls.map(([c]) => c);

@@ -12,7 +12,7 @@ pub(super) fn inspect(
     key: &str,
 ) -> Outcome<reqwest::RequestBuilder> {
     let data = source(c, binding);
-    if c.automation.proof(key).is_none()
+    if c.automation.grant(key).is_err()
         || !data["source"].is_string()
         || !data["purpose"].is_string()
     {
@@ -34,10 +34,10 @@ pub(super) fn task(c: &Connection, a: &Action) -> Outcome<Value> {
         return Ok(a.args.clone());
     }
     let data = source(c, &a.scope.binding);
-    if c.automation.proof(&a.key).is_none() || !data["purpose"].is_string() || a.args != json!({}) {
+    if c.automation.grant(&a.key).is_err() || !data["purpose"].is_string() || a.args != json!({}) {
         return Err(denied());
     }
-    Ok(json!({"purpose":data["purpose"],"automatic":c.choices.allows_local_permission(crate::login_policy::LoginPermission::ForegroundMicrophone)}))
+    Ok(json!({"purpose":data["purpose"],"automatic":c.automation.proof(&a.key).is_some() && c.choices.allows_local_permission(crate::login_policy::LoginPermission::ForegroundMicrophone)}))
 }
 pub(super) fn valid(c: &Connection, id: &str) -> bool {
     c.automation
@@ -46,11 +46,10 @@ pub(super) fn valid(c: &Connection, id: &str) -> bool {
         .find(|v| v.id == id && v.leased)
         .is_some_and(|v| {
             v.job["kind"] != KIND
-                || (c.automation.proof(&v.grant).is_some()
-                    && v.job["input"]["automatic"]
-                        == c.choices.allows_local_permission(
+                || (v.job["input"]["automatic"]
+                        == (c.automation.proof(&v.grant).is_some() && c.choices.allows_local_permission(
                             crate::login_policy::LoginPermission::ForegroundMicrophone,
-                        )
+                        ))
                     && c.automation.grant(&v.grant).is_ok_and(|(_, g)| {
                         source(c, &g.scope.binding)["purpose"] == v.job["input"]["purpose"]
                     }))

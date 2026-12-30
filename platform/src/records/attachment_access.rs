@@ -39,13 +39,13 @@ impl Access<'_> {
         direct_access(resource)?;
         let data = json!({"epoch":self.epoch,"resource":db,"digest":self.package});
         let ctx = context(t, self.actor, app, self.epoch, self.manifest, &data).await?;
-        if ctx.table(row.get(1))?.share == Sharing::Personal {
+        if !ctx.table(row.get(1))?.permission.all_members() {
             return Err(MISSING);
         }
         ctx.lock(t, false).await?;
         t.query_opt("SELECT FROM managed_item i JOIN live_record_size l ON (l.traveler_id,l.dream_id,l.k)=(i.owner,i.dream,i.ledger)
-          WHERE i.id=$1 AND i.owner=$2 AND i.dream=$3 AND (i.owner=$4 OR $5=ANY(i.readers)) FOR SHARE OF i",
-          &[&linked,&owner,&app,&self.actor,&ctx.member]).await?.ok_or(MISSING)?;
+          WHERE i.id=$1 AND i.owner=$2 AND i.dream=$3 FOR SHARE OF i",
+          &[&linked,&owner,&app]).await?.ok_or(MISSING)?;
         self.allowed(t, "read").await
     }
     async fn set(&self, t: &Transaction<'_>, op: &Value) -> Res<Value> {
@@ -80,7 +80,8 @@ impl Access<'_> {
             && t.query(
                 "SELECT FROM app_member m JOIN traveler a ON a.id=m.account AND a.enabled
             JOIN grants_v2 g ON g.traveler_id=m.account AND g.dream_id=m.dream AND g.cap='open'
-            WHERE m.dream=$1 AND m.member=ANY($2) AND m.account<>$3 FOR SHARE OF m,g,a",
+            WHERE m.dream=$1 AND m.member=ANY($2) AND m.account<>$3
+              AND NOT EXISTS(SELECT FROM legal_restriction WHERE account=m.account) FOR SHARE OF m,g,a",
                 &[&app, &members, &uid],
             )
             .await?
@@ -123,13 +124,13 @@ pub(crate) async fn run(
     };
     let op = &data["operation"];
     let file = id(op, "id")?;
-    if !op["recordKey"].is_null() {
+    if op.get("recordKey").is_some() {
         return Err(BAD);
     }
     let row=t.query_opt("SELECT a.traveler_id,a.name FROM visible_attachment a JOIN cloud_folder f ON f.file_id=a.id
         JOIN grants_v2 g ON g.dream_id=a.dream_id AND g.traveler_id=a.traveler_id AND g.cap='open'
         JOIN traveler p ON p.id=a.traveler_id AND p.enabled
-        WHERE a.id=$1 AND a.dream_id=$2 AND f.object_id=$3 AND a.record_key IS NULL AND a.kind<>'application/ciphertext'
+        WHERE a.id=$1 AND a.dream_id=$2 AND f.object_id=$3 AND a.kind<>'application/ciphertext'
         AND NOT EXISTS(SELECT FROM legal_restriction WHERE account=a.traveler_id)
         AND NOT EXISTS(SELECT FROM secure_media WHERE file_id=a.id) FOR SHARE OF a,f,g,p",
         &[&file,&app,&folder]).await?.ok_or(MISSING)?;

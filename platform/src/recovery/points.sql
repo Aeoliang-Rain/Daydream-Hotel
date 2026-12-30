@@ -5,7 +5,9 @@ WITH selected AS MATERIALIZED (
     SELECT p.id,c.captured,c.boundary,c.locked,c.slot IS NOT NULL AS automatic,
            h.checked,coalesce(h.repaired,0) AS repaired,
            CASE WHEN c.id IS NULL THEN 'MISSING_DIRECTORY' ELSE h.problem END AS problem,
-           g.point IS NOT NULL AS guarded
+           g.point IS NOT NULL AS guarded,
+           CASE WHEN ($5::boolean AND $1::uuid IS NULL AND $2::uuid IS NULL) OR
+              (c.locked AND g.dream=$1 AND $2::uuid IS NULL) THEN g.kind END AS guard_kind
     FROM (SELECT id FROM checkpoint UNION SELECT point FROM checkpoint_seal
           UNION SELECT point FROM checkpoint_mirror) p
     LEFT JOIN checkpoint c ON p.id=c.id
@@ -13,7 +15,6 @@ WITH selected AS MATERIALIZED (
     LEFT JOIN recovery_guard g ON g.point=p.id
     WHERE ($3::bigint IS NULL OR c.captured>=to_timestamp($3::bigint))
       AND ($4::bigint IS NULL OR c.captured<to_timestamp($4::bigint))
-    ORDER BY c.captured DESC NULLS FIRST,p.id LIMIT 500
 ), changes AS (
     SELECT change_id, (digest IS NOT NULL)::int - lag((digest IS NOT NULL)::int,1,0)
         OVER (PARTITION BY traveler_id,dream_id,k ORDER BY change_id) AS delta
@@ -32,6 +33,7 @@ WITH selected AS MATERIALIZED (
 )
 SELECT s.id,s.captured::text,s.locked,s.automatic,s.checked::text,s.repaired,s.problem,
        floor(extract(epoch from s.captured))::bigint,s.guarded,
-       CASE WHEN $1 IS NOT NULL OR $2 IS NOT NULL THEN coalesce(t.records,0) END
+       CASE WHEN $1 IS NOT NULL OR $2 IS NOT NULL THEN coalesce(t.records,0) END AS records,s.guard_kind
 FROM selected s LEFT JOIN totals t ON t.sample AND t.n=s.boundary
-ORDER BY s.captured DESC NULLS FIRST,s.id
+WHERE $5 OR (s.problem IS NULL AND (t.records>0 OR s.guard_kind IS NOT NULL))
+ORDER BY s.captured DESC NULLS FIRST,s.id LIMIT 500

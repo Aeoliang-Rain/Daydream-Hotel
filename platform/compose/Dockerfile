@@ -22,6 +22,6 @@ print(entry['id'])
 PY
 FROM base
 COPY --from=verify /opt/ddh/ /opt/ddh/
-COPY runtime.py init.py nginx.conf /opt/
+COPY runtime.py init.py routes.py nginx.conf /opt/
 ENTRYPOINT ["python", "-I", "-B", "/opt/runtime.py"]
 USER 11001:11001

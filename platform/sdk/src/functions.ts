@@ -1,4 +1,5 @@
 import type { Transport } from "./host.js";
+import type { CloudManagePrompt } from "./privacy.js";
 import type { RecordContext } from "./records.js";
 
 export type ServicePayer = "creator" | "traveler" | "instance";
@@ -30,22 +31,42 @@ export type ConnectorListing = ServiceAction & {
   declared: Omit<ConnectorSpec, "operation">;
 };
 /** Returns the accessible active declarations and historical billing scopes for this identity. */
-export function listConnectors(call: Transport, dream?: string) {
-  return call<ConnectorListing[]>("listConnectors", dream ? { dream } : {});
+export async function listConnectors(call: Transport, dream?: string) {
+  const result: ConnectorListing[] = [];
+  let after: string | undefined;
+  do {
+    const page = await listConnectorPage(call, dream, after);
+    for (const entry of page.items) result.push(entry);
+    after = page.after;
+  } while (after);
+  return result;
 }
 export type ConnectorPage = { items: ConnectorListing[]; after?: string };
-/** Keep all billing scopes of each dream together. Older hotels return the full array. */
+/** Keep all billing scopes of each dream together. */
 export async function listConnectorPage(
   call: Transport,
   dream?: string,
   after?: string,
 ): Promise<ConnectorPage> {
-  const page = await call<ConnectorPage | ConnectorListing[]>("listConnectors", {
+  const page = await call<ConnectorPage>("listConnectors", {
     ...(dream && { dream }),
     ...(after && { after }),
     pageSize: 16,
   });
-  return Array.isArray(page) ? { items: page } : page;
+  if (
+    !Array.isArray(page?.items) ||
+    !page.items.every(
+      (entry) =>
+        entry &&
+        typeof entry.dream === "string" &&
+        (!dream || entry.dream === dream) &&
+        (!after || entry.dream > after) &&
+        Array.isArray(entry.uses),
+    ) ||
+    (page.after !== undefined && (!page.after || page.after !== page.items.at(-1)?.dream))
+  )
+    throw Error("INVALID_CONNECTOR_PAGE");
+  return page;
 }
 export interface ServiceBill {
   id: string;
@@ -96,10 +117,28 @@ export function connectorAdministration(call: Transport, target: ServiceAction) 
   };
 }
 
+export type RecordEffect = "create" | "read" | "update" | "delete";
+export type RecordFunction = {
+  [V in RecordEffect]: {
+    operation: "record";
+    resource: string;
+    table: string;
+    verb: V;
+    /** Omit for caller rights. Only this verb may be elevated by the hotel. */
+    elevate?: [V];
+  };
+}[RecordEffect];
 export type FunctionDefinition =
+  | RecordFunction
   | ConnectorSpec
   | { operation: "daily"; resource: string; amount: number }
-  | { operation: "merge"; resource: string; table: string; fields: string[] }
+  | {
+      operation: "merge";
+      resource: string;
+      table: string;
+      fields: string[];
+      elevate?: ("read" | "update")[];
+    }
   | { operation: "readOwn"; resource: string; key: string }
   | { operation: "compute" };
 export interface FunctionPolicy {
@@ -113,6 +152,8 @@ export type FunctionAccess = {
   allowed: boolean;
   reason?: string;
   confirmEach?: true;
+  /** Login preselection never substitutes for the function grant or permission to charge. */
+  outboundPreallowed?: boolean;
   connector?: Omit<ConnectorSpec, "operation">;
   network?: FunctionPolicy["network"];
 };
@@ -131,7 +172,7 @@ export function functionAdministration(call: Transport) {
   };
 }
 
-/** Bind once in the trusted host using its active, verified frontend.
+/** Business calls carry the local backend ticket for this exact invocation.
  * Never give a guest the underlying transport or the approval function.
  * For daily awards each member has one claim per hotel, dream, action
  * and UTC day, across devices. Retry an ambiguous result with the same
@@ -145,6 +186,7 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
     epoch,
     hostSdkVersion,
     source,
+    ...(context.dreamCall ? { dreamCall: context.dreamCall } : {}),
     name,
     actionVersion,
     sdk: 5,
@@ -154,6 +196,53 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
   return {
     access: (name: string, version: number) =>
       call<FunctionAccess>("functionAccess", target(name, version)),
+    /** A one-time proposal for a zero-cost operator-managed service. Execution
+     * still uses invoke(), with the same request, input and local module ticket. */
+    requestSend: (
+      name: string,
+      actionVersion: number,
+      request: string,
+      input: Record<string, unknown>,
+    ) =>
+      call<CloudManagePrompt>("openCloudManage", {
+        kind: "outboundSend",
+        send: {
+          dream,
+          digest,
+          version,
+          epoch,
+          hostSdkVersion,
+          source,
+          name,
+          actionVersion,
+          sdk: 5,
+          protocolVersion: 5,
+          manifestVersion: 1,
+          request,
+          input,
+        },
+      }),
+    /** Only a proposal. The hotel requires a matching independent decision before charging. */
+    requestCharge: (name: string, actionVersion: number, selection: ChargeSelection) =>
+      call<CloudManagePrompt>("openCloudManage", {
+        kind: "payment",
+        charge: {
+          dream,
+          digest,
+          version,
+          epoch,
+          hostSdkVersion,
+          source,
+          name,
+          actionVersion,
+          sdk: 5,
+          protocolVersion: 5,
+          manifestVersion: 1,
+          request: selection.request,
+          payer: selection.payer,
+          input: selection.input,
+        },
+      }),
     charge: (name: string, version: number, selection: ChargeSelection) => {
       const { request, payer, input } = selection;
       return call<FunctionReceipt<ServiceResult> & { billing: ServiceBill }>("callFunction", {
@@ -189,7 +278,7 @@ export function cloudFunctions(call: Transport, context: RecordContext, source =
 /** Only expose this method to the trusted host's consent renderer. */
 export function functionApproval(call: Transport, context: RecordContext, source: string) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
-  return (name: string, actionVersion: number, allow: boolean, selection?: ChargeSelection) =>
+  return (name: string, actionVersion: number, allow: boolean) =>
     call<FunctionAccess>("allowFunction", {
       dream,
       digest,
@@ -200,9 +289,6 @@ export function functionApproval(call: Transport, context: RecordContext, source
       name,
       actionVersion,
       allow,
-      ...(selection
-        ? { request: selection.request, payer: selection.payer, input: selection.input }
-        : {}),
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,

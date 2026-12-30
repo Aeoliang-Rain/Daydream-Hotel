@@ -8,10 +8,22 @@ INSERT INTO push_channel VALUES('hotel',true),('system',false),('selfHosted',fal
  ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS push_setting(
  actor uuid REFERENCES traveler ON DELETE CASCADE, dream uuid REFERENCES dream ON DELETE CASCADE,
- digest text NOT NULL, category text NOT NULL, kinds text[] NOT NULL,
+ digest text NOT NULL, category text NOT NULL, kinds text[] NOT NULL, denied text[] NOT NULL DEFAULT '{}',
  muted boolean NOT NULL, quiet_from int NOT NULL, quiet_to int NOT NULL, utc_offset int NOT NULL,
  frequency int NOT NULL, senders uuid[] NOT NULL, PRIMARY KEY(actor,dream,category)
 );
+-- A pending local consent covers exactly one immutable request. After
+-- consumption the row is only evidence for a sealed, revocable click.
+CREATE TABLE IF NOT EXISTS push_consent(
+ actor uuid REFERENCES traveler ON DELETE CASCADE, dream uuid REFERENCES dream ON DELETE CASCADE,
+ login uuid NOT NULL, digest text NOT NULL, epoch bigint NOT NULL, source text NOT NULL,
+ category text NOT NULL, kind text NOT NULL CHECK(kind IN ('instant','scheduled')),
+ basis text NOT NULL CHECK(basis IN ('once','login')), request uuid NOT NULL, due bigint,
+ receipt uuid UNIQUE NOT NULL DEFAULT gen_random_uuid(), used boolean NOT NULL DEFAULT false,
+ expires timestamptz NOT NULL DEFAULT clock_timestamp()+interval '2 minutes',
+ PRIMARY KEY(actor,dream,request)
+);
+CREATE INDEX IF NOT EXISTS push_consent_expiry ON push_consent(expires);
 CREATE TABLE IF NOT EXISTS push_binding(
  actor uuid REFERENCES traveler ON DELETE CASCADE, visit uuid NOT NULL,
  channel text REFERENCES push_channel, route text NOT NULL,

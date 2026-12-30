@@ -29,7 +29,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
-function exercise(installed = false) {
+function exercise(verifiedLogin = false) {
   const flags = { revision: "1", visible: true, max: 2000, allowed: true, preset: false };
   const ask = vi.fn(async (i: Intent): Promise<string | Blob | true> => {
     if (i.kind === "read") return "temporary";
@@ -54,7 +54,7 @@ function exercise(installed = false) {
     () => flags.visible,
     folder,
     check,
-    installed,
+    verifiedLogin,
   );
   return { flags, ask, check, bridge, folder };
 }
@@ -121,7 +121,7 @@ it("copy-only does not authorize reading and unsupported file writes fail", asyn
   );
   expect(ask).toHaveBeenCalledTimes(1);
 });
-it("always prompts on the web, even with a device preset, and consumes each confirmation once", async () => {
+it("always prompts without verified login authority and consumes each confirmation once", async () => {
   const { flags, bridge, ask } = exercise();
   flags.preset = true;
   await bridge.invoke(clipboard.write("text", "sample"), true);
@@ -132,7 +132,7 @@ it("always prompts on the web, even with a device preset, and consumes each conf
   expect(ask).toHaveBeenCalledTimes(2);
   expect(navigator.clipboard.writeText).not.toHaveBeenCalled();
 });
-it("requires a current gesture and an uninterrupted native preset for automatic copy", async () => {
+it("requires a current gesture and an uninterrupted verified preset for automatic copy", async () => {
   const { flags, bridge, ask, check } = exercise(true);
   flags.preset = true;
   await expect(bridge.invoke(clipboard.write("text", "first"), false)).rejects.toThrow(
@@ -256,4 +256,21 @@ it("invalidates stale handles and pending decisions across policy changes", asyn
     "CLIPBOARD_POLICY_CHANGED",
   );
   expect(rpc).not.toHaveBeenCalled();
+});
+
+it("uses a new ticket for every paste and closes the continuation even if the traveler declines", async () => {
+  const { bridge, ask, check } = exercise(true);
+  ask.mockRejectedValueOnce(Error("CLIPBOARD_DECLINED"));
+  await expect(bridge.invoke(clipboard.read("text"), true, "first")).rejects.toThrow(
+    "CLIPBOARD_DECLINED",
+  );
+  await bridge.invoke(clipboard.read("text"), true, "second");
+  const messages = check.mock.calls.map(([, v]) => v as Record<string, unknown>);
+  expect(messages).toHaveLength(5);
+  expect(messages[0]).toMatchObject({ dreamCall: "first" });
+  expect(messages[1]).toMatchObject({ deviceSession: messages[0]?.startDevice, endDevice: true });
+  expect(messages[2]).toMatchObject({ dreamCall: "second" });
+  expect(messages[3]).toMatchObject({ deviceSession: messages[2]?.startDevice });
+  expect(messages[4]).toMatchObject({ deviceSession: messages[3]?.nextDevice, endDevice: true });
+  expect(JSON.stringify(messages)).not.toContain("temporary");
 });

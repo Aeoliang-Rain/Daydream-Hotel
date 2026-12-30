@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 mod ledger;
+mod review;
 pub(super) mod login;
 #[cfg(windows)]
 pub(crate) mod media;
@@ -55,6 +56,8 @@ fn uuid(v: &Value, field: &str) -> Outcome<String> {
 
 #[derive(Default)]
 pub(super) struct Hub {
+    #[cfg(test)]
+    test_confirmation: Option<Arc<AtomicBool>>,
     #[cfg(windows)]
     pub(crate) deck: media::Deck,
     #[cfg(windows)]
@@ -478,7 +481,7 @@ async fn allow(s: &Shared, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<V
     };
     let response = verify_at_hotel(check, "").await?;
     binding["epoch"] = response["epoch"].clone();
-    let (scope, checks) = {
+    let (scope, checks, review) = {
         let mut lock = s.connection.lock().await;
         let c = controls(s, h, &mut lock)?;
         if c.binding.generation != context {
@@ -520,16 +523,11 @@ async fn allow(s: &Shared, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<V
                 probe(c, &binding, "automationAction", Some(action))?,
             ));
         }
-        (
-            Scope {
-                object,
-                binding,
-                actions,
-                views,
-            },
-            checks,
-        )
+        let scope = Scope { object, binding, actions, views };
+        let review = review::proposal(c, d, &scope)?;
+        (scope, checks, review)
     };
+    review.confirm().await?;
     for (cap, request) in checks {
         if verify_at_hotel(request, cap).await?["epoch"] != scope.binding["epoch"] {
             return Err(stale());
@@ -539,6 +537,9 @@ async fn allow(s: &Shared, h: &HeaderMap, d: &Value, inspect: bool) -> Outcome<V
         let mut lock = s.connection.lock().await;
         let c = controls(s, h, &mut lock)?;
         if c.binding.generation != context {
+            return Err(stale());
+        }
+        if review::proposal(c, d, &scope)? != review {
             return Err(stale());
         }
         let (out, persistent_key_io) = c.automation.approve_in_memory(d, scope)?;
@@ -567,8 +568,7 @@ impl Hub {
         self.expire();
         let key = uuid(d, "id")?;
         if scope.views.iter().any(|v| v == microphone::KIND)
-            && (self.proof(&key).is_none()
-                || d["duration"] != "once"
+            && (d["duration"] != "once"
                 || scope.views.len() != 1
                 || !scope.actions.is_empty()
                 || scope.object.is_some())
@@ -577,8 +577,7 @@ impl Hub {
         }
         let persistent = d["duration"] == "persistent";
         if persistent
-            && (self.proof(&key).is_some()
-                || self.store.is_none()
+            && (self.store.is_none()
                 || self.storage_error
                 || self.tools.keys().filter(|k| self.durable(k)).count() >= 2)
         {
@@ -837,8 +836,16 @@ pub(super) async fn console(
     Json(d): Json<Value>,
 ) -> Outcome<Json<Value>> {
     let op = text(&d, "op")?;
-    if op == "approve" || op == "inspect" {
+    if op == "requestGrant" || op == "inspect" {
         return allow(&s, &h, &d, op == "inspect").await.map(Json);
+    }
+    let review = {
+        let mut lock = s.connection.lock().await;
+        let c = controls(&s, &h, &mut lock)?;
+        review::change(c, &d)?
+    };
+    if let Some(review) = &review {
+        review.confirm().await?;
     }
     // The user may have left the tool waiting on an approval dialog. Check
     // the hotel again immediately before an action and when releasing output.
@@ -877,6 +884,9 @@ pub(super) async fn console(
     let (out, sync_plan) = {
         let mut lock = s.connection.lock().await;
         let c = controls(&s, &h, &mut lock)?;
+        if review.is_some() && review::change(c, &d)? != review {
+            return Err(stale());
+        }
         if (op == "validateView" || (op == "answerView" && d["status"] == "ok"))
             && !microphone::valid(c, &uuid(&d, "id")?)
         {
@@ -1053,6 +1063,12 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
             .await
             .map_err(|_| stale())?;
         let current = c.runs.exposed(&app, "ai").map_err(|_| stale())?;
+        let mut expected = spec.clone();
+        expected.as_object_mut().ok_or_else(denied)?.remove("boundInput");
+        if !current["actions"].as_array().is_some_and(|a| a.contains(&expected)) {
+            return Err(stale());
+        }
+        let final_check = probe(c, &a.scope.binding, cap, Some(spec))?;
         let runs = c.runs.clone();
         let mut call = a.scope.binding.clone();
         call["session"] = current["session"].clone();
@@ -1067,6 +1083,11 @@ async fn dispatch(s: &Shared, a: &Action, d: &Value) -> Outcome<Value> {
             })
             .await
             .map_err(|code| fail(StatusCode::FORBIDDEN, code))?;
+        if !a.lease.load(Ordering::Acquire) || Instant::now() >= a.until
+            || verify_at_hotel(final_check, cap).await?["epoch"] != a.scope.binding["epoch"]
+        {
+            return Err(stale());
+        }
         if let Some(err) = result["error"].as_str() {
             return Ok(json!({"error":err}));
         }

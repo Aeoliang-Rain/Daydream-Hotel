@@ -1,8 +1,10 @@
+import { accountRoutes } from "./checks/web-account-routes.mjs";
+import { confirmWeb } from "./checks/web-confirm.mjs";
+import { visitReceipt } from "./checks/personal-confirmation.mjs";
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import {
   createHash,
-  createHmac,
   generateKeyPairSync,
   randomBytes,
   sign,
@@ -14,8 +16,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
-import { exerciseFiles } from "./checks/check-files.mjs";
+import pg from "pg";
+import { packageDigest, notebook } from "./checks/program-fixture.mjs";
+import { workspaceSamples } from "./checks/workspace-samples.mjs";
+import { recoveryProgram, exerciseFiles } from "./checks/check-files.mjs";
+import { nativeRoute, routeCertificate } from "./checks/native-route.mjs";
 import { testPort } from "./transfer/test-port.mjs";
 import { agreement, readyAccounts, verifyLegal, verifyRights } from "./verify-legal.mjs";
 import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
@@ -56,6 +61,8 @@ const backend = preview ? `http://127.0.0.1:${ports.get(selected)}` : app;
 let vite;
 let connectors;
 let pushGateway;
+let nativeIngress;
+let webRoutes;
 const hotel = `http://127.0.0.1:${preview ? 48541 : await isolatedPort()}`;
 const issuer = `http://127.0.0.1:${preview ? 48542 : await isolatedPort()}`;
 const db = new pg.Client({ connectionString: dbUrl });
@@ -71,12 +78,42 @@ const visitKey = randomBytes(32);
 const visitGate = randomBytes(32).toString("hex");
 const trusted = "https://identity.example.test/auth/v1/";
 let auth;
-let pending;
-let confirm;
+// Synthetic identity provider. A grant is usable by exactly its own
+// pending handle and a start ticket is single-use even in the UI preview.
+const grants = new Map();
+const starts = new Map();
+function redeem(ticket) {
+  const key = starts.get(ticket);
+  const grant = grants.get(key);
+  assert.equal(grant?.ticket, ticket);
+  assert(starts.delete(ticket));
+  return grant.params;
+}
+async function loginParams(response) {
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  const target = new URL(data.authorize);
+  assert.equal(target.origin, new URL(trusted).origin);
+  assert.match(target.pathname, /^\/_ddh\/start\/[A-Za-z0-9_-]{43}$/);
+  assert.equal(target.href, target.origin + target.pathname);
+  const query = redeem(target.pathname.split("/").at(-1));
+  assert.equal(query.get("code_challenge_method"), "S256");
+  if (data.nativeState) assert.equal(data.nativeState, query.get("state"));
+  return query;
+}
+let confirm = "empty";
 let visitProof;
+let mockedCallback;
 
 let testSubject = "alice";
 const oidc = createServer(async (req, res) => {
+  if (req.url === "/private/status") {
+    assert.equal(req.headers["x-identity-key"], visitGate);
+    return res.end(JSON.stringify({
+      tls: true, origin: new URL(trusted).origin, product: selected,
+      webCallback: mockedCallback, visitKeyConfigured: true, privacyEntryConfigured: true,
+    }));
+  }
   if (req.url === "/private/grant" || req.url === "/private/finish") {
     assert.equal(req.headers["x-identity-key"], visitGate);
     let body = "";
@@ -84,32 +121,39 @@ const oidc = createServer(async (req, res) => {
     const request = JSON.parse(body);
     if (req.url.endsWith("/grant")) {
       assert.equal(request.instance, instance);
-      auth = new URL(request.authorize).searchParams;
-      pending = request.handle;
-      return res.end(JSON.stringify({ ticket: randomBytes(32).toString("base64url") }));
+      const url = new URL(request.authorize);
+      assert.equal(url.origin + url.pathname, trusted + "oidc/authorize");
+      const ticket = randomBytes(32).toString("base64url");
+      assert(!grants.has(request.handle));
+      grants.set(request.handle, { ticket, params: url.searchParams, choice: confirm });
+      starts.set(ticket, request.handle);
+      return res.end(JSON.stringify({ ticket, tunnel: request.tunnel }));
     }
-    assert.equal(request.handle, pending);
-    pending = undefined;
+    const grant = grants.get(request.handle);
+    if (!grant) return res.writeHead(404).end();
+    grants.delete(request.handle);
+    if (starts.delete(grant.ticket)) return res.writeHead(204).end();
     const op = createHash("sha256")
       .update(
         JSON.stringify([
           "ddh/cloud-privacy/1",
           instance,
-          "traveler",
-          auth.get("nonce"),
+          selected,
+          grant.params.get("nonce"),
           "synthetic",
         ]),
       )
       .digest("hex");
-    const time = Date.now();
-    const tag = createHmac("sha256", visitKey).update(`${time}.${op}`).digest("base64url");
-    if (confirm === "accept") visitProof = `${time}.${tag}`;
+    if (grant.choice === "accept") visitProof = visitReceipt(visitKey, op);
+    const receipt = grant.choice === "empty" ? visitReceipt(visitKey, op, "", "") : visitProof;
     return res
-      .writeHead(204, confirm === "skip" ? {} : { "x-hotel-cloud-receipt": visitProof })
+      .writeHead(204, grant.choice === "skip" ? {} : { "x-hotel-cloud-receipt": receipt })
       .end();
   }
-  if (preview && req.url.startsWith("/auth?")) {
-    const params = new URL(req.url, issuer).searchParams;
+  if (preview && req.url.startsWith("/_ddh/start/")) {
+    const ticket = req.url.slice("/_ddh/start/".length);
+    if (!starts.has(ticket)) return res.writeHead(404).end();
+    const params = redeem(ticket);
     if (
       params.get("redirect_uri") !== `${app}/client/callback` ||
       params.get("client_id") !== "demo"
@@ -138,7 +182,7 @@ const oidc = createServer(async (req, res) => {
   );
   const now = Math.floor(Date.now() / 1000);
   const head = `${enc({ alg: "RS256", kid: "test" })}.${enc({
-    iss: req.url === "/visit/token" ? trusted : issuer,
+    iss: trusted,
     aud: "demo",
     sub: testSubject,
     iat: now,
@@ -190,6 +234,7 @@ async function rpc(
   pushSession = undefined,
   interactive = false,
   sequence = undefined,
+  extra = {},
 ) {
   const legalSequence =
     sequence ??
@@ -206,6 +251,7 @@ async function rpc(
     method: "POST",
     headers: { "Content-Type": "application/json", "x-hotel-key": key },
     body: JSON.stringify({
+      ...extra,
       subject,
       interactive,
       pushSession,
@@ -273,6 +319,7 @@ async function runSuite() {
       DATABASE_URL: url.href,
       KEY_ADMIN: keys.admin,
       HOTEL_VISIT_KEY: visitKey.toString("base64url"),
+      HOTEL_SYNC_KEY: randomBytes(32).toString("base64url"),
       BUILDER_PUBLIC_KEY: builder.publicKey.export({ format: "jwk" }).x,
       KEY_STUDIO: keys.studio,
       KEY_TRAVELER: keys.traveler,
@@ -290,7 +337,7 @@ async function runSuite() {
   await rpc("storage", {}, "traveler", 403);
   if (!preview && !load) {
     const { verifyTrust } = await import("./check-devices.mjs");
-    await verifyTrust({ rpc, db, instance, binaries, database: url.href });
+    await verifyTrust({ rpc, db, instance, hotel, visitKey, binaries, database: url.href });
   }
   const { id: dream } = await rpc(
     "create",
@@ -298,32 +345,27 @@ async function runSuite() {
       slug: "book",
       summary: "阅读",
       category: "书籍",
-      title: "书库",
+      title: "旅途手记",
       source: fixtureSource(db, "book"),
     },
     "studio",
   );
-  const manifest = {
-    books: [{ author: "作者", title: "书" }],
-    format: "daydream.library/1",
-    sdk: 4,
-    version: "1.0.0",
-  };
-  const digest = createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  const manifest = preview ? workspaceSamples()[0] : recoveryProgram();
+  const digest = packageDigest(manifest);
   const revision = "a".repeat(40);
-  const version = "1.0.0";
+  const version = manifest.version;
   await rpc("queue", { dream, revision }, "studio");
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
   await db.query(
-    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
+    "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,5,$5,$6)",
     [dream, digest, version, revision, manifest, Buffer.alloc(64)],
   );
-  await db.query("update build_job set status='verified',digest=$1", [digest]);
+  await db.query("update build_job set status='verified',digest=$1 where dream_id=$2 and revision=$3", [digest, dream, revision]);
   await rpc("publish", { dream, digest, policy: "compatible" }, "studio", 409);
   const signature = sign(
     null,
     Buffer.from(
-      ["ddh-library-v1", instance, dream, revision, fixtureSource(db, "book"), digest].join("\n"),
+      ["ddh-program-v1", instance, dream, revision, fixtureSource(db, "book"), digest].join("\n"),
     ),
     builder.privateKey,
   );
@@ -357,28 +399,24 @@ async function runSuite() {
     await verifyListing({ rpc, db, dream });
   }
   const data = {
-    dream,
-    version,
-    sdk: 4,
-    digest,
-    epoch: 1,
-    key: "book",
-    value: "A",
-    revision: 0,
-    request: uuid(),
+    dream, version, sdk: 5, digest, epoch: 1,
+    protocolVersion: 5, manifestVersion: 1, hostSdkVersion: "0.5.1",
   };
-  await rpc("write", data, "traveler", 403);
-  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
+  const notes = notebook(rpc, data);
+  const entry = { key: "book", value: "A", request: uuid() };
+  await rpc("open", data, "traveler", 403);
+  if (preview) await rpc("allowProgram", {dream, digest, allow: []});
+  else await notes.admit();
   const health = await fetch(`${hotel}/ready`).then((r) => r.json());
-  assert.deepEqual(health.protocols, [5, 4]);
+  assert.deepEqual(health.protocols, [5]);
   assert.equal(health.manifestVersion, 1);
   assert.equal(health.protocolVersion, 5);
   assert.equal((await rpc("me")).version, "0.3.1");
-  assert.deepEqual((await rpc("catalog"))[0].protocols, [5, 4]);
+  assert.deepEqual((await rpc("catalog"))[0].protocols, [5]);
   const { verifyProtocol } = await import("./checks/verify-protocol.mjs");
   await verifyProtocol({ rpc, db, hotel, data });
   await rpc("open", { ...data, hostSdkVersion: 4 }, "traveler", 400);
-  await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 4, manifestVersion: 1 });
+  await rpc("open", { ...data, hostSdkVersion: "1.0.0", protocolVersion: 5, manifestVersion: 1 });
   await rpc("open", { ...data, manifestVersion: 2 }, "traveler", 409);
   await rpc("open", { ...data, protocolVersion: 3 }, "traveler", 409);
   assert.deepEqual((await rpc("open", data)).result, manifest);
@@ -388,13 +426,14 @@ async function runSuite() {
     await verifyLoad({ tier: process.argv[4], db, rpc, root, data, pid: children[0].pid });
     return;
   }
+  if (!preview) {
   await rpc("revoke", { dream, cap: "open" });
   await rpc("open", data, "traveler", 403);
-  await rpc("read", data, "traveler", 403);
-  for (const cap of ["open", "read", "write"]) await rpc("grant", { dream, cap });
-  await db.query("update edition set manifest='{}'");
-  await rpc("read", data, "traveler", 400);
-  await db.query("update edition set manifest=$1", [manifest]);
+  await notes.read(entry.key, 403);
+  await notes.admit();
+  await db.query("update edition set manifest='{}' where dream_id=$1", [dream]);
+  await notes.read(entry.key, 400);
+  await db.query("update edition set manifest=$1 where dream_id=$2", [manifest, dream]);
   {
     const user = (await rpc("me")).id;
     const initial = await rpc("sdkPolicy", {}, "admin");
@@ -413,7 +452,7 @@ async function runSuite() {
     const dataCaps = () => rpc("capabilities", { dream });
     const deny = async (reason) => {
       assert.equal((await dataCaps()).denied.write, reason);
-      assert.equal((await rpc("write", data, "traveler", 403)).error, reason);
+      assert.equal((await notes.set(entry, 403)).error, reason);
     };
     await policy("disabled");
     await rpc(
@@ -423,15 +462,14 @@ async function runSuite() {
       409,
     );
     await deny("CAPABILITY_DISABLED");
-    await rpc("grant", { dream, cap }, "traveler", 403);
+    await rpc("allowProgram", {dream, digest, allow:["localCompute","read","write"]}, "traveler", 403);
     await rpc("revoke", { dream, cap });
     await rpc("close", { dream });
     await policy("specified");
-    assert.equal((await dataCaps()).denied.write, "CAPABILITY_DISABLED");
-    assert.equal((await rpc("write", data, "traveler", 403)).error, "DENIED");
+    await deny("CAPABILITY_DISABLED");
     await adjust("decideAccess", { cap, target: dream, status: "specified" });
     assert.equal((await dataCaps()).denied.write, "CONSENT_REQUIRED");
-    await rpc("grant", { dream, cap });
+    await notes.admit();
     await policy("approval");
     await deny("APPROVAL_REQUIRED");
     await adjust("requestAccess", { cap, reason: "save notes" }, "studio");
@@ -472,29 +510,28 @@ async function runSuite() {
       storageBytes: 4,
       remainingBytes: 4,
     });
-    await rpc("write", { ...data, value: "oversized!" }, "traveler", 413);
+    await notes.set({ ...entry, value: "oversized!" }, 413);
     assert.equal(
-      (await rpc("write", { ...data, value: "abc" }, "traveler", 409)).error,
+      (await notes.set({ ...entry, value: "abc" }, 409)).error,
       "QUOTA_EXCEEDED",
     );
-    for (const name of ["open", "read", "write"])
-      await rpc("grant", { dream, cap: name }, "traveler", 200, "bob");
-    const race = { ...data, key: "race", request: uuid() };
+    await notes.admit("bob");
+    await rpc("open", data, "traveler", 200, "bob");
+    const race = { ...entry, key: "race", request: uuid() };
     const subjects = ["alice", "bob"];
     const results = await Promise.all(
-      subjects.map((u) => rpc("write", race, "traveler", [200, 409], u)),
+      subjects.map((u) => notes.set(race, [200, 409], u)),
     );
     assert.equal(results.filter((x) => x.error === "QUOTA_EXCEEDED").length, 1);
-    const winner = results.findIndex((x) => x.result);
+    const winner = results.findIndex((x) => x.changes);
     const reduced = { ...total, bytes: 0 };
     await adjust("setQuota", reduced);
-    assert.deepEqual(await rpc("write", race, "traveler", 200, subjects[winner]), results[winner]);
-    await rpc(
-      "delete",
-      { ...race, revision: results[winner].result.revision, request: uuid() },
-      "traveler",
-      200,
-      subjects[winner],
+    const duplicate = await notes.set(race, 200, subjects[winner]);
+    assert.equal(duplicate.replay, true);
+    assert.deepEqual(duplicate.changes, results[winner].changes);
+    await notes.remove(
+      { ...race, revision: results[winner].changes[0].revision, request: uuid() },
+      200, subjects[winner],
     );
     await adjust("setQuota", { ...personal, inherit: true });
     await adjust("setQuota", { ...pair, inherit: true }, "studio");
@@ -513,13 +550,15 @@ async function runSuite() {
 
   if (!preview) {
     const { verifyRooms } = await import("./checks/check-sealed.mjs");
-    await verifyRooms({ rpc, db, instance, data });
+    await verifyRooms({ rpc, db, instance, builder, hotel, visitKey });
   }
-  const r = await rpc("write", data);
-  assert.deepEqual(await rpc("write", data), r);
-  await rpc("write", { ...data, value: "X" }, "traveler", 409);
+  const r = await notes.set(entry);
+  const duplicate = await notes.set(entry);
+  assert.equal(duplicate.replay, true);
+  assert.deepEqual(duplicate.changes, r.changes);
+  await notes.set({ ...entry, value: "X" }, 409);
   const point = (await rpc("checkpoint", {}, "admin")).point;
-  await rpc("write", { ...data, revision: r.result.revision, request: uuid(), value: "B" });
+  await notes.set({ ...entry, revision: r.changes[0].revision, request: uuid(), value: "B" });
   const scope = { scope: "hotel", point, confirmScope: "hotel" };
   await rpc("inspect", scope, "studio", 403);
   const first = await rpc("inspect", scope, "admin");
@@ -538,40 +577,44 @@ async function runSuite() {
   await rpc("restore", { ...scope, confirm: plan.plan }, "admin", 409);
   const empty = await rpc("inspect", scope, "admin");
   await rpc("restore", { ...scope, confirm: empty.plan }, "admin", 409);
-  await rpc("read", data, "traveler", 409);
+  await notes.read(entry.key, 409);
   data.epoch = 2;
-  const restored = (await rpc("read", data)).result;
+  const restored = await notes.read(entry.key);
   assert.equal(restored.value, "A");
-  const bob = { ...data, request: uuid(), value: "untouched" };
-  for (const cap of ["open", "read", "write"])
-    await rpc("grant", { dream, cap }, "traveler", 200, "bob");
-  await rpc("write", bob, "traveler", 200, "bob");
-  await rpc("write", { ...data, revision: restored.revision, request: uuid(), value: "C" });
+  const bob = { ...entry, request: uuid(), value: "untouched" };
+  await notes.admit("bob");
+  await notes.set(bob, 200, "bob");
+  await notes.set({ ...entry, revision: restored.revision, request: uuid(), value: "C" });
   const single = await rpc("inspect", scoped, "admin");
   assert.equal(single.changes, 1);
   await rpc("restore", { ...scoped, confirm: single.plan }, "admin");
   data.epoch = 3;
-  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, "untouched");
+  assert.equal((await notes.read(entry.key, 200, "bob")).value, "untouched");
   const owned = { scope: "dream", confirmScope: "dream", dream, point };
   const appPlan = await rpc("inspect", owned, "studio");
   assert.equal(appPlan.changes, 1);
   await rpc("restore", { ...owned, confirm: appPlan.plan }, "studio");
   data.epoch = 4;
-  assert.equal((await rpc("read", data, "traveler", 200, "bob")).result.value, null);
-  const prior = (await rpc("read", data)).result;
+  assert.equal((await notes.read(entry.key, 200, "bob")).value, null);
+  const prior = await notes.read(entry.key);
   assert.equal(prior.value, "A");
   console.log(
     "Recovery: scope, expiry, replacement, single-use, empty, traveler isolation and creator restoration OK",
   );
-  await rpc("delete", { ...data, revision: prior.revision, request: uuid() });
+  await notes.remove({ ...entry, revision: prior.revision, request: uuid() });
   assert.equal((await rpc("inspect", scope, "admin")).changes, 0);
   if (!preview)
-    await exerciseFiles({ rpc, data, root, instance, db, backend: useBucket ? "s3" : "local" });
+    await exerciseFiles({
+      rpc: (cmd, input, product, status, subject, _, session, _signal, extra) =>
+        rpc(cmd, input, product, status, subject, undefined, session, false, undefined, extra),
+      data, root, instance, db, backend: useBucket ? "s3" : "local",
+    });
   await db.query("update edition set revoked=true");
-  await rpc("read", data, "traveler", 410);
+  await notes.read(entry.key, 410);
   console.log(
     "PG: isolation, ACL, publication, optimistic writes, replay, rollback, deletion, revocation OK",
   );
+  }
   oidc.listen(Number(new URL(issuer).port), "127.0.0.1");
   await once(oidc, "listening");
   const site = join(root, "web");
@@ -580,19 +623,25 @@ async function runSuite() {
   writeFileSync(join(site, "index.html"), `<html data-product="${selected}"></html>`);
   if (programTest)
     cpSync(new URL("../apps/web/v2/dist/traveler/", import.meta.url), site, { recursive: true });
+  mockedCallback = app + "/client/callback";
+  if (!preview) webRoutes = await accountRoutes(app, isolatedPort, selected);
   await run(
     selected,
     backend,
     {
       ENABLE_WEB: "1",
+      WEB_CAPABILITIES: "dreams,localCompute,localState,records,functions,mediaPlayback,notifications,network,backgroundRun,privacy,devices,studio,admin,files,fileUpload,delegation,clipboard,location,camera,microphone",
+      ...(webRoutes && { WEB_CONNECTION_POLICY: webRoutes.policy }),
       CLIENT_KEY: keys[selected],
       WEB_ROOT: site,
       PUBLIC_ORIGIN: app,
       HOTEL_ENTRY: hotel,
       OIDC_CLIENT: "demo",
       OIDC_NATIVE_CLIENT: "desktop",
-      OIDC_ISSUER: issuer,
-      OIDC_AUTHORIZE: `${issuer}/auth`,
+      IDENTITY_GATEWAY: issuer,
+      IDENTITY_KEY: visitGate,
+      OIDC_ISSUER: trusted,
+      OIDC_AUTHORIZE: trusted + "oidc/authorize",
       OIDC_TOKEN: `${issuer}/token`,
       OIDC_JWKS: `${issuer}/jwks`,
     },
@@ -611,7 +660,7 @@ async function runSuite() {
   async function installProgram(radio = false, notes = false, points = false) {
     const folder = points ? "points" : notes ? "notes" : radio ? "radio" : "manual";
     const read = (name) =>
-      JSON.parse(readFileSync(new URL(`./examples/${folder}/${name}`, import.meta.url), "utf8"));
+      JSON.parse(readFileSync(new URL(`./fixtures/programs/${folder}/${name}`, import.meta.url), "utf8"));
     const pkg = read("dream.json");
     const sum = read("dream.lock.json").packageManifestDigest;
     const source = points
@@ -680,13 +729,22 @@ async function runSuite() {
     const { verifyCapture } = await import("./checks/verify-capture.mjs");
     await verifyCapture({ rpc, db, builder, instance });
     const { verifyFunctions } = await import("./verify-functions.mjs");
-    await verifyFunctions({ rpc, db, builder, instance, connectors });
+    await verifyFunctions({ rpc, db, builder, instance, hotel, visitKey, connectors });
     const { verifyPrivacy } = await import("./verify-privacy.mjs");
-    await verifyPrivacy({ rpc, db, builder, instance, hotel, keys, visitKey, binaries });
+    const originalLogin = await rpc("loginPolicy", {}, "admin");
+    assert.deepEqual(originalLogin.modes, ["external"]);
+    const bothLogins = await rpc("setLoginPolicy", {
+      ...originalLogin, modes: ["external", "internal"],
+    }, "admin");
+    try {
+      await verifyPrivacy({ rpc, db, builder, instance, hotel, keys, visitKey, binaries });
+    } finally {
+      await rpc("setLoginPolicy", { ...bothLogins, modes: originalLogin.modes }, "admin");
+    }
     const { verifySessions } = await import("./verify-sessions.mjs");
-    await verifySessions({ rpc, db, builder, instance });
+    await verifySessions({ rpc, db, builder, instance, hotel, visitKey });
     const { verifyMatrix } = await import("./verify-sdk-matrix.mjs");
-    await verifyMatrix({ rpc, db, hotel, keys, builder, instance });
+    await verifyMatrix({ rpc, db, hotel, keys, builder, instance, visitKey });
     const { verifyDelegation } = await import("./checks/verify-delegation.mjs");
     await verifyDelegation({ rpc, db, builder, instance });
     const { verifyVault } = await import("./verify-vault.mjs");
@@ -736,7 +794,9 @@ async function runSuite() {
     await blocked("undeclared");
     await rpc("check", { ...probe, epoch: admission.epoch + 1 }, "traveler", 409);
     await rpc("check", { ...probe, delegationProbe: { cap: "unknown" } }, "traveler", 403);
-    await rpc("check", { ...probe, delegationProbe: { cap: "backgroundMedia" } });
+    const playback = (status=200) => rpc("check", { ...probe, delegationProbe: { cap: "backgroundMedia" } },"traveler",status);
+    const firstPlayback=(await playback()).result.revision;
+    assert.match(firstPlayback,/^\d+$/);
     let revision = (await rpc("sdkPolicy", {}, "admin")).revision;
     for (const mode of ["disabled", "open"]) {
       revision = (
@@ -744,6 +804,12 @@ async function runSuite() {
       ).revision;
       await blocked("music.pause", mode === "open" ? 200 : 403);
     }
+    assert.equal((await playback()).result.revision,firstPlayback);
+    for (const mode of ["disabled","open"]) {
+      revision=(await rpc("setSdkPolicy",{cap:"backgroundMedia",rules:[],mode,revision},"admin")).revision;
+      if(mode==="disabled") await playback(403);
+    }
+    assert.notEqual((await playback()).result.revision,firstPlayback);
     console.log(
       "Automation: audience and package scope, undeclared action, stale epoch, capability revocation OK",
     );
@@ -848,43 +914,27 @@ async function runSuite() {
       );
     }
     await rpc("revoke", { dream, cap: "open" });
-    // A distinct, signed package exercises tabs, docking and independent state
-    // in the same preview as the single-book fixture above.
-    const source = fixtureSource(db, "almanac");
-    const { id: almanac } = await rpc(
-      "create",
-      {
-        slug: "almanac",
-        summary: "在不同的夜晚查阅星空",
-        category: "自然",
-        title: "星空年鉴",
-        source,
-      },
-      "studio",
-    );
-    const pages = {
-      ...manifest,
-      books: Array.from({ length: 24 }, (_, i) => ({
-        author: "云海天文台",
-        title: `星空手记 · 第 ${i + 1} 夜`,
-      })),
-    };
-    const sum = createHash("sha256").update(JSON.stringify(pages)).digest("hex");
-    const sig = sign(
-      null,
-      Buffer.from(["ddh-library-v1", instance, almanac, revision, source, sum].join("\n")),
-      builder.privateKey,
-    );
-    await rpc("queue", { dream: almanac, revision }, "studio");
-    await db.query(
-      "insert into edition(dream_id,digest,version,revision,sdk,manifest,signature) values($1,$2,$3,$4,4,$5,$6)",
-      [almanac, sum, version, revision, pages, sig],
-    );
-    await db.query("update build_job set status='verified',digest=$1 where dream_id=$2", [
-      sum,
-      almanac,
-    ]);
-    await rpc("publish", { dream: almanac, digest: sum, policy: "compatible" }, "studio");
+    {
+      const { stageProgram } = await import("./checks/program-fixture.mjs");
+      const { workspaceSamples } = await import("./checks/workspace-samples.mjs");
+      const source = fixtureSource(db, "almanac");
+      const { id: almanac } = await rpc(
+        "create",
+        {
+          slug: "almanac",
+          summary: "在不同的夜晚查阅星空",
+          category: "自然",
+          title: "星空年鉴",
+          source,
+        },
+        "studio",
+      );
+      const edition = await stageProgram(
+        { rpc, db, builder, instance },
+        { dream: almanac, revision, source, pkg: workspaceSamples()[1] },
+      );
+      await rpc("publish", { dream: almanac, digest: edition.digest, policy: "compatible" }, "studio");
+    }
     if (programTest) {
       const initial = await rpc("functionPolicy", {}, "admin");
       assert.equal(initial.enabled, false);
@@ -915,11 +965,11 @@ async function runSuite() {
       process.stdin.destroy();
     }
   } else {
-    const post = (cmd, cookie = "", origin = app) =>
+    const post = (cmd, cookie = "", origin = app, route) =>
       fetch(`${app}/client/${cmd}`, {
         method: "POST",
         headers: { cookie, origin, "x-daydream": "4", "content-type": "application/json" },
-        body: JSON.stringify({ command: "me", subject: "bob", legal }),
+        body: JSON.stringify({ command: "me", subject: "bob", legal, route }),
       });
     assert.equal((await post("login", "", "https://other.invalid")).status, 403);
     if (pushGateway) {
@@ -936,11 +986,18 @@ async function runSuite() {
     }
     assert.equal((await post("login?mode=internal")).status, 403);
     await rpc("loginPolicy", {}, "traveler", 403);
-    const policy = await rpc("loginPolicy", {}, "admin");
+    const initial = await rpc("loginPolicy", {}, "admin");
+    assert.deepEqual(initial.modes, ["external"]);
+    await rpc("setLoginPolicy", { ...initial, modes: [] }, "admin", 400);
+    const policy = await rpc(
+      "setLoginPolicy",
+      { ...initial, modes: ["external", "internal"] },
+      "admin",
+    );
     assert.deepEqual(policy.modes, ["external", "internal"]);
-    await rpc("setLoginPolicy", { ...policy, modes: [] }, "admin", 400);
+    assert.equal((await post("login?mode=internal")).status, 403);
     const beforeChange = await post("login");
-    const oldState = new URL((await beforeChange.json()).authorize).searchParams.get("state");
+    const oldState = (await loginParams(beforeChange)).get("state");
     const oldPending = beforeChange.headers.get("set-cookie").split(";")[0];
     const restricted = await rpc("setLoginPolicy", { ...policy, modes: ["internal"] }, "admin");
     await rpc("setLoginPolicy", policy, "admin", 409);
@@ -958,23 +1015,28 @@ async function runSuite() {
         body: JSON.stringify({ legal }),
       });
     assert.equal((await native("80")).status, 400);
-    const options = new URL((await (await native("50001")).json()).authorize).searchParams;
+    const options = await loginParams(await native("50001"));
     assert.equal(options.get("redirect_uri"), "http://127.0.0.1:50001/client/callback");
     assert.equal(options.get("client_id"), "desktop");
-    const login = await post("login");
-    auth = new URL((await login.json()).authorize).searchParams;
+    await webRoutes.rejectedSettings();
+    const firstRoute = await webRoutes.prepare("first");
+    const login = await webRoutes.ensure("first", () =>
+      post("login", firstRoute.cookie, app, firstRoute.route));
+    auth = await loginParams(login);
     const cookie = login.headers.getSetCookie()[0].split(";")[0];
     const cb = () =>
       fetch(`${app}/client/callback?state=${auth.get("state")}&code=synthetic`, {
         redirect: "manual",
         headers: { cookie },
       });
-    const result = await cb();
+    const result = await webRoutes.ensure("first", cb);
     assert.equal(result.status, 303);
     assert.equal((await cb()).status, 401);
-    const session = result.headers.getSetCookie()[0].split(";")[0];
+    const session = await webRoutes.ensure("first", () =>
+      confirmWeb(app, result, { product: selected }));
     assert.equal((await (await post("rpc", session)).json()).name, "旅者");
-    const alice = await (await post("rpc", session)).json();
+    const alice = await (await webRoutes.ensure("first", () => post("rpc", session))).json();
+    assert.equal(alice.route, firstRoute.route);
     function send(route, sid, context, data) {
       return fetch(`${app}/client/${route}`, {
         method: "POST",
@@ -996,14 +1058,14 @@ async function runSuite() {
     const previous = { auth, testSubject };
     let slowSession;
     try {
-      auth = new URL((await parallelLogin.json()).authorize).searchParams;
+      auth = await loginParams(parallelLogin);
       testSubject = "bob";
       const callback = await fetch(
         `${app}/client/callback?state=${auth.get("state")}&code=synthetic`,
         { redirect: "manual", headers: { cookie: jar(parallelLogin) } },
       );
       assert.equal(callback.status, 303);
-      slowSession = jar(callback);
+      slowSession = await confirmWeb(app, callback, { product: selected });
     } finally {
       ({ auth, testSubject } = previous);
     }
@@ -1024,17 +1086,23 @@ async function runSuite() {
     assert.equal((await post("rpc", holding)).status, 401);
     assert.equal((await list(holding)).others[0].id, alice.id);
     assert.equal((await post("rpc", session)).status, 401);
-    const next = await post("login", holding);
+    const secondRoute = await webRoutes.prepare("second", holding);
+    const next = await webRoutes.ensure("second", () =>
+      post("login", secondRoute.cookie, app, secondRoute.route));
     assert.equal(next.status, 200);
-    auth = new URL((await next.json()).authorize).searchParams;
+    auth = await loginParams(next);
     testSubject = "bob";
     const incoming = await fetch(
       `${app}/client/callback?state=${auth.get("state")}&code=synthetic`,
       { redirect: "manual", headers: { cookie: jar(next) } },
     );
     assert.equal(incoming.status, 303);
-    const second = jar(incoming);
-    const bobAccount = await (await post("rpc", second)).json();
+    const second = await webRoutes.ensure("second", () =>
+      confirmWeb(app, incoming, { product: selected }));
+    const bobAccount = await (await webRoutes.ensure("second", () => post("rpc", second))).json();
+    assert.equal(bobAccount.route, secondRoute.route);
+    assert.notEqual(firstRoute.route, secondRoute.route);
+    await webRoutes.unavailable("second", () => post("rpc", second));
     assert.equal(bobAccount.name, "Bob");
     assert.notEqual(bobAccount.context, alice.context);
     assert.equal(
@@ -1058,7 +1126,8 @@ async function runSuite() {
     });
     assert.equal(resumed.status, 200);
     const back = jar(resumed);
-    const active = await (await post("rpc", back)).json();
+    const active = await (await webRoutes.ensure("first", () => post("rpc", back))).json();
+    assert.equal(active.route, firstRoute.route);
     assert.equal(active.id, alice.id);
     assert.notEqual(active.context, alice.context);
     assert.equal((await send("rpc", back, alice.context, { command: "catalog" })).status, 409);
@@ -1081,12 +1150,120 @@ async function runSuite() {
     assert.equal((await send("logout", lastCookie, alone.context, {})).status, 200);
     assert.equal((await post("rpc", lastCookie)).status, 401);
     console.log("Web account isolation, expired cookies, stale writes, switch and forget OK");
+    // A remembered profile must survive without retaining authorization. The
+    // selected profile reuses its own route and can only reopen the same ID.
+    const savedRoute = await webRoutes.prepare("first");
+    const enterProfile = async (who, browserCookie, route, pool = "first") => {
+      testSubject = who;
+      const request = (operation) => pool ? webRoutes.ensure(pool, operation) : operation();
+      const started = await request(() => post("login", browserCookie, app, route));
+      assert.equal(started.status, 200);
+      auth = await loginParams(started);
+      return request(() => fetch(
+        app + "/client/callback?state=" + auth.get("state") + "&code=synthetic",
+        { redirect: "manual", headers: { cookie: jar(started) } },
+      ));
+    };
+    const savedCallback = await enterProfile("alice", savedRoute.cookie, savedRoute.route);
+    const savedSession = await confirmWeb(app, savedCallback, {
+      retention: { rememberAccount: true, keepLoggedIn: false, autoLogin: false,
+        retainDeviceKeys: false, retainLocalData: true, backgroundOnline: false },
+    });
+    const savedAccount = await (await post("rpc", savedSession)).json();
+    assert.equal(savedAccount.id, alice.id);
+    assert.equal(savedAccount.loginChoices.retention.keepLoggedIn, false);
+    assert.equal(savedAccount.loginChoices.retention.retainLocalData, true);
+    const noVisit = savedSession.split(";")[0];
+    assert.equal((await post("rpc", noVisit)).status, 401);
+    const remembered = await list(noVisit);
+    assert.equal(remembered.current, null);
+    assert.equal(remembered.others[0].requiresLogin, true);
+    assert.equal(remembered.others[0].hasRoute, true);
+    assert.equal((await send("accounts", noVisit, remembered.context, {
+      action: "switch", target: alice.id,
+    })).status, 409);
+    const selectedProfile = await send("accounts", noVisit, remembered.context, {
+      action: "reenter", target: alice.id,
+    });
+    assert.equal(selectedProfile.status, 200);
+    const selectedSid = jar(selectedProfile);
+    const mismatch = await enterProfile("bob", selectedSid);
+    assert.equal(mismatch.status, 409);
+    assert.equal((await list(selectedSid)).selected, alice.id);
+    const resumedProfile = await enterProfile("alice", selectedSid);
+    const newLogin = await confirmWeb(app, resumedProfile);
+    const reopened = await (await post("rpc", newLogin)).json();
+    assert.equal(reopened.id, alice.id);
+    assert.equal(reopened.route, savedRoute.route);
+    const changeRoute = await send("accounts", newLogin, reopened.context, {
+      action: "reconfigure", target: alice.id,
+    });
+    assert.equal(changeRoute.status, 200);
+    const changeSid = jar(changeRoute);
+    const candidate = await webRoutes.prepare("second", changeSid);
+    const change = await post("login", candidate.cookie, app, candidate.route);
+    assert.equal(change.status, 200);
+    auth = await loginParams(change);
+    const pendingChange = await fetch(
+      app + "/client/callback?state=" + auth.get("state") + "&code=synthetic",
+      { redirect: "manual", headers: { cookie: jar(change) } },
+    );
+    await confirmWeb(app, pendingChange, { decision:"cancel" });
+    const afterCancel = await list(changeSid);
+    const resumeOriginal = await send("accounts", changeSid, afterCancel.context, {
+      action:"switch", target:alice.id,
+    });
+    assert.equal(resumeOriginal.status,200);
+    const originalSid = jar(resumeOriginal);
+    const original = await (await post("rpc",originalSid)).json();
+    assert.equal(original.route,savedRoute.route);
+    assert.equal((await send("logout", originalSid, original.context, {})).status, 200);
+    console.log("Web remembered profile, required reauthentication and route binding OK");
+    const { verifyWebRetention } = await import("./checks/verify-web-retention.mjs");
+    await verifyWebRetention({ app, alice, enterProfile, jar, list, post, send, webRoutes });
     const endpoint = `http://127.0.0.1:${await isolatedPort()}`;
+    mockedCallback = endpoint + "/client/callback";
+    const nativeBase = "http://127.0.0.1:" + (await isolatedPort());
+    const publicEndpoint = new URL(trusted).origin;
+    const direct = {
+      CLIENT_KEY: keys.traveler,
+      PUBLIC_ORIGIN: publicEndpoint,
+      HOTEL_ENTRY: hotel,
+      OIDC_NATIVE_CLIENT: "demo",
+      OIDC_ISSUER: trusted,
+      OIDC_AUTHORIZE: trusted + "oidc/authorize",
+      OIDC_TOKEN: issuer + "/visit/token",
+      OIDC_JWKS: issuer + "/jwks",
+      IDENTITY_GATEWAY: issuer,
+      IDENTITY_KEY: visitGate,
+      AUTH_METHODS: "external,internal",
+    };
+    await run("traveler", nativeBase, { ...direct, NATIVE_IDENTITY_TRANSPORT: "tunnel" }, "/client/info");
+    nativeIngress = await nativeRoute(
+      publicEndpoint,
+      nativeBase,
+      routeCertificate(root, new URL(publicEndpoint).hostname),
+    );
+    const discovery = await (await nativeIngress.send("/client/info")).json();
+    assert.equal(discovery.publicOrigin, publicEndpoint);
+    assert.equal(discovery.approvalOrigin, publicEndpoint);
+    assert.equal(discovery.nativeIdentityTransport, "tunnel");
+    assert(discovery.nativeModes.includes("internal"));
+    const localPost = (path, headers = {}, body = {}) =>
+      nativeIngress.send("/client/" + path, {
+        method: "POST",
+        headers: { origin: publicEndpoint, "x-daydream": "4", "content-type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+    const unbound = await localPost("login?mode=internal", { "x-loopback-port": "54321" }, { legal });
+    assert.equal(unbound.status, 403);
+    assert.equal(unbound.headers.get("set-cookie"), null);
     await run(
       "traveler",
       endpoint,
       {
         ENABLE_WEB: "1",
+      WEB_CAPABILITIES: "dreams,localCompute,localState,records,functions,mediaPlayback,notifications,network,backgroundRun,privacy,devices,studio,admin,files,fileUpload,delegation,clipboard,location,camera,microphone",
         CLIENT_KEY: keys.traveler,
         WEB_ROOT: site,
         PUBLIC_ORIGIN: endpoint,
@@ -1103,7 +1280,7 @@ async function runSuite() {
       },
       "/client/info",
     );
-    const invoke = (path, headers = {}, body = {}) =>
+    const browserPost = (path, headers = {}, body = {}) =>
       fetch(`${endpoint}/client/${path}`, {
         method: "POST",
         headers: {
@@ -1115,27 +1292,58 @@ async function runSuite() {
         body: JSON.stringify(body),
         redirect: "manual",
       });
+    const directInternal = await browserPost(
+      "login?mode=internal",
+      { "x-loopback-port": "54321" },
+      { legal },
+    );
+    assert.equal(directInternal.status, 403);
+    assert.equal((await directInternal.json()).error, "IDENTITY_TRANSPORT_UNAVAILABLE");
+    assert.equal(directInternal.headers.get("set-cookie"), null);
+    const invoke = browserPost;
     const enter = async (mode, choice, local = false) => {
+      const invoke = local ? localPost : browserPost;
       confirm = choice;
       testSubject = "alice";
       const first = await invoke(
         `login?mode=${mode}`,
-        local ? { "x-loopback-port": "54321" } : {},
+        local
+          ? { "x-loopback-port": "54321", ...(mode === "internal" ? { "x-identity-transport": "tunnel" } : {}) }
+          : {},
         { cloudPrivacy: true, legal },
       );
-      assert.equal(first.status, 200);
-      const resume = () =>
-        fetch(`${endpoint}/client/callback?state=${auth.get("state")}&code=synthetic`, {
-          headers: { cookie: jar(first) },
-          redirect: "manual",
-        });
+      auth = await loginParams(first);
+      const resume = () => {
+        const path = "/client/callback?state=" + auth.get("state") + "&code=synthetic";
+        const options = { headers: { cookie: jar(first) }, redirect: "manual" };
+        return local ? nativeIngress.send(path, options) : fetch(endpoint + path, options);
+      };
       const callback = await resume();
       assert.equal(callback.status, 303);
       assert.equal((await resume()).status, 401);
-      const headers = { cookie: jar(callback) };
+      const headers = { cookie: local ? jar(callback) : await confirmWeb(endpoint, callback) };
       const guard = callback.headers.get("x-hotel-visit");
       if (!local) assert.equal(guard, null);
       if (guard) headers["x-hotel-visit"] = guard;
+      if (local) {
+        assert.match(headers.cookie, /^__Host-ddh-traveler-staged=/);
+        assert.equal((await invoke("rpc", headers, { command: "me" })).status, 401);
+        const review = await invoke("native-summary", headers);
+        assert.equal(review.status, 200);
+        assert.equal((await invoke("native-summary", headers)).status, 401);
+        const summary = await review.json();
+        assert.deepEqual(Object.keys(summary).sort(), ["id", "instance", "loginChoices", "name", "product"]);
+        assert.equal(summary.instance, instance);
+        headers.cookie = jar(review);
+        assert.match(headers.cookie, /^__Host-ddh-traveler-confirm=/);
+        assert.equal((await invoke("rpc", headers, { command: "me" })).status, 401);
+        const approved = await invoke("native-confirm", headers);
+        assert.equal(approved.status, 204);
+        assert.equal((await invoke("native-confirm", headers)).status, 401);
+        headers.cookie = jar(approved);
+        assert.match(headers.cookie, /^__Host-ddh-traveler-session=/);
+        assert.equal((await invoke("rpc", headers, { command: "catalog" })).status, 401);
+      }
       const account = async (h = headers) =>
         (
           await invoke("rpc", h, {
@@ -1153,7 +1361,7 @@ async function runSuite() {
         choice === "accept" ? ["cloudPrivacyRead"] : [],
       );
       if (me.context) headers["x-daydream-context"] = me.context;
-      return { account, headers, cloud: async () => (await account()).loginChoices.cloudPrivacy };
+      return { account, headers, invoke, cloud: async () => (await account()).loginChoices.cloudPrivacy };
     };
     const interactive = await enter("external", "accept");
     const separate = await enter("internal", "replay");
@@ -1180,8 +1388,8 @@ async function runSuite() {
     assert.equal(await local.cloud(), true);
     const absent = await enter("external", "skip");
     assert.equal(await absent.cloud(), false);
-    assert.equal((await invoke("logout", local.headers)).status, 200);
-    assert.equal((await invoke("rpc", local.headers, { command: "me" })).status, 401);
+    assert.equal((await localPost("logout", local.headers)).status, 200);
+    assert.equal((await localPost("rpc", local.headers, { command: "me" })).status, 401);
     console.log(
       "Cloud login: external and isolated, replay, forged client fields, cold native restore, revoke and logout OK",
     );
@@ -1191,7 +1399,7 @@ async function runSuite() {
     const refused = async () => {
       const statuses = await Promise.all(
         sessions.map(
-          async ({ headers }) =>
+          async ({ headers, invoke }) =>
             (await invoke("rpc", headers, { command: "me", data: { legal, legalSequence: 1 } }))
               .status,
         ),
@@ -1225,6 +1433,8 @@ async function runSuite() {
 try {
   await runSuite();
 } finally {
+  nativeIngress?.close();
+  webRoutes?.close();
   registry.close();
   connectors?.close();
   if (vite) await vite.close();

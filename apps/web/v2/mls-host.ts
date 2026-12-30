@@ -7,10 +7,12 @@ import {
   type MlsHistoryMode,
   type MlsKeyPackage,
   type MlsMemberIdentity,
+  type MlsPrepared,
   type SecureRequest,
   createMlsClient,
 } from "../../../platform/sdk/src/e2ee";
 import type { Identity } from "./device-host";
+import { createMailbox } from "./mls-mailbox";
 
 export type LocalVaultOp = <T>(op: string, args: unknown) => Promise<T>;
 
@@ -23,9 +25,12 @@ export type MlsDecryptedMessage = {
 export type MlsHostOptions = {
   controlCall: SecureRequest;
   localOp: LocalVaultOp;
+  currentDevice?: () => Promise<MlsMemberIdentity>;
   trustedDevices: () => Promise<readonly { device: Identity; state: string }[]>;
   minKeyPackages?: number;
   replenishBatch?: number;
+  /** The hotel confirms this one room and device before dispatching its control operations. */
+  managedRoom?: string;
 };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -51,12 +56,20 @@ export function encodeU64Be(value: number): Uint8Array {
   return out;
 }
 
-export function createMlsHostSession(options: MlsHostOptions) {
+// These hints can outlive a dispatch on one device. Keep the transport,
+// ticket and any pending Welcome reader private to the current dispatch.
+export function createMlsHostHints() {
+  return {
+    available: null as number | null,
+    revoked: new Map<string, Set<string>>(),
+  };
+}
+
+export function createMlsHostSession(options: MlsHostOptions, hints = createMlsHostHints()) {
   const mls = createMlsClient(options.controlCall);
   const minKeyPackages = options.minKeyPackages ?? 8;
   const replenishBatch = options.replenishBatch ?? 16;
-  let knownAvailableKeyPackages: number | null = null;
-  const knownRevokedByGroup = new Map<string, Set<string>>();
+  const knownRevokedByGroup = hints.revoked;
 
   function noteRevokedDevices(groupId: string, deviceIds?: readonly string[]) {
     if (!deviceIds?.length) return;
@@ -73,12 +86,8 @@ export function createMlsHostSession(options: MlsHostOptions) {
   async function ensureKeyPackages(
     force = false,
   ): Promise<{ inserted: number; available: number }> {
-    if (
-      !force &&
-      knownAvailableKeyPackages !== null &&
-      knownAvailableKeyPackages >= minKeyPackages
-    ) {
-      return { inserted: 0, available: knownAvailableKeyPackages };
+    if (!force && hints.available !== null && hints.available >= minKeyPackages) {
+      return { inserted: 0, available: hints.available };
     }
     const batch = await options.localOp<{ packages: { packageB64: string }[] }>(
       "mlsGenerateKeyPackages",
@@ -95,14 +104,12 @@ export function createMlsHostSession(options: MlsHostOptions) {
       generated.push(kp.packageB64);
     }
     const published = await mls.publishKeyPackages(generated);
-    knownAvailableKeyPackages = published.available;
+    hints.available = published.available;
     return published;
   }
 
   function noteKeyPackageConsumed() {
-    if (knownAvailableKeyPackages !== null && knownAvailableKeyPackages > 0) {
-      knownAvailableKeyPackages -= 1;
-    }
+    if (hints.available !== null && hints.available > 0) hints.available--;
   }
 
   function makeDriver(
@@ -135,9 +142,36 @@ export function createMlsHostSession(options: MlsHostOptions) {
 
   async function createGroup(groupId: string) {
     const groupIdB64 = groupIdUuidToB64(groupId);
-    const localSummary = await options.localOp<MlsGroupSummary>("mlsCreateGroup", { groupIdB64 });
+    // A lost create request can leave a persisted local founder at epoch zero.
+    // Only the uninitialized, approved room can resume that exact creation.
+    const existing =
+      options.managedRoom === groupId
+        ? await groupSummary(groupId).catch(() => undefined)
+        : undefined;
+    const localSummary =
+      existing ?? (await options.localOp<MlsGroupSummary>("mlsCreateGroup", { groupIdB64 }));
+    if (options.managedRoom) {
+      const self = await device();
+      const [founder] = localSummary.members;
+      if (
+        options.managedRoom !== groupId ||
+        localSummary.groupIdB64 !== groupIdB64 ||
+        localSummary.epoch !== 0 ||
+        localSummary.members.length !== 1 ||
+        founder?.deviceId !== self.deviceId ||
+        founder.userId !== self.userId ||
+        founder.instanceId !== self.instanceId
+      )
+        throw Error("MLS_ACCESS_DENIED");
+    }
     const created = await mls.createGroup(groupId, localSummary.treeHashHex);
-    await ensureKeyPackages();
+    if (
+      created?.groupId?.toLowerCase() !== groupId.toLowerCase() ||
+      created.epoch !== localSummary.epoch ||
+      created.treeHash?.toLowerCase() !== localSummary.treeHashHex.toLowerCase()
+    )
+      throw Error("INVALID_MLS_RESPONSE");
+    if (!options.managedRoom) await ensureKeyPackages();
     return { ...created, groupIdB64, summary: localSummary };
   }
 
@@ -149,13 +183,19 @@ export function createMlsHostSession(options: MlsHostOptions) {
       cursor = current.epoch;
     }
     let applied = 0;
+    let pages = 0;
     let latestSummary: MlsGroupSummary | null = null;
     while (true) {
+      if (options.managedRoom && ++pages > 32) throw Error("MLS_RETRY_EXHAUSTED");
       const page = await mls.fetchCommitsPage(groupId, cursor);
       noteRevokedDevices(groupId, page.revokedDeviceIds);
       const { commits } = page;
-      if (!commits.length) break;
+      if (!commits.length) {
+        if (page.hasMore) throw Error("INVALID_MLS_RESPONSE");
+        break;
+      }
       for (const commit of commits) {
+        if (commit.epoch !== cursor + 1) throw Error("MLS_COMMIT_GAP");
         const next = await options.localOp<MlsGroupSummary | null>("mlsProcessCommit", {
           groupIdB64,
           commitB64: commit.commitB64,
@@ -163,9 +203,15 @@ export function createMlsHostSession(options: MlsHostOptions) {
         });
         if (next === null) {
           knownRevokedByGroup.delete(groupId);
-          await options.localOp<void>("mlsLeaveLocal", { groupIdB64 }).catch(() => {});
+          // mlsProcessCommit removed the local membership atomically.
           throw Error("MLS_MEMBER_REMOVED");
         }
+        if (
+          next.groupIdB64 !== groupIdB64 ||
+          next.epoch !== commit.epoch ||
+          next.treeHashHex.toLowerCase() !== commit.treeHash.toLowerCase()
+        )
+          throw Error("INVALID_MLS_RESPONSE");
         latestSummary = next;
         cursor = commit.epoch;
         applied += 1;
@@ -183,13 +229,36 @@ export function createMlsHostSession(options: MlsHostOptions) {
     return joining;
   }
 
-  async function drainWelcomes() {
+  function sameDevice(member: MlsMemberIdentity, self: MlsMemberIdentity) {
+    return (
+      member?.instanceId === self.instanceId &&
+      member.userId === self.userId &&
+      member.deviceId === self.deviceId
+    );
+  }
+
+  function checkMembership(summary: MlsGroupSummary, groupIdB64: string, self: MlsMemberIdentity) {
+    if (
+      summary?.groupIdB64 !== groupIdB64 ||
+      !Number.isSafeInteger(summary.epoch) ||
+      summary.epoch < 0 ||
+      !Array.isArray(summary.members) ||
+      !summary.members.some((m) => sameDevice(m, self))
+    )
+      throw Error("MLS_ACCESS_DENIED");
+  }
+
+  async function drainWelcomes(allowed?: ReadonlySet<string>) {
     const welcomes = await mls.fetchWelcomes();
+    if (options.managedRoom && welcomes.length > 1) throw Error("INVALID_MLS_RESPONSE");
     const joined: { groupId: string; epoch: number; summary: MlsGroupSummary }[] = [];
     const seen = new Set<string>();
     let pending = 0;
     let quarantined = 0;
     for (const welcome of welcomes) {
+      if (allowed && !allowed.has(welcome?.groupId)) continue;
+      if (options.managedRoom && welcome?.groupId !== options.managedRoom)
+        throw Error("MLS_ACCESS_DENIED");
       if (
         !welcome ||
         typeof welcome.id !== "string" ||
@@ -209,34 +278,43 @@ export function createMlsHostSession(options: MlsHostOptions) {
       seen.add(welcome.id);
       const groupIdB64 = groupIdUuidToB64(welcome.groupId);
       try {
-        // A sealed join may have completed just before losing the connection.
-        // Never consume its one-time package twice. Only ACK after catch-up.
+        // The scoped vault replaces a stale membership atomically. When an
+        // earlier join persisted but its ACK was lost, only catch up and ACK.
+        const self = await device();
         let summary = await options
           .localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 })
           .catch(() => undefined);
-        if (!summary) {
+        if (summary) checkMembership(summary, groupIdB64, self);
+        if (!summary || summary.epoch < welcome.epoch) {
           summary = await options.localOp<MlsGroupSummary>("mlsJoinFromWelcome", {
             welcomeB64: welcome.welcomeB64,
             groupIdB64,
             epoch: welcome.epoch,
           });
+          checkMembership(summary, groupIdB64, self);
+          if (summary.epoch !== welcome.epoch) throw Error("INVALID_MLS_RESPONSE");
           noteKeyPackageConsumed();
         }
-        if (summary.epoch < welcome.epoch) {
-          quarantined++;
-          continue;
-        }
         const caughtUp = await syncCommits(welcome.groupId, summary.epoch);
-        await mls.ackWelcome(welcome.id);
-        joined.push({
-          groupId: welcome.groupId,
-          epoch: caughtUp.epoch,
-          summary: caughtUp.summary ?? summary,
-        });
+        const current = caughtUp.summary ?? summary;
+        if (caughtUp.summary) checkMembership(caughtUp.summary, groupIdB64, self);
+        if (!sameDevice(await device(), self)) throw Error("MLS_ACCESS_DENIED");
+        if ((await mls.ackWelcome(welcome.id))?.completed !== true)
+          throw Error("INVALID_MLS_RESPONSE");
+        joined.push({ groupId: welcome.groupId, epoch: caughtUp.epoch, summary: current });
       } catch (error) {
+        if (options.managedRoom) throw error;
         if (
           error instanceof Error &&
-          ["MLS_MEMBER_REMOVED", "INVALID_RECORD", "REPLAY", "INTEGRITY"].includes(error.message)
+          [
+            "MLS_MEMBER_REMOVED",
+            "MLS_ACCESS_DENIED",
+            "UNTRUSTED_DEVICE",
+            "INVALID_MLS_RESPONSE",
+            "INVALID_RECORD",
+            "REPLAY",
+            "INTEGRITY",
+          ].includes(error.message)
         ) {
           quarantined++;
         } else {
@@ -244,7 +322,7 @@ export function createMlsHostSession(options: MlsHostOptions) {
         }
       }
     }
-    await ensureKeyPackages();
+    if (!options.managedRoom) await ensureKeyPackages();
     return { joined, pending, quarantined };
   }
 
@@ -252,12 +330,15 @@ export function createMlsHostSession(options: MlsHostOptions) {
     groupId: string,
     targetDeviceId: string,
     historyMode: MlsHistoryMode = "after_join",
+    expectedUser?: string,
   ) {
     const groupIdB64 = groupIdUuidToB64(groupId);
     return mls.commitWithRetry(
       groupId,
       makeDriver(groupIdB64, async () => {
         const kp: MlsKeyPackage = await mls.claimKeyPackage(targetDeviceId);
+        if (kp.deviceId !== targetDeviceId || (expectedUser && kp.travelerId !== expectedUser))
+          throw Error("INVALID_MLS_RESPONSE");
         const bundle = await options.localOp<MlsCommitBundle>("mlsPrepareAddMember", {
           groupIdB64,
           packageB64: kp.packageB64,
@@ -276,11 +357,44 @@ export function createMlsHostSession(options: MlsHostOptions) {
     );
   }
 
-  async function removeMember(groupId: string, target: MlsMemberIdentity) {
+  async function resumeMembership(groupId: string, pending: MlsPrepared) {
+    if (options.managedRoom !== groupId) throw Error("MLS_ACCESS_DENIED");
+    let submitted = false;
+    return mls.commitWithRetry(
+      groupId,
+      makeDriver(groupIdUuidToB64(groupId), async () => {
+        // Replay the original bytes once. A competing commit requires a new
+        // room status and fresh check of the approved device roster.
+        if (submitted) throw Error("ROSTER_CHANGED");
+        submitted = true;
+        return pending;
+      }),
+    );
+  }
+
+  async function removeMember(
+    groupId: string,
+    target: MlsMemberIdentity,
+    remaining?: ReadonlySet<string>,
+  ) {
     const groupIdB64 = groupIdUuidToB64(groupId);
+    let prepared = false;
     return mls.commitWithRetry(
       groupId,
       makeDriver(groupIdB64, async () => {
+        // A conflict may have changed membership. A new commit requires a
+        // fresh hotel status, even for a target approved on the last epoch.
+        if (remaining && prepared) {
+          const status = await mls.groupStatus(groupId);
+          const updated = new Set(status.revokedDeviceIds);
+          if (
+            updated.size !== remaining.size ||
+            updated.size !== status.revokedDeviceIds.length ||
+            status.revokedDeviceIds.some((device) => !remaining.has(device))
+          )
+            throw Error("MLS_ACCESS_DENIED");
+        }
+        prepared = true;
         const bundle = await options.localOp<MlsCommitBundle>("mlsPrepareRemoveMember", {
           groupIdB64,
           target,
@@ -343,9 +457,22 @@ export function createMlsHostSession(options: MlsHostOptions) {
         revokedIds.has(member.deviceId) ||
         (ownUserIds.has(member.userId) && !trustedOwnIds.has(member.deviceId)),
     );
+    // Directory gaps and caller hints can stop a send, but only the
+    // authenticated group status can authorize a membership change.
+    const verified = new Set(serverStatus.revokedDeviceIds);
+    if (
+      serverStatus.epoch !== summary.epoch ||
+      verified.size > 256 ||
+      verified.size !== serverStatus.revokedDeviceIds.length ||
+      verified.size !== toRemove.length ||
+      new Set(toRemove.map((member) => member.deviceId)).size !== toRemove.length ||
+      toRemove.some((member) => !verified.has(member.deviceId))
+    )
+      throw Error("MLS_ACCESS_DENIED");
     const removed: string[] = [];
     for (const member of toRemove) {
-      await removeMember(groupId, member);
+      await removeMember(groupId, member, verified);
+      verified.delete(member.deviceId);
       removed.push(member.deviceId);
       knownRevokedByGroup.get(groupId)?.delete(member.deviceId);
     }
@@ -406,27 +533,37 @@ export function createMlsHostSession(options: MlsHostOptions) {
 
   async function groupSummary(groupId: string) {
     const groupIdB64 = groupIdUuidToB64(groupId);
-    try {
-      return await options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
-    } catch {
-      // Only the authenticated server can attest a legacy, unscoped snapshot.
-      // Never take epoch, tree or domain from the guest.
-      const state = await mls.groupStatus(groupId);
-      return options.localOp<MlsGroupSummary>("mlsRecoverScope", {
-        groupIdB64,
-        epoch: state.epoch,
-        treeHash: state.treeHash,
-      });
-    }
+    return options.localOp<MlsGroupSummary>("mlsGroupSummary", { groupIdB64 });
+  }
+
+  async function device() {
+    if (!options.currentDevice) throw Error("DEVICE_NOT_AUTHORIZED");
+    const { instanceId, userId, deviceId } = await options.currentDevice();
+    return { instanceId, userId, deviceId };
   }
 
   return Object.freeze({
+    ...createMailbox({
+      control: mls,
+      local: options.localOp,
+      device,
+      encodeGroup: groupIdUuidToB64,
+      beforeSend: enforcePreSendPcs,
+      // A scoped mailbox read must never reuse an all-groups Welcome reader.
+      join: (groups) => drainWelcomes(groups),
+      sync: syncCommits,
+      create: createGroup,
+      add: addMember,
+      summary: groupSummary,
+    }),
+    device,
     control: mls,
     ensureKeyPackages,
     createGroup,
     syncWelcomes,
     syncCommits,
     addMember,
+    resumeMembership,
     removeMember,
     selfUpdate,
     enforcePreSendPcs,

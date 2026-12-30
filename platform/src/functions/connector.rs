@@ -1,9 +1,10 @@
-//! Paid connector operations. The hotel reserves a provider-enforced ceiling
-//! before dispatch. Only a conclusive receipt can release the reservation.
+//! Paid services reserve a provider-enforced ceiling until a conclusive
+//! receipt. Zero-cost sends use a separate, explicitly enabled route.
 use super::*;
 use crate::hotel::id;
 use std::collections::BTreeSet;
 mod network;
+pub(super) mod outbound;
 use network::route;
 
 const UNAVAILABLE: Fault = Fault(503, "CONNECTOR_NOT_CONFIGURED");
@@ -28,6 +29,8 @@ fn endpoint(text: &str) -> Res<url::Url> {
     if text.len() > 512
         || u.scheme() != "https"
         || u.domain().is_none()
+        || u.port_or_known_default() == Some(0)
+        || u.path().contains("//")
         || u.as_str() != text
         || u.query().is_some()
         || u.fragment().is_some()
@@ -43,6 +46,9 @@ fn endpoint(text: &str) -> Res<url::Url> {
     Ok(u)
 }
 impl Spec {
+    pub(super) fn outbound(&self) -> bool {
+        self.ceiling == 0 && self.payers.is_empty()
+    }
     pub(super) fn validate(&self, a: &Value) -> Res<()> {
         endpoint(&self.target)?;
         if !(1..=64).contains(&self.service.len())
@@ -58,25 +64,30 @@ impl Spec {
                 .categories
                 .iter()
                 .any(|s| !(2..=64).contains(&s.len()) || s.chars().any(char::is_control))
-            || !(1..=3).contains(&self.payers.len())
+            || self.payers.len() > 3
             || self.payers.iter().collect::<BTreeSet<_>>().len() != self.payers.len()
             || !self
                 .payers
                 .iter()
                 .all(|s| matches!(s.as_str(), "creator" | "traveler" | "instance"))
             || !(1..=100_000).contains(&self.estimated)
-            || !(1..=1_000_000_000).contains(&self.ceiling)
-            || a["sideEffect"] != "payment"
+            || !match a["sideEffect"].as_str() {
+                Some("payment") => !self.payers.is_empty() && (1..=1_000_000_000).contains(&self.ceiling),
+                Some("external") => self.outbound() && a["risk"] == "high" && a["idempotent"] == true
+                    && a["cancelable"] == false && a["audience"] == json!(["ui"]),
+                _ => false,
+            }
             || a["output"] != json!({"accepted":"boolean"})
         {
             return Err(BAD);
         }
         Ok(())
     }
-    // The scope deliberately excludes UI bytes and release numbers.
-    fn hash(&self, a: &Value) -> String {
+    // A new operation version requires a new service authorization. An
+    // unrelated UI-only package change preserves this server-side scope.
+    pub(super) fn hash(&self, a: &Value) -> String {
         digest(
-            json!([self, a["name"], a["input"], a["permission"]])
+            json!([self, a["name"], a["version"], a["input"], a["permission"]])
                 .to_string()
                 .as_bytes(),
         )
@@ -105,15 +116,12 @@ pub(crate) async fn directory(
     };
     let filter = data.get("dream").map(|_| id(data, "dream")).transpose()?;
     // Keep a dream's active and historical billing scopes on the same page.
-    // Older callers still receive an array in the original display order.
     let page_size = data
         .get("pageSize")
         .map(|n| n.as_u64().filter(|v| (1..=32).contains(v)).ok_or(BAD))
-        .transpose()?;
+        .transpose()?
+        .unwrap_or(16);
     let after = data.get("after").map(|_| id(data, "after")).transpose()?;
-    if after.is_some() && page_size.is_none() {
-        return Err(BAD);
-    }
     let cursor = t.bind(
         "SELECT d.id,d.title,e.digest,e.version,a.value,
          COALESCE(d.current_digest=e.digest AND NOT e.revoked AND NOT d.unlisted,false) AS active,
@@ -128,8 +136,8 @@ pub(crate) async fn directory(
          AND a.value->'cloud'->>'operation'='connector'
          AND (d.current_digest=e.digest OR EXISTS(SELECT 1 FROM connector_key WHERE dream=d.id AND payer=$2 AND account=$3)
               OR ($2<>'traveler' AND EXISTS(SELECT 1 FROM connector_scope WHERE dream=d.id)))
-         ORDER BY CASE WHEN $6::boolean THEN d.id END,active DESC,d.title,d.id,b.created DESC,e.digest,a.value->>'name'",
-        &[&uid, &payer, &account, &filter, &after, &page_size.is_some()],
+         ORDER BY d.id,active DESC,b.created DESC,e.digest,a.value->>'name'",
+        &[&uid, &payer, &account, &filter, &after],
     ).await?;
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
@@ -154,7 +162,7 @@ pub(crate) async fn directory(
                 continue;
             }
             if last != Some(dream) {
-                if page_size == Some(dreams) {
+                if page_size == dreams {
                     return Ok(json!({"items": items, "after": last}));
                 }
                 dreams += 1;
@@ -169,11 +177,7 @@ pub(crate) async fn directory(
             break;
         }
     }
-    if page_size.is_some() {
-        Ok(json!({"items": items}))
-    } else {
-        Ok(json!(items))
-    }
+    Ok(json!({"items": items}))
 }
 
 pub(crate) async fn manage(
@@ -252,7 +256,7 @@ pub(crate) async fn manage(
             }
             t.query_opt("UPDATE connector_scope SET revision=revision+1,decision=$3,cap=$4 WHERE dream=$1 AND scope=$2 AND revision=$5 AND (decision='pending' OR (decision='approved' AND $3='revoked')) RETURNING revision",
               &[&app,&hash,&decision,&cap,&revision]).await?.ok_or(Fault(409,"CONNECTOR_REVIEW_CHANGED"))?;
-            t.execute("DELETE FROM connector_consent WHERE dream=$1", &[&app])
+            t.execute("DELETE FROM connector_consent WHERE dream=$1 AND scope=$2", &[&app, &hash])
                 .await?;
             json!({"revision":revision+1,"decision":decision,"limit":cap})
         }
@@ -309,6 +313,38 @@ fn aad(context: &str, scope: &str, binding: &str, key: Uuid, budget: i64) -> Str
     json!([context, scope, binding, key, budget]).to_string()
 }
 
+async fn permitted_route(
+    t: &Transaction<'_>,
+    policy: &Policy,
+    app: Uuid,
+    spec: &Spec,
+    hash: &str,
+) -> Res<(network::Route, i64)> {
+    let route = route(spec)?;
+    let revision = match policy.network.as_str() {
+        "whitelist" if route.whitelist => 0,
+        "declared" => 0,
+        "approval" => t.query_opt(
+            "SELECT revision FROM connector_scope WHERE dream=$1 AND scope=$2 AND decision='approved' FOR SHARE",
+            &[&app, &hash],
+        ).await?.ok_or(BLOCKED)?.get::<_, i64>(0),
+        _ => return Err(BLOCKED),
+    };
+    Ok((route, revision))
+}
+
+async fn count_dispatch(t: &Transaction<'_>, uid: Uuid, app: Uuid) -> Res<()> {
+    let meter = control::Meter::lock(t, uid, app, control::Unit::Connector).await?;
+    t.execute(
+        "INSERT INTO connector_meter AS m VALUES($1,$2,floor(extract(epoch from clock_timestamp())/60)::bigint,1)
+         ON CONFLICT(actor,dream) DO UPDATE SET minute=excluded.minute,
+           units=CASE WHEN m.minute=excluded.minute THEN m.units+1 ELSE 1 END",
+        &[&uid, &app],
+    ).await?;
+    meter.check(t).await?;
+    Ok(())
+}
+
 struct Selection {
     key: Uuid,
     account: Uuid,
@@ -339,13 +375,7 @@ impl Invocation<'_> {
             data,
         } = *self;
         let hash = spec.hash(a);
-        let route = route(spec)?;
-        let revision=match policy.network.as_str(){
-            "whitelist" if route.whitelist=>0,
-            "declared"=>0,
-            "approval"=>t.query_opt("SELECT revision FROM connector_scope WHERE dream=$1 AND scope=$2 AND decision='approved' FOR SHARE",&[&app,&hash]).await?.ok_or(BLOCKED)?.get::<_,i64>(0),
-            _=>return Err(BLOCKED),
-        };
+        let (route, revision) = permitted_route(t, policy, app, spec, &hash).await?;
         let payer = text(data, "payer")?;
         if !spec.payers.iter().any(|v| v == payer) {
             return Err(KEY);
@@ -393,6 +423,55 @@ impl Invocation<'_> {
     }
 }
 
+async fn reserve_confirmation(
+    t: &Transaction<'_>,
+    identity: (Uuid, Uuid, &str, Uuid),
+    binding: (&str, &str),
+    auth: &Value,
+    pending: &Value,
+) -> Res<()> {
+    let (uid, app, package, request) = identity;
+    let (fingerprint, hash) = binding;
+    let prompt = id(pending, "id")?;
+    let login = text(&auth["privacySession"],"operation")?;
+    t.execute(
+        "DELETE FROM connector_consent WHERE actor=$1 AND expires<=clock_timestamp()",
+        &[&uid],
+    ).await?;
+    // This row reserves the exact proposal. It confers no authority until
+    // the matching gateway prompt has been approved and consumed.
+    let created = t.execute(
+        "INSERT INTO connector_consent(actor,dream,package,request,fingerprint,expires,scope,operation,prompt)
+         VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '90 seconds',$6,$7,$8)
+         ON CONFLICT DO NOTHING",
+        &[&uid,&app,&package,&request,&fingerprint,&hash,&login,&prompt],
+    ).await?;
+    if created != 1 {
+        return Err(Fault(409,"IDEMPOTENCY_CONFLICT"));
+    }
+    Ok(())
+}
+
+async fn consume_confirmation(
+    t: &Transaction<'_>,
+    identity: (Uuid, Uuid, Uuid),
+    binding: (&str, &str),
+    auth: &Value,
+    prompt: Uuid,
+    error: Fault,
+) -> Res<()> {
+    let (uid, app, request) = identity;
+    let (fingerprint, hash) = binding;
+    let login = text(&auth["privacySession"],"operation")?;
+    t.query_opt(
+        "DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND request=$3
+         AND fingerprint=$4 AND expires>clock_timestamp() AND scope=$5
+         AND operation=$6 AND prompt=$7 RETURNING request",
+        &[&uid,&app,&request,&fingerprint,&hash,&login,&prompt],
+    ).await?.ok_or(error)?;
+    Ok(())
+}
+
 pub(crate) struct PreparedConnector {
     pub(super) instance: Uuid,
     pub(super) uid: Uuid,
@@ -428,9 +507,13 @@ pub(super) async fn invoke(
     cmd: &str,
     data: &Value,
     p: &Policy,
+    auth: &Value,
 ) -> Res<ConnectorStep> {
     let (instance, uid, app, epoch, member) = scope;
     let (m, a, spec) = request_data;
+    if spec.outbound() {
+        return Err(DENIED);
+    }
     let name = text(a, "name")?;
     let package = text(data, "digest")?;
     let version = a["version"].as_i64().ok_or(BAD)?;
@@ -463,21 +546,23 @@ pub(super) async fn invoke(
         ..
     } = invoke.select(t, p).await?;
     let payer = text(data, "payer")?;
+    // The proposal and the actual call are checked independently against
+    // the signed declaration, selected credential, budget and network policy.
+    let title: String = t.query_one("SELECT title FROM dream WHERE id=$1", &[&app]).await?.get(0);
+    let details = json!({
+        "dream":app, "title":title, "package":package, "action":name,
+        "version":version, "source":data["source"], "spec":spec, "payer":payer,
+        "input":data["input"], "fingerprint":fingerprint,
+    });
     if cmd == "allowFunction" {
-        if data["allow"] != true {
-            return Err(BAD);
+        if auth["command"] != "openCloudManage" || data.get("allow").is_some() {
+            return Err(Fault(403, "HIGHER_PRIVILEGE_REQUIRED"));
         }
-        t.execute(
-            "DELETE FROM connector_consent WHERE actor=$1 AND expires<=clock_timestamp()",
-            &[&uid],
-        )
-        .await?;
-        t.execute("INSERT INTO connector_consent VALUES($1,$2,$3,$4,$5,clock_timestamp()+interval '90 seconds')",
-            &[&uid,&app,&package,&request,&fingerprint]).await?;
-        audit(t,uid,"allowFunction",json!({"dream":app,"package":package,"request":request,"name":name,"payer":payer,"ceiling":ceiling,"allow":true})).await?;
-        return Ok(ConnectorStep::Done(
-            json!({"enabled":true,"allowed":true,"confirmEach":true}),
-        ));
+        let pending = crate::privacy::confirmation::propose(
+            t, (instance,uid,"traveler"), auth, "payment", request, details,
+        ).await?;
+        reserve_confirmation(t, (uid, app, package, request), (&fingerprint, &hash), auth, &pending).await?;
+        return Ok(ConnectorStep::Done(pending));
     }
     if cmd != "callFunction" {
         return Err(BAD);
@@ -506,8 +591,13 @@ pub(super) async fn invoke(
     }
     // Consume single-use consent & meter inside the short pre-execution tx so
     // any subsequent WASM trap, timeout, or {"accepted":false} never rolls them back.
-    t.query_opt("DELETE FROM connector_consent WHERE actor=$1 AND dream=$2 AND request=$3 AND fingerprint=$4 AND expires>clock_timestamp() RETURNING request",
-         &[&uid,&app,&request,&fingerprint]).await?.ok_or(Fault(403,"PAYMENT_CONFIRMATION_REQUIRED"))?;
+    let prompt = crate::privacy::confirmation::consume(
+        t, (instance,uid,"traveler"), auth, "payment", request, details,
+    ).await?;
+    consume_confirmation(t, (uid, app, request), (&fingerprint, &hash), auth, prompt,
+        Fault(403,"PAYMENT_CONFIRMATION_REQUIRED")).await?;
+    audit(t,uid,"allowFunction",json!({"dream":app,"package":package,"request":request,
+        "name":name,"payer":payer,"ceiling":ceiling,"allow":true})).await?;
     meter(t, uid, app, "", p.per_minute).await?;
     meter(t, uid, app, name, a["maxCalls"].as_i64().ok_or(BAD)? as i32).await?;
     let policy_revision: i64 = t
@@ -552,6 +642,7 @@ pub(super) async fn execute_and_settle(
     trusted: Option<&[u8]>,
     data: &Value,
     prep: PreparedConnector,
+    run:Option<Uuid>,
 ) -> Res<Value> {
     let (value, fuel) = engine::execute(&prep.manifest, &prep.action, prep.envelope).await?;
     if value != json!({"accepted":true}) {
@@ -559,7 +650,7 @@ pub(super) async fn execute_and_settle(
     }
     let pending_result = {
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
-        let (t, _) = super::begin_phase3_tx(
+        let (t, policy) = super::begin_phase3_tx(
             &mut db,
             prep.uid,
             prep.app,
@@ -567,6 +658,7 @@ pub(super) async fn execute_and_settle(
             &prep.package,
             &prep.manifest,
             BLOCKED,
+            run,
         )
         .await?;
         let cur_rev: i64 = t
@@ -597,6 +689,23 @@ pub(super) async fn execute_and_settle(
                 return Ok(answer);
             }
         } else {
+            // WASM ran outside the policy lock. Check the precise approved
+            // scope, payer, key and route again before placing any hold.
+            let Operation::Connector(spec) = operation(&prep.manifest, &prep.action)? else {
+                return Err(BAD);
+            };
+            let current = Invocation {
+                instance: prep.instance,
+                uid: prep.uid,
+                app: prep.app,
+                epoch: prep.epoch,
+                a: &prep.action,
+                spec: &spec,
+                data,
+            }.select(&t, &policy).await?;
+            if current.binding != prep.binding || current.fingerprint != prep.fingerprint {
+                return Err(Fault(409, "POLICY_CHANGED"));
+            }
             if prep.network == "approval" {
                 t.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended($1,611))",
@@ -611,13 +720,16 @@ pub(super) async fn execute_and_settle(
                 .await?
                 .ok_or(LIMIT)?;
             }
+            let charge = Uuid::new_v4();
+            let daily = control::Meter::lock(
+                &t, prep.uid, prep.app, control::Unit::ConnectorCost(charge)
+            ).await?;
             t.query_opt(
                 "UPDATE connector_key SET held=held+$2 WHERE id=$1 AND sealed IS NOT NULL AND held+spent+$2<=budget RETURNING held",
                 &[&prep.key, &prep.ceiling],
             )
             .await?
             .ok_or(Fault(409, "BUDGET_EXCEEDED"))?;
-            let charge = Uuid::new_v4();
             let dispatch = crate::secret();
             let answer = json!({
                 "name":prep.name,"version":prep.version,"request":prep.request,
@@ -644,6 +756,8 @@ pub(super) async fn execute_and_settle(
                 ],
             )
             .await?;
+            // Failure rolls back both the new charge and its key hold.
+            daily.check(&t).await?;
             audit(
                 &t,
                 prep.uid,
@@ -663,7 +777,7 @@ pub(super) async fn execute_and_settle(
             })
         }
     };
-    settle(pool, (prep.instance, prep.uid, trusted), data, pending_result).await
+    settle(pool, (prep.instance, prep.uid, trusted,run), data, pending_result).await
 }
 
 // No new POST can originate from a retry, a stored receipt or a restored DB.
@@ -671,7 +785,7 @@ pub(super) async fn execute_and_settle(
 // finalization uses a short CAS transaction (`WHERE state='pending'`).
 pub(crate) async fn settle(
     pool: &deadpool_postgres::Pool,
-    scope: (Uuid, Uuid, Option<&[u8]>),
+    scope: (Uuid, Uuid, Option<&[u8]>, Option<Uuid>),
     data: &Value,
     result: Value,
 ) -> Res<Value> {
@@ -738,13 +852,13 @@ pub(crate) async fn settle(
 }
 async fn settle_inner(
     pool: &deadpool_postgres::Pool,
-    scope: (Uuid, Uuid, Option<&[u8]>),
+    scope: (Uuid, Uuid, Option<&[u8]>, Option<Uuid>),
     data: &Value,
     result: &Value,
     in_flight: &mut bool,
 ) -> Res<Value> {
     let pending = &result["pendingCharge"];
-    let (instance, uid, trusted) = scope;
+    let (instance, uid, trusted,run) = scope;
     let charge: Uuid = pending.as_str().ok_or(BAD)?.parse().map_err(|_| BAD)?;
     let app = id(data, "dream")?;
     let package = text(data, "digest")?;
@@ -752,7 +866,7 @@ async fn settle_inner(
 
     // Short pre-send transaction: validate live policy/grants & load encrypted key,
     // then commit and DROP the DB connection BEFORE outbound HTTPS I/O.
-    let (route, key, ceiling, hash, sealed, aad_bytes, send, mut answer, expected_epoch) = {
+    let (route, key, ceiling, hash, request, send, mut answer, expected_epoch) = {
         let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
         let t = db.transaction().await?;
         t.query_opt(
@@ -788,10 +902,9 @@ async fn settle_inner(
         }
         crate::hotel::recheck_execution_legal(&t, uid, app, package).await?;
         let m = crate::builder::verify(&t, trusted, instance, app, package).await?;
-        for cap in crate::program::features(&m) {
-            control::allowed(&t, uid, Some(app), cap).await?;
-            t.query_opt("SELECT 1 FROM program_grant WHERE traveler_id=$1 AND dream_id=$2 AND package=$3 AND cap=$4",&[&uid,&app,&package,&cap]).await?.ok_or(DENIED)?;
-        }
+        let features=crate::program::features(&m);
+        control::allowed_many(&t, uid, Some(app), &features).await?;
+        crate::hotel::edition_grants::recheck(&t,uid,app,package,&features,run).await?;
         let a = declared(&m, "callFunction", data)?;
         let Operation::Connector(spec) = operation(&m, a)? else {
             return Err(BAD);
@@ -827,25 +940,24 @@ async fn settle_inner(
             .get("dispatch")
             .and_then(Value::as_str)
             .is_some_and(|d| digest(d.as_bytes()) == row.get::<_, String>(2));
+        count_dispatch(&t, uid, app).await?;
         let sealed: Vec<u8> = row.get(3);
         let budget: i64 = row.get(4);
         let context = spec.context(instance, app, &payer, account);
         let aad_bytes = aad(&context, &hash, &route.binding, key, budget);
+        // Build locally before committing the meter. A revoked or invalid
+        // credential cannot consume an outbound slot or leave a fresh hold.
+        let request = route.prepare(
+            charge, ceiling, sealed, &aad_bytes, send.then_some(&data["input"]),
+        )?;
         t.commit().await?;
-        (route, key, ceiling, hash, sealed, aad_bytes, send, answer, epoch)
+        (route, key, ceiling, hash, request, send, answer, epoch)
     };
 
-    // Outbound HTTP executes completely outside any PostgreSQL connection or lock!
+    // No connection or database lock is retained across the provider call.
+    // Any error after this point can be ambiguous and must be reconciled.
     *in_flight = true;
-    let response = route
-        .send(
-            charge,
-            ceiling,
-            sealed,
-            &aad_bytes,
-            send.then_some(&data["input"]),
-        )
-        .await;
+    let response = route.send(charge, ceiling, request).await;
 
     // Short CAS finalize transaction synchronized with the 208001 quiesce barrier.
     let mut db = pool.get().await.map_err(|_| Fault(503, "UNAVAILABLE"))?;
@@ -915,4 +1027,79 @@ async fn settle_inner(
     t.commit().await?;
     answer["replay"] = json!(!send);
     Ok(answer)
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn external_send_is_a_distinct_non_billable_contract() {
+        let mut action = json!({
+            "name":"send.notice","permission":"send.notice","version":1,"risk":"high",
+            "sideEffect":"external","audience":["ui"],"idempotent":true,"cancelable":false,
+            "input":{"body":"string"},"output":{"accepted":"boolean"}
+        });
+        let mut spec = Spec {
+            service: "relay".into(),
+            target: "https://send.example.test/message".into(),
+            method: "POST".into(),
+            purpose: "Deliver a message".into(),
+            categories: vec!["message".into()],
+            payers: vec![],
+            estimated: 10,
+            ceiling: 0,
+        };
+        assert!(spec.validate(&action).is_ok());
+        let free = spec.hash(&action);
+        for (key, value) in [
+            ("risk", json!("medium")), ("idempotent", json!(false)),
+            ("cancelable", json!(true)), ("audience", json!(["ui", "ai"])),
+            ("sideEffect", json!("payment")), ("sideEffect", json!("none")),
+            ("output", json!({"accepted":"boolean","body":"string"})),
+        ] {
+            let mut other = action.clone();
+            other[key] = value;
+            assert!(spec.validate(&other).is_err(), "{key}");
+        }
+        spec.payers.push("creator".into());
+        assert!(spec.validate(&action).is_err());
+        spec.ceiling = 1;
+        assert!(spec.validate(&action).is_err());
+        action["sideEffect"] = json!("payment");
+        assert!(spec.validate(&action).is_ok());
+        assert_ne!(spec.hash(&action), free);
+        spec.payers.clear();
+        assert!(spec.validate(&action).is_err());
+    }
+
+    #[test]
+    fn approvals_bind_to_contract_version_and_exact_destination() {
+        let action = json!({"name":"send.notice","version":1,"permission":"send.notice",
+            "sideEffect":"payment","input":{"body":"string"},"output":{"accepted":"boolean"}});
+        let mut spec = Spec {
+            service: "notify".into(),
+            target: "https://example.test/deliver".into(),
+            method: "POST".into(),
+            purpose: "Send confirmed notice".into(),
+            categories: vec!["message".into()],
+            payers: vec!["creator".into()],
+            estimated: 50,
+            ceiling: 10,
+        };
+        assert!(spec.validate(&action).is_ok());
+        let scope = spec.hash(&action);
+        let mut changed = action.clone();
+        changed["version"] = json!(2);
+        assert_ne!(scope, spec.hash(&changed));
+        spec.target = "https://example.test:9443/deliver".into();
+        assert_ne!(scope, spec.hash(&action));
+        spec.target = "https://example.test/deliver".into();
+        spec.payers.push("instance".into());
+        assert_ne!(scope, spec.hash(&action));
+        for target in ["https://example.test:0/send", "https://example.test/a//b", "http://example.test/send"] {
+            spec.target = target.into();
+            assert!(spec.validate(&action).is_err());
+        }
+    }
 }

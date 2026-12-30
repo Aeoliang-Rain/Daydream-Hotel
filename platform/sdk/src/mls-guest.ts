@@ -5,11 +5,16 @@ function call(op: string, input: Record<string, unknown>): Invocation {
   return { name: `secure.mls.${op}`, version: 1, input };
 }
 
-/** Portable guest request constructors for host-managed RFC 9420 MLS groups.
- * All group keys, TreeKEM secrets, and device identities stay inside the trusted host. */
+/** Constructors for the dream's local business layer. Only approved display
+ * fields return to the frontend. MLS identity and secrets stay on the device. */
 export const mls = {
   ensureKeyPackages: (force = false) => call("ensureKeyPackages", { force }),
-  createGroup: (groupId: string) => call("createGroup", { groupId }),
+  device: () => call("device", {}),
+  createGroup: (groupId?: string) => call("createGroup", groupId ? { groupId } : {}),
+  post: (groupId: string, route: string, text: string) => call("post", { groupId, route, text }),
+  fetch: (groupId: string, route: string, after = 0) => call("fetch", { groupId, route, after }),
+  shareHistory: (groupId: string, route: string, sourceId: string, targetDeviceId: string) =>
+    call("shareHistory", { groupId, route, sourceId, targetDeviceId }),
   syncWelcomes: () => call("syncWelcomes", {}),
   syncCommits: (groupId: string, afterEpoch?: number) =>
     call("syncCommits", afterEpoch === undefined ? { groupId } : { groupId, afterEpoch }),

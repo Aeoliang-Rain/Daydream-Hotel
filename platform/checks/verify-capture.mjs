@@ -53,6 +53,18 @@ export async function verifyCapture(args) {
     const { revision } = await rpc("sdkPolicy", { dream }, "admin");
     await rpc("setSdkPolicy", { dream, revision, cap, mode, rules: [] }, "admin");
   }
+  const initial = (await probe("microphone", false)).result.revision;
+  const camera = (await probe("camera", false)).result.revision;
+  await policy("captureMicrophone", "disabled");
+  await policy("captureMicrophone", "open");
+  assert.notEqual((await probe("microphone", false)).result.revision, initial);
+  assert.equal((await probe("camera", false)).result.revision, camera);
+  const foreground = (await probe("microphone", false)).result.revision;
+  const background = (await probe("microphone", true)).result.revision;
+  await policy("captureBackgroundMicrophone", "disabled");
+  await policy("captureBackgroundMicrophone", "open");
+  assert.equal((await probe("microphone", false)).result.revision, foreground);
+  assert.notEqual((await probe("microphone", true)).result.revision, background);
   for (const name of ["Camera", "Screen", "Microphone"]) {
     const device = name.toLowerCase();
     const cap = `captureBackground${name}`;

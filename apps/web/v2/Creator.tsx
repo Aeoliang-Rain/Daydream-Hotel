@@ -218,13 +218,13 @@ export function Creator({
               ))}
             </TabList>
           )}
-          {debug && <StudioLab project={project} />}
           {(tab === "builds" || debug) && (
             <CreatorBuilds
               project={project}
               run={run}
               refresh={refresh}
               debug={debug}
+              preview={debug ? (job) => <StudioLab project={project} candidate={job} /> : undefined}
               onQueued={() => tell("")}
             />
           )}

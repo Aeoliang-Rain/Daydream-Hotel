@@ -9,7 +9,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import pg from "pg";
+import { currentProgram } from "./checks/program-fixture.mjs";
 import { signerRole, startBuilder } from "./verify-builder.mjs";
 import { prepareEditionTerms, readyAccounts } from "./verify-legal.mjs";
 const database = process.env.TEST_DATABASE_URL;
@@ -35,6 +36,7 @@ const file = join(root, `${maker}.json`);
 const writeReader = () =>
   writeFileSync(file, JSON.stringify({ account: 1, token: reader }), { mode: 0o600 });
 let repository = 1;
+let changedInput = false;
 let intercept;
 const fixture = createServer(async (req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
@@ -55,13 +57,8 @@ const fixture = createServer(async (req, res) => {
   if (url.pathname.endsWith("/dream.json")) {
     const n = Math.max(0, revisions.indexOf(url.searchParams.get("ref")));
     if (intercept) await intercept(n);
-    const obj = {
-      format: "daydream.library/1",
-      sdk: 4,
-      version: `0.1.${n + 1}`,
-      books: [{ author: "Hotel", title: "Cloud" }],
-    };
-    const raw = Buffer.from(JSON.stringify(obj));
+    const obj = currentProgram({ version: `0.1.${n + 1}`, title: "Source approval" });
+    const raw = Buffer.from(JSON.stringify(obj) + (changedInput ? "\n" : ""));
     return reply({
       type: "file",
       encoding: "base64",
@@ -239,6 +236,56 @@ try {
   assert.equal((await state()).requests.find((r) => r.id === id).status, "used");
   await rpc("publish", publish, "studio", 403);
   console.log("Forge: fixed revision, repository and dream, single use, lost access and retry OK");
+  const history = async () =>
+    (
+      await db.query(
+        "SELECT id,run_id,source_guard FROM build_job WHERE dream_id=$1 AND digest=$2",
+        [dream, digest],
+      )
+    ).rows[0];
+  const signed = await history();
+  assert.equal(signed.source_guard.approval, id);
+  await rpc("withdraw", { dream, base: digest });
+  assert.equal((await rpc("studioCapabilities", publish)).candidate.sourcePolicy, false);
+  await rpc("publish", publish, "studio", 403);
+  const interim = await ask(first.revision);
+  await approve(interim, { scope: "once" });
+  await admin("decideForge", { ...scope, id: interim, status: "revoked" });
+  await rpc("publish", publish, "studio", 403);
+  const approvedAgain = await ask(first.revision);
+  await approve(approvedAgain, { scope: "once" });
+  const ready = await rpc("studioCapabilities", publish);
+  assert.equal(ready.candidate.sourcePolicy, true);
+  assert.equal(ready.candidate.eligible, true);
+  assert.equal(ready.inputSha256, signed.source_guard.snapshot);
+  await rpc("publish", { ...publish, dream: other.id }, "studio", 403);
+  await rpc("publish", { ...publish, policy: "invalid" }, "studio", 400);
+  unlinkSync(file);
+  await rpc("publish", publish, "studio", 403);
+  writeReader();
+  if (!external) {
+    changedInput = true;
+    await rpc("publish", publish, "studio", 409);
+    changedInput = false;
+  }
+  assert.equal((await state()).requests.find((r) => r.id === approvedAgain).status, "approved");
+  const receipt = await rpc("publish", publish);
+  assert.equal(receipt.digest, digest);
+  assert.equal(receipt.inputSha256, signed.source_guard.snapshot);
+  assert.equal(receipt.job, signed.id);
+  assert.equal(receipt.revision, first.revision);
+  assert.equal(receipt.publisher, maker);
+  assert.deepEqual(await history(), signed);
+  assert.equal((await state()).requests.find((r) => r.id === approvedAgain).status, "used");
+  const used = (
+    await db.query("SELECT detail FROM event_log WHERE action='forgeUsed' AND detail->>'id'=$1", [
+      approvedAgain,
+    ])
+  ).rows;
+  assert.equal(used.length, 1);
+  assert.equal(used[0].detail.buildApproval, id);
+  assert.equal(used[0].detail.republished, true);
+  console.log("Forge: fresh permission republished exactly the signed, withdrawn snapshot");
   const second = { dream, revision: revisions[1] };
   const ongoing = await ask(second.revision);
   await approve(ongoing);
@@ -275,6 +322,21 @@ try {
   );
   await admin("forgeMode", { ...scope, generation: 3, mode: "request" });
   await rpc("publish", update, "studio", 403);
+  // Emergency revocation of a previous edition is irreversible even after
+  // approving the same source again. Changing source policy does not unlist.
+  scope.generation = 4;
+  const ongoingSecond = await ask(second.revision);
+  await approve(ongoingSecond);
+  await rpc("queue", second);
+  assert.equal(await within(dream, second.revision), digest2);
+  await rpc("publish", { ...update, policy: "revoke" });
+  await admin("decideForge", { ...scope, id: ongoingSecond, status: "revoked" });
+  assert(JSON.stringify(await rpc("catalog", {}, "traveler")).includes(digest2));
+  const cannotRestore = await ask(first.revision);
+  await approve(cannotRestore, { scope: "once" });
+  await rpc("publish", { ...publish, base: digest2 }, "studio", 409);
+  assert.equal((await state()).requests.find((r) => r.id === cannotRestore).status, "approved");
+  assert.deepEqual(await history(), signed);
   if (!external) {
     scope.generation = 4;
     const third = { dream, revision: revisions[2] };

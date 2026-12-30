@@ -18,7 +18,7 @@ type Options = {
   valid: () => boolean;
   invoke: Invoke;
   ask: (request: Access) => Promise<boolean>;
-  execute: (call: Invocation, module: string) => Promise<unknown>;
+  execute: (call: Invocation, module: string, dreamCall: string) => Promise<unknown>;
 };
 const deny = (reason = "OPERATION_DENIED"): never => {
   throw Error(reason);
@@ -76,11 +76,15 @@ export async function processStep(call: Invocation, options: Options) {
       return deny("MODULE_UNDECLARED");
     if (!(await options.ask(q))) return deny("ACCESS_DECLINED");
     if (!valid()) return deny("SESSION_CLOSED");
-    const { ticket } = (await invoke("compute.authorize", { id: q.id, ticket: q.ticket })) as {
+    const { ticket, dreamCall } = (await invoke("compute.authorize", {
+      id: q.id,
+      ticket: q.ticket,
+    })) as {
       ticket: string;
+      dreamCall: string;
     };
-    if (!valid() || !ticket || ticket === q.ticket) return deny("SESSION_CLOSED");
-    const response = await options.execute(q.call, q.module);
+    if (!valid() || !dreamCall || !ticket || ticket === q.ticket) return deny("SESSION_CLOSED");
+    const response = await options.execute(q.call, q.module, dreamCall);
     if (!valid()) return deny("SESSION_CLOSED");
     const final = await invoke("compute.reply", { id: q.id, ticket, response: response ?? null });
     if (!valid() || (final && typeof final === "object" && "access" in final))

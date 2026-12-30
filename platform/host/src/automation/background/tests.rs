@@ -2,6 +2,7 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 #[tokio::test]
 async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
+    const LEASE: &str = "de1968fb-0296-4924-97b0-9b1f1c8b9a9d";
     let steps = Arc::new(AtomicUsize::new(0));
     let count = steps.clone();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -22,6 +23,15 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
        let probe=&b["data"]["backgroundProbe"];
        assert!(b["data"].get("input").is_none()&&probe.get("input").is_none()&&probe.get("value").is_none());
        assert!(!b.to_string().contains("private draft"));
+       assert!(b["data"].get("dreamCall").is_none() && b["data"].get("session").is_none());
+       if probe["op"]=="review" {
+           return Json(json!({"state":"CURRENT","epoch":9,"result":{"review":"reviewed"}})).into_response();
+       }
+       if probe["op"]=="start" {
+           assert_eq!(probe["review"],"reviewed");
+           return Json(json!({"state":"CURRENT","epoch":9,"result":{"id":LEASE}})).into_response();
+       }
+       assert_eq!(probe["id"],LEASE);
        if probe["op"]=="step"{
          let current=count.fetch_add(1,Ordering::SeqCst);
          assert_eq!(probe["step"],current);
@@ -62,7 +72,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     let app = id();
     let runs = device_runtime::Sessions::default();
     let mut package: Value =
-        serde_json::from_slice(include_bytes!("../../../../examples/notes/dream.json")).unwrap();
+        serde_json::from_slice(include_bytes!("../../../../fixtures/programs/notes/dream.json")).unwrap();
     package["requirements"]
         .as_object_mut()
         .unwrap()
@@ -72,7 +82,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     package["background"] = json!([target]);
     package["background"][0]["purpose"] = json!("Write transient session state");
     let mut reply = json!({"result":package,"epoch":9});
-    let mut data = json!({"op":"start","id":id(),"dream":app,"version":package["version"],"digest":"b".repeat(64),"epoch":9,"target":target,"input":{"text":"private draft"}});
+    let mut data = json!({"op":"start","id":LEASE,"dream":app,"version":package["version"],"digest":"b".repeat(64),"epoch":9,"target":target,"input":{"text":"private draft"}});
     runs.accepted("open", &manifest(&data).unwrap(), &mut reply)
         .await
         .unwrap();
@@ -81,6 +91,9 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     data["method"] = json!("attach");
     data["frontend"] = json!("main");
     data["channel"] = runs.call(data.clone()).await.unwrap()["channel"].clone();
+    data["hostSdkVersion"] = manifest(&data).unwrap()["hostSdkVersion"].clone();
+    let ticket = runs.test_hosted_ticket(&data, Some(&data["input"])).unwrap();
+    let status_ticket = runs.test_hosted_ticket(&data, None).unwrap();
     let mut choices = choices::Choices::default();
     choices.apply_unified_policy(
         crate::login_policy::UnifiedLoginPolicy::from_preset(
@@ -122,6 +135,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
     });
     let router = Router::new()
         .route("/client/background", post(manage))
+        .route("/client/rpc", post(crate::call))
         .with_state(local.clone());
     let host = tokio::spawn(async move { axum::serve(native, router).await.unwrap() });
     let call = |args: &Value| {
@@ -130,8 +144,52 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
             .json(args)
             .send()
     };
-    let initial = call(&data).await.unwrap();
-    assert_eq!(initial.status(), StatusCode::OK);
+    let probe = |op: &str, review: Option<&str>| {
+        let mut d = manifest(&data).unwrap();
+        d["epoch"] = data["epoch"].clone();
+        d["dreamCall"] = json!(ticket);
+        d["backgroundProbe"] = target.clone();
+        d["backgroundProbe"]["op"] = json!(op);
+        if let Some(review) = review {
+            d["backgroundProbe"]["review"] = json!(review);
+        }
+        http.post(format!("{origin}/client/rpc"))
+            .headers(h.clone())
+            .json(&json!({"command":"backgroundRun","data":d}))
+            .send()
+    };
+    let forbidden = StatusCode::FORBIDDEN;
+    assert_eq!(call(&data).await.unwrap().status(), forbidden);
+    let mut start = data.clone();
+    start["dreamCall"] = json!(ticket);
+    assert_eq!(call(&start).await.unwrap().status(), forbidden);
+    assert_eq!(probe("start", Some("reviewed")).await.unwrap().status(), forbidden);
+    assert_eq!(probe("review", None).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(probe("start", Some("wrong")).await.unwrap().status(), forbidden);
+    assert_eq!(probe("start", Some("reviewed")).await.unwrap().status(), StatusCode::OK);
+    let mut changed = start.clone();
+    changed["input"]["text"] = json!("different draft");
+    assert_eq!(call(&changed).await.unwrap().status(), forbidden);
+    changed = start.clone();
+    changed["id"] = json!(id());
+    assert_eq!(call(&changed).await.unwrap().status(), forbidden);
+    assert_eq!(call(&start).await.unwrap().status(), StatusCode::OK);
+
+    let mut status = data.clone();
+    status["op"] = json!("status");
+    assert_eq!(call(&status).await.unwrap().status(), forbidden);
+    status["dreamCall"] = json!(status_ticket);
+    assert_eq!(call(&status).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(call(&status).await.unwrap().status(), forbidden);
+    assert!(call(&json!({"op":"stop","dream":app,"id":id()})).await.unwrap().status().is_client_error());
+    assert!(call(&json!({"op":"stop","dream":id(),"id":LEASE})).await.unwrap().status().is_client_error());
+    assert_eq!(call(&json!({"op":"list"})).await.unwrap().status(), StatusCode::OK);
+    let mut obsolete = h.clone();
+    obsolete.remove("x-daydream-context");
+    for command in [json!({"op":"list"}), json!({"op":"stop","dream":app,"id":LEASE})] {
+        assert!(http.post(format!("{origin}/client/background")).headers(obsolete.clone())
+            .json(&command).send().await.unwrap().status().is_client_error());
+    }
     async fn next_event(rx: &mut tokio::sync::mpsc::Receiver<&'static str>) -> &'static str {
         tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
@@ -145,7 +203,7 @@ async fn native_job_outlives_its_window_but_not_a_withdrawn_grant() {
         c.runs.end_window();
         c.automation.end_views();
     }
-    assert_ne!(call(&data).await.unwrap().status(), StatusCode::OK);
+    assert_ne!(call(&start).await.unwrap().status(), StatusCode::OK);
     assert_eq!(next_event(&mut rx).await, "ended");
     assert_eq!(steps.load(Ordering::SeqCst), 2);
     let guard = local.connection.lock().await;

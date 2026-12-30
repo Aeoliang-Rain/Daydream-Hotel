@@ -68,10 +68,12 @@ pub(super) async fn peer(
     };
     if spec["risk"] != "low"
         || spec["sideEffect"] != "none"
-        || manifest["requirements"]["localState"].is_string()
-        || manifest["resources"]
-            .as_array()
-            .is_some_and(|r| !r.is_empty())
+        || !spec["audience"].as_array().is_some_and(|v|v.iter().any(|s|s=="dream"))
+        || (kind=="invoke" && manifest["layers"][module]["kind"]!="wasm")
+        || (kind=="invoke" && manifest["requirements"]["localState"].as_str().is_some_and(|state|
+            !manifest["resources"].as_array().is_some_and(|rows|rows.iter().any(|r|r["id"]==state
+                && r["classification"]=="ordinary" && r["access"]=="owner"
+                && r["location"]=="local" && r["encrypted"]==false))))
     {
         return Err(Fault(403, "DELEGATION_DENIED"));
     }

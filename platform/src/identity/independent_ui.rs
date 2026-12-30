@@ -3,12 +3,17 @@
 use super::*;
 #[path = "factor.rs"]
 mod factor;
+#[path = "federation.rs"]
+mod federation;
 #[path = "registration.rs"]
 mod registration;
+#[path = "recovery.rs"]
+mod recovery;
+#[path = "terms.rs"]
+mod terms;
 #[path = "security.rs"]
 mod security;
 pub(super) const ROOT: &str = "/auth/v1/hotel/";
-const PROVIDER: &str = "/auth/v1/hotel/provider";
 const POW: &str = "/auth/v1/pow";
 const REGISTRATION: &str = "/auth/v1/hotel/registration";
 const RESET: &str = "/auth/v1/hotel/reset";
@@ -17,7 +22,8 @@ const SET_PASSWORD: &str = "/auth/v1/hotel/password";
 pub(super) fn action(path: &str) -> bool {
     matches!(
         path,
-        PROVIDER | REGISTRATION | RESET | CONFIRM | SET_PASSWORD | factor::FACTOR | security::PATH
+        REGISTRATION | RESET | CONFIRM | SET_PASSWORD | recovery::PATH | recovery::MAIL_REVOKE
+            | terms::PATH | factor::FACTOR | security::PATH | federation::PATH | federation::CALLBACK
     )
 }
 const SESSION: &str = "/auth/v1/oidc/session";
@@ -25,10 +31,7 @@ const POLICY: &str = "default-src 'none'; script-src 'self'; worker-src 'self'; 
 const WORKER_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; frame-ancestors 'none'";
 #[derive(Default)]
 pub(super) struct Screen {
-    provider: bool,
-    cloud: bool,
     preset: String,
-    script_enforced: bool,
     cloud_allowed: std::collections::BTreeSet<String>,
     factor: factor::Stage,
     closed: bool,
@@ -36,6 +39,9 @@ pub(super) struct Screen {
     passwordless: bool,
     account: Option<security::Account>,
     reset: Option<Reset>,
+    revoke: Option<recovery::MailRevoke>,
+    federation: Option<federation::Pending>,
+    terms: Option<terms::Pending>,
     csrf: Option<HeaderValue>,
 }
 #[derive(Deserialize)]
@@ -51,6 +57,9 @@ struct Password {
 struct Reset {
     endpoint: String,
     magic_link_id: String,
+    can_register: bool,
+    challenge: Option<recovery::Challenge>,
+    mfa: Option<String>,
     token: HeaderValue,
 }
 #[derive(Deserialize)]
@@ -84,8 +93,6 @@ struct Credentials {
     #[serde(rename = "cloudPrivacy")]
     cloud: Option<bool>,
     preset: Option<String>,
-    #[serde(rename = "scriptEnforced")]
-    script_enforced: Option<bool>,
     #[serde(rename = "cloudAllowed")]
     cloud_allowed: Option<Vec<String>>,
 }
@@ -113,6 +120,8 @@ fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
             include_bytes!("../../../apps/web/v2/art/night.svg"),
         ),
         "access.js" => (JS, include_bytes!("../../identity/access.js")),
+        "catalog.js" => (JS, include_bytes!("../../identity/catalog.js")),
+        "connections.js" => (JS, include_bytes!("../../identity/connections.js")),
         "access.css" => (
             "text/css; charset=utf-8",
             include_bytes!("../../identity/access.css"),
@@ -180,12 +189,15 @@ async fn send(
     if let Some(v) = l.jar.cookies(&url) {
         req = req.header(header::COOKIE, v);
     }
-    if path.starts_with("/auth/v1/users/") && path.contains("/reset/") {
+    if path == "/auth/v1/tos/latest" || path.starts_with("/auth/v1/users/") && path.contains("/reset/") {
         req = req.header(header::ACCEPT, "application/json");
     }
     if let Some(v) = csrf {
         req = req.header(
-            if path.ends_with("/reset") {
+            if path.ends_with("/reset")
+                || (path.starts_with("/auth/v1/users/") && path.contains("/webauthn/") &&
+                    (path.contains("/webauthn/auth/") || data.as_ref().is_some_and(|d| d["magic_link_id"].is_string())))
+            {
                 "x-pwd-csrf-token"
             } else {
                 "x-csrf-token"
@@ -219,7 +231,9 @@ fn answer(code: StatusCode, kind: &str) -> Option<Response> {
 }
 fn callback(authorize: &url::Url, expected: &str, dest: &str) -> Res<()> {
     let target = url::Url::parse(dest).map_err(|_| deny())?;
-    if target.fragment().is_some() || target.as_str().split('?').next() != Some(expected) {
+    if target.fragment().is_some() || target.as_str().split('?').next() != Some(expected)
+        || target.query_pairs().any(|(k, _)| k == "error")
+    {
         return Err(deny());
     }
     let params: Vec<_> = target.query_pairs().collect();
@@ -274,7 +288,20 @@ async fn verify_link(
 ) -> Res<Option<Response>> {
     ui.reset = None;
     let confirmation: Confirmation = serde_json::from_slice(body).map_err(|_| deny())?;
+    if let Some(review) = recovery::preview_revoke(g, l, ui, &confirmation.link) {
+        return Ok(Some(review));
+    }
+    if let Some(path) = recovery::email_path(&g.origin, &confirmation.link) {
+        let r = send(g, l, Method::GET, &path, h, None, None).await?;
+        if r.status() == StatusCode::OK {
+            // The upstream endpoint serves HTML only. Do not embed or run it.
+            return Ok(answer(StatusCode::OK, "emailVerified"));
+        }
+        return Ok(answer(StatusCode::BAD_REQUEST, "invalid"));
+    }
     let (endpoint, magic_link_id) = recovery_link(&g.origin, &confirmation.link)?;
+    let can_register = confirmation.link.trim().split_once('?')
+        .is_none_or(|(_,q)| q == "type=new_user");
     let r = send(
         g,
         l,
@@ -301,10 +328,13 @@ async fn verify_link(
     ui.reset = Some(Reset {
         endpoint,
         magic_link_id,
+        can_register,
+        challenge: None,
+        mfa: None,
         token,
     });
     Ok(Some(
-        Json(json!({"result":"verified","policy":info.password_policy})).into_response(),
+        Json(json!({"result":"verified","policy":info.password_policy,"canRegister":can_register})).into_response(),
     ))
 }
 async fn change_password(
@@ -318,8 +348,12 @@ async fn change_password(
     if input.password.is_empty() || input.password.chars().count() > 1024 {
         return Err(deny());
     }
-    let value = ui.reset.as_ref().ok_or_else(deny)?;
-    let request = json!({"password":input.password,"magic_link_id":value.magic_link_id});
+    let value = ui.reset.as_mut().ok_or_else(deny)?;
+    value.challenge = None;
+    let mut request = json!({"password":input.password,"magic_link_id":value.magic_link_id});
+    if let Some(proof) = value.mfa.take() {
+        request["mfa_code"] = json!(proof);
+    }
     let r = send(
         g,
         l,
@@ -343,6 +377,28 @@ async fn change_password(
         }
     }
 }
+fn update_required(ui: &mut Screen) -> Option<Response> {
+    // The provider authenticated this identity but withheld the code.
+    // Allow the user to supply the missing profile. Start a new login
+    // afterwards. Never grant admin access or synthesize a callback here.
+    ui.csrf = None;
+    ui.factor = factor::Stage::default();
+    ui.account = Some(security::Account::new(false));
+    answer(StatusCode::OK, "profileUpdate")
+}
+
+#[cfg(test)]
+pub(super) fn test_complete(l: &Login, g: &Gateway, ui: &mut Screen, dest: &str) -> Res<Response> {
+    factor::complete(l, g, ui, dest, false)?.ok_or_else(deny)
+}
+
+fn visit_details(l: &Login) -> Option<serde_json::Value> {
+    l.request.as_ref().map(|(instance, product, _)| json!({
+        "hotel":instance, "client":product,
+        "tool":l.tool.as_ref().map(|t| json!({"pair":t.pair,"name":t.name})),
+    }))
+}
+
 pub(super) async fn handle(
     g: &Gateway,
     l: &Login,
@@ -365,11 +421,45 @@ pub(super) async fn handle(
     if ui.closed {
         return Err(deny());
     }
-    if ui.account.is_some() {
+    if path == federation::CALLBACK {
+        if method != Method::GET || !body.is_empty() {
+            return Err(deny());
+        }
+        return federation::capture(l, &mut ui, url);
+    }
+    if path == federation::PATH {
+        check(h, "x-hotel-identity", "1")?;
+        if url.query().is_some() || body.len() > 16384 {
+            return Err(deny());
+        }
+        if method == Method::GET && body.is_empty() {
+            return federation::list(g, l, h, &ui).await;
+        }
+        if method != Method::POST {
+            return Err(deny());
+        }
+        check(h, "content-type", "application/json")?;
+        return federation::run(g, l, h, &mut ui, body).await;
+    }
+    if ui.federation.is_some() {
+        if path == REGISTRATION && method == Method::GET && url.query().is_none() {
+            check(h, "x-hotel-identity", "1")?;
+            return federation::resume(l, &ui);
+        }
+        if path != AUTH || method != Method::GET {
+            return Err(deny());
+        }
+    }
+    if let Some(account) = ui.account.as_mut() {
+        if path == POW && method == Method::POST && url.query().is_none() && body.is_empty() {
+            check(h, "x-hotel-identity", "1")?;
+            let token = security::proof_token(g, l, h, account).await?;
+            return challenge(g, l, h, &token).await;
+        }
         if path == security::PATH
             && method == Method::POST
             && url.query().is_none()
-            && body.len() <= 65536
+            && body.len() <= 1024 * 1024
         {
             check(h, "x-hotel-identity", "1")?;
             check(h, "content-type", "application/json")?;
@@ -382,7 +472,7 @@ pub(super) async fn handle(
                 false,
             );
         }
-        if path == REGISTRATION && method == Method::GET {
+        if path == REGISTRATION && method == Method::GET && url.query().is_none() {
             check(h, "x-hotel-identity", "1")?;
             return Ok(answer(StatusCode::OK, "account"));
         }
@@ -390,9 +480,6 @@ pub(super) async fn handle(
     }
     if path == security::PATH {
         return Err(deny());
-    }
-    if ui.provider {
-        return Ok(None);
     }
     if path == AUTH && method == Method::GET {
         if ui.csrf.is_none() {
@@ -433,11 +520,7 @@ pub(super) async fn handle(
     }
     if path == REGISTRATION && method == Method::GET && url.query().is_none() {
         check(h, "x-hotel-identity", "1")?;
-        let details = l
-            .request
-            .as_ref()
-            .map(|(instance, product, _)| json!({"hotel":instance,"client":product,
-                "tool":l.tool.as_ref().map(|t|json!({"pair":t.pair,"name":t.name}))}));
+        let details = visit_details(l);
         let r = send(g, l, Method::GET, "/auth/v1/users/register", h, None, None).await?;
         if r.status() != StatusCode::OK {
             return Ok(Some(
@@ -453,21 +536,27 @@ pub(super) async fn handle(
         return Err(deny());
     }
     check(h, "x-hotel-identity", "1")?;
-    if path == PROVIDER {
-        ui.reset = None;
-        ui.cloud = false;
-        ui.script_enforced = false;
-        ui.provider = true;
-        ui.factor = factor::Stage::default();
-        ui.csrf = None;
-        return Ok(answer(StatusCode::OK, "provider"));
+    if path == recovery::MAIL_REVOKE {
+        check(h, "content-type", "application/json")?;
+        return recovery::decide_revoke(g, l, h, &mut ui, body).await;
     }
+    ui.revoke = None;
+    if path == terms::PATH {
+        check(h, "content-type", "application/json")?;
+        return terms::decide(g, l, h, &mut ui, body).await;
+    }
+    ui.terms = None;
     if ui.csrf.is_none() {
         return Err(deny());
     }
     if path == factor::FACTOR {
         check(h, "content-type", "application/json")?;
         return factor::run(g, l, h, &mut ui, body).await;
+    }
+    if path == recovery::PATH {
+        check(h, "content-type", "application/json")?;
+        ui.factor = factor::Stage::default();
+        return recovery::run(g, l, h, body, &mut ui).await;
     }
     if matches!(path, CONFIRM | SET_PASSWORD) {
         ui.factor = factor::Stage::default();
@@ -484,17 +573,7 @@ pub(super) async fn handle(
         if !body.is_empty() {
             return Err(deny());
         }
-        let r = send(g, l, Method::POST, POW, h, None, Some(&token)).await?;
-        if r.status() == StatusCode::TOO_MANY_REQUESTS {
-            return Ok(answer(r.status(), "limited"));
-        }
-        if !r.status().is_success() {
-            return Err(unavailable());
-        }
-        let data = limited(r, 4096).await?;
-        return Ok(Some(
-            ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], data).into_response(),
-        ));
+        return challenge(g, l, h, &token).await;
     }
     if matches!(path, REGISTRATION | RESET) {
         check(h, "content-type", "application/json")?;
@@ -561,35 +640,42 @@ pub(super) async fn handle(
     {
         return Err(deny());
     }
-    let original = allowed_url(g, &l.authorize)?;
-    let enrollment = original.query_pairs().any(|(k,v)| k == "scope" && v == "openid email");
-    let scopes: &[&str] = if enrollment { &["openid","email"] } else { &["openid"] };
-    let mut payload = json!({"email":input.email,"pow":input.pow,"scopes":scopes});
+    let (mut payload, enrollment) = login_request(g, l)?;
+    payload["email"] = json!(input.email);
+    payload["pow"] = json!(input.pow);
     if let Some(v) = input.password {
         payload["password"] = json!(v)
     }
-    ui.factor
-        .attach(&mut payload, &input.email, input.consent.as_deref())?;
-    ui.manage = input.manage.unwrap_or(false);
-    ui.cloud_allowed.clear();
-    ui.preset = "personal".to_owned();
-    ui.script_enforced = false;
-    if !ui.manage && let Some((_, product, _)) = l.request.as_ref() {
-        let preset = input.preset.as_deref().unwrap_or("personal");
-        if !visit::valid_preset(preset) {
-            return Err(deny());
-        }
-        ui.preset = preset.to_owned();
-        ui.script_enforced = preset == "script" || input.script_enforced == Some(true);
-        if let Some(items) = input.cloud_allowed.as_deref() {
-            ui.cloud_allowed = visit::validate_cloud_allowed(product, items).map_err(|_| deny())?;
-        }
-        if input.cloud == Some(true) {
-            ui.cloud_allowed.insert("cloudPrivacyRead".to_owned());
-        }
-    }
-    ui.cloud = !ui.manage && ui.cloud_allowed.contains("cloudPrivacyRead") && l.request.is_some();
+    let subject = format!("email:{}", input.email);
+    ui.factor.attach(&mut payload, &subject, input.consent.as_deref())?;
+    set_choices(l, &mut ui, input.manage.unwrap_or(false), input.preset.as_deref(),
+        input.cloud_allowed.as_deref(), input.cloud == Some(true))?;
     ui.passwordless = passwordless;
+    let r = send(g, l, Method::POST, AUTH, h, Some(payload), Some(&token)).await?;
+    login_result(g, l, h, &mut ui, r, Some(subject), enrollment).await
+}
+
+async fn challenge(
+    g: &Gateway, l: &Login, h: &HeaderMap, token: &HeaderValue,
+) -> Res<Option<Response>> {
+    let r = send(g, l, Method::POST, POW, h, None, Some(token)).await?;
+    if r.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Ok(answer(r.status(), "limited"));
+    }
+    if !r.status().is_success() {
+        return Err(unavailable());
+    }
+    let data = limited(r, 4096).await?;
+    Ok(Some(
+        ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], data).into_response(),
+    ))
+}
+
+fn login_request(g: &Gateway, l: &Login) -> Res<(serde_json::Value, bool)> {
+    let original = allowed_url(g, &l.authorize)?;
+    let enrollment = original.query_pairs().any(|(k,v)| k == "scope" && v == "openid email");
+    let scopes: &[&str] = if enrollment { &["openid","email"] } else { &["openid"] };
+    let mut payload = json!({"scopes":scopes});
     for (k, v) in original.query_pairs() {
         match k.as_ref() {
             "state"
@@ -603,7 +689,37 @@ pub(super) async fn handle(
             _ => return Err(deny()),
         }
     }
-    let r = send(g, l, Method::POST, AUTH, h, Some(payload), Some(&token)).await?;
+    Ok((payload, enrollment))
+}
+
+fn set_choices(
+    l: &Login, ui: &mut Screen, manage: bool,
+    preset: Option<&str>, allowed: Option<&[String]>, privacy: bool,
+) -> Res<()> {
+    ui.manage = manage;
+    ui.cloud_allowed.clear();
+    ui.preset = "personal".to_owned();
+    if !ui.manage && let Some((_, product, _)) = l.request.as_ref() {
+        let preset = preset.unwrap_or("personal");
+        if !visit::valid_preset(preset) {
+            return Err(deny());
+        }
+        ui.preset = preset.to_owned();
+        if let Some(items) = allowed {
+            ui.cloud_allowed = visit::validate_cloud_allowed(product, items).map_err(|_| deny())?;
+        }
+        if privacy {
+            ui.cloud_allowed.insert("cloudPrivacyRead".to_owned());
+        }
+    }
+    Ok(())
+}
+
+async fn login_result(
+    g: &Gateway, l: &Login, h: &HeaderMap, ui: &mut Screen,
+    r: reqwest::Response, subject: Option<String>, enrollment: bool,
+) -> Res<Option<Response>> {
+    let passwordless = ui.passwordless;
     let status = r.status();
     if l.expires <= now() {
         return Err(deny());
@@ -616,14 +732,20 @@ pub(super) async fn handle(
                 .get(header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(deny)?;
-            factor::complete(l, g, &mut ui, dest, false)
+            factor::complete(l, g, ui, dest, false)
         }
         StatusCode::OK => {
+            if let Some(value) = r.headers().get("x-csrf-token") {
+                let mut token = value.clone();
+                if token.is_empty() { return Err(unavailable()); }
+                token.set_sensitive(true);
+                ui.csrf = Some(token);
+            }
             let data = limited(r, 65536).await?;
             if let Ok(v) = serde_json::from_slice(&data) {
                 ui.factor.offer(&v, passwordless)
             } else {
-                Ok(answer(StatusCode::CONFLICT, "provider"))
+                Ok(answer(StatusCode::CONFLICT, "unsupported"))
             }
         }
         StatusCode::TOO_MANY_REQUESTS => Ok(answer(status, "limited")),
@@ -635,13 +757,15 @@ pub(super) async fn handle(
                 parsed["error"].as_str(),
                 Some("ConsentRequired" | "consent_required")
             ) {
-                ui.factor.consent(&parsed, input.email, enrollment)
+                ui.factor.consent(&parsed, subject.ok_or_else(deny)?, enrollment)
             } else {
                 Ok(answer(StatusCode::BAD_REQUEST, "rejected"))
             }
         }
+        StatusCode::PARTIAL_CONTENT if !passwordless => terms::offer(g, l, h, ui, r, false).await,
+        StatusCode::RESET_CONTENT if !passwordless => Ok(update_required(ui)),
         StatusCode::RESET_CONTENT | StatusCode::PARTIAL_CONTENT | StatusCode::NOT_ACCEPTABLE => {
-            Ok(answer(StatusCode::CONFLICT, "provider"))
+            Ok(answer(StatusCode::CONFLICT, "unsupported"))
         }
         _ => Err(unavailable()),
     }
@@ -676,6 +800,7 @@ mod tests {
             "?state=other&code=x",
             "?code=x",
             "?code=x&state=test&code=y",
+            "?state=test&code=ok&error=denied",
             "?state=test&code=x#frag",
             "/x?state=test&code=x",
             "?code=&state=test",

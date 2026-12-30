@@ -16,10 +16,10 @@ import {
   type ServicePayer,
   type ServiceResult,
   cloudFunctions,
-  functionApproval,
 } from "../../../platform/sdk/src/functions";
 import { type Action, checkFields } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
+import { usePersonalConfirmation } from "./PersonalConfirmation";
 import { rpc } from "./connection";
 import "./ConnectorPanel.css";
 
@@ -31,6 +31,10 @@ export const payers: Record<ServicePayer, string> = {
 type Declared = Omit<ConnectorSpec, "operation">;
 export const errorText = (error: unknown) => {
   const errors: Record<string, string> = {
+    PERSONAL_CONFIRMATION_CANCELLED: "本次确认已取消或过期，未发起支付。",
+    OUTBOUND_CONFIRMATION_REQUIRED: "本次代发尚未获准，请重新核对内容。",
+    OUTBOUND_RESULT_UNKNOWN: "暂时无法确认对方是否收到，请先核实。酒店不会自动重发。",
+    FUNCTION_CONSENT_REQUIRED: "请先核对云函数和代发授权。",
     PAYMENT_CONFIRMATION_REQUIRED: "单次确认已失效，请核对后重新发起操作。",
     BUDGET_EXCEEDED: "所选来源的可用预算不足，请先检查账单。",
     SERVICE_KEY_REQUIRED: "所选来源的密钥不可用。请由密钥持有人核对配置。",
@@ -72,7 +76,7 @@ export function ConnectorTerms({ spec }: { spec: Declared }) {
       <dd>{spec.estimated} 次，按 UTC 日统计</dd>
       <dt>单次上限</dt>
       <dd>
-        <strong>{spec.ceiling} 计费单位</strong>
+        <strong>{spec.ceiling === 0 ? "零费用代发" : `${String(spec.ceiling)} 计费单位`}</strong>
       </dd>
     </dl>
   );
@@ -115,7 +119,7 @@ function Confirmation({
   const { spec } = proposal;
   return (
     <DialogBody>
-      <DialogTitle>确认本次外发与付费</DialogTitle>
+      <DialogTitle>核对外发内容与付款方</DialogTitle>
       <DialogContent>
         <p>本次将通过酒店把以下输入发给外部服务。请核对内容、用途、目标与付款方。</p>
         <p>
@@ -124,7 +128,7 @@ function Confirmation({
         <ConnectorTerms spec={spec} />
         <strong>将发送的输入</strong>
         <pre dir="ltr">{proposal.input}</pre>
-        <Field label="付款方" hint="确认仅对本次操作有效。不会自动更换密钥来源。">
+        <Field label="付款方" hint="下一步将在酒店独立页面确认本次操作。不会自动更换密钥来源。">
           <Select value={payer} onChange={(_, v) => select(v.value as ServicePayer)}>
             <option value="">选择付款方</option>
             {spec.payers.map((v) => (
@@ -149,13 +153,14 @@ function Confirmation({
             if (e.isTrusted && payer && spec.payers.includes(payer)) close(payer);
           }}
         >
-          确认本次付费
+          前往独立确认页
         </Button>
       </DialogActions>
     </DialogBody>
   );
 }
 export function useConnectorConsent() {
+  const { confirm, prompt } = usePersonalConfirmation();
   const [proposal, show] = useState<Pending>();
   const [note, say] = useState("");
   const gate = useRef<Pending | undefined>(undefined);
@@ -176,9 +181,10 @@ export function useConnectorConsent() {
       const origin = document.activeElement;
       let prompted = false;
       let dispatched = false;
+      const sending = payload.spec.sideEffect === "external";
       try {
-        const { identity, source, spec, input } = structuredClone({
-          identity: payload.identity,
+        const { identity } = payload;
+        const { source, spec, input } = structuredClone({
           source: payload.source,
           spec: payload.spec,
           input: payload.input,
@@ -187,11 +193,15 @@ export function useConnectorConsent() {
         if (!valid()) return;
         if (
           spec.cloud?.operation !== "connector" ||
-          spec.sideEffect !== "payment" ||
+          (!sending && spec.sideEffect !== "payment") ||
           !checkFields(spec.input, input) ||
           new TextEncoder().encode(JSON.stringify(input)).length > 4096
         ) {
-          say("输入与已发布的付费动作不符，未发送。");
+          say(
+            sending
+              ? "代发内容与已发布的动作不符，未发送。"
+              : "输入与已发布的付费动作不符，未发送。",
+          );
           return;
         }
         say("正在核对酒店联网策略…");
@@ -207,7 +217,53 @@ export function useConnectorConsent() {
           return;
         }
         const declaration = spec.cloud;
-        if (!access.confirmEach || !matches(declaration, access.connector)) {
+        if (!matches(declaration, access.connector)) {
+          say("运行声明与酒店记录不符，请重新打开梦境。");
+          return;
+        }
+        if (sending) {
+          if (
+            declaration.ceiling !== 0 ||
+            declaration.payers.length ||
+            typeof access.outboundPreallowed !== "boolean"
+          )
+            throw Error("OPERATION_DENIED");
+          if (!access.allowed) {
+            say("请先在上方允许此云函数及其固定目标。");
+            return;
+          }
+          const request = crypto.randomUUID();
+          if (!access.outboundPreallowed) {
+            prompted = true;
+            await confirm(
+              "outboundSend",
+              request,
+              () => remote.requestSend(spec.name, spec.version, request, input),
+              valid,
+            );
+          }
+          if (!valid()) throw Error("STALE");
+          say("正在等待对方回执，请勿重复提交。");
+          dispatched = true;
+          const response = await remote.invoke<ServiceResult>(
+            spec.name,
+            spec.version,
+            input,
+            request,
+          );
+          if (
+            response.request !== request ||
+            response.name !== spec.name ||
+            response.version !== spec.version ||
+            typeof response.value?.accepted !== "boolean" ||
+            Object.hasOwn(response, "billing")
+          )
+            throw Error("RECEIPT");
+          if (!valid()) return;
+          say(response.value.accepted ? "对方已接收。" : "对方未接受这次请求。");
+          return response;
+        }
+        if (!access.confirmEach) {
           say("运行声明与酒店记录不符，请重新打开梦境。");
           return;
         }
@@ -226,14 +282,13 @@ export function useConnectorConsent() {
         if (!payer) return;
         if (!valid()) throw Error("STALE");
         const selection = { payer, request: crypto.randomUUID(), input };
-        const granted = await functionApproval(rpc, identity, source)(
-          spec.name,
-          spec.version,
-          true,
-          selection,
+        await confirm(
+          "payment",
+          selection.request,
+          () => remote.requestCharge(spec.name, spec.version, selection),
+          valid,
         );
-        if (!granted.enabled || !granted.allowed || !granted.confirmEach || !valid())
-          throw Error("STALE");
+        if (!valid()) throw Error("STALE");
         say("正在等待结算，请勿重复提交。");
         dispatched = true;
         const result = await remote.charge(spec.name, spec.version, selection);
@@ -263,12 +318,24 @@ export function useConnectorConsent() {
           replay: result.replay,
         };
       } catch (error) {
+        if (
+          sending &&
+          error instanceof Error &&
+          error.message === "PERSONAL_CONFIRMATION_CANCELLED"
+        ) {
+          if (mounted.current) say("本次确认已取消或过期，未代发。");
+          return;
+        }
         if (mounted.current)
           say(
             errorText(error) ??
-              (dispatched
-                ? "未能核实结算结果，请核对账单。系统不会自动重试。"
-                : "未能完成本次确认，请核对连接、密钥和策略。"),
+              (sending
+                ? dispatched
+                  ? "未能核实代发结果，请先联系收件方。系统不会自动重发。"
+                  : "未能完成代发确认，请核对连接和授权。"
+                : dispatched
+                  ? "未能核实结算结果，请核对账单。系统不会自动重试。"
+                  : "未能完成本次确认，请核对连接、密钥和策略。"),
           );
       } finally {
         locked.current = false;
@@ -286,7 +353,7 @@ export function useConnectorConsent() {
           });
       }
     },
-    [],
+    [confirm],
   );
   const close = (choice?: ServicePayer) => {
     if (!proposal || gate.current !== proposal) return;
@@ -298,6 +365,7 @@ export function useConnectorConsent() {
   // a prior input snapshot or payer selection in the closed surface.
   const dialog = (
     <>
+      {prompt}
       {note && <output>{note}</output>}
       <Dialog
         modalType="alert"

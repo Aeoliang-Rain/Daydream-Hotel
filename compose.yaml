@@ -13,7 +13,7 @@ x-safe: &safe
 
 x-app: &app
   <<: *safe
-  image: ${DDH_IMAGE:-daydream-local/backend:0.3.1-preview-4562c99f25bd7121}
+  image: ${DDH_IMAGE:?set DDH_IMAGE from prepare.py}
   pull_policy: never
   restart: unless-stopped
 
@@ -42,10 +42,28 @@ services:
     network_mode: none
     environment:
       DDH_DOMAIN: ${DDH_DOMAIN:-localhost}
-      PORT_TRAVELER: ${DDH_TRAVELER_PORT:-18443}
-      PORT_STUDIO: ${DDH_STUDIO_PORT:-18444}
-      PORT_ADMIN: ${DDH_ADMIN_PORT:-18445}
-      PORT_AUTH: ${DDH_AUTH_PORT:-18446}
+      DDH_PUBLIC_PORT: ${DDH_PUBLIC_PORT:-${DDH_PORT:-18443}}
+      DDH_SITE_MODE: ${DDH_SITE_MODE:-direct}
+      DDH_ROUTE_COOKIES: ${DDH_ROUTE_COOKIES-}
+      DDH_WEB_ISOLATED_EXTENSION: ${DDH_WEB_ISOLATED_EXTENSION-}
+      DDH_TRAVELER_LOGIN: ${DDH_TRAVELER_LOGIN-}
+      DDH_TRAVELER_WEB: ${DDH_TRAVELER_WEB-}
+      DDH_TRAVELER_WEB_SITE: ${DDH_TRAVELER_WEB_SITE-}
+      DDH_TRAVELER_WEB_CONNECTION_POLICY: ${DDH_TRAVELER_WEB_CONNECTION_POLICY-}
+      DDH_TRAVELER_WEB_CAPABILITIES: ${DDH_TRAVELER_WEB_CAPABILITIES-}
+      DDH_TRAVELER_WEB_HOTELS: ${DDH_TRAVELER_WEB_HOTELS-}
+      DDH_STUDIO_LOGIN: ${DDH_STUDIO_LOGIN-}
+      DDH_STUDIO_WEB: ${DDH_STUDIO_WEB-}
+      DDH_STUDIO_WEB_SITE: ${DDH_STUDIO_WEB_SITE-}
+      DDH_STUDIO_WEB_CONNECTION_POLICY: ${DDH_STUDIO_WEB_CONNECTION_POLICY-}
+      DDH_STUDIO_WEB_CAPABILITIES: ${DDH_STUDIO_WEB_CAPABILITIES-}
+      DDH_STUDIO_WEB_HOTELS: ${DDH_STUDIO_WEB_HOTELS-}
+      DDH_ADMIN_LOGIN: ${DDH_ADMIN_LOGIN-}
+      DDH_ADMIN_WEB: ${DDH_ADMIN_WEB-}
+      DDH_ADMIN_WEB_SITE: ${DDH_ADMIN_WEB_SITE-}
+      DDH_ADMIN_WEB_CONNECTION_POLICY: ${DDH_ADMIN_WEB_CONNECTION_POLICY-}
+      DDH_ADMIN_WEB_CAPABILITIES: ${DDH_ADMIN_WEB_CAPABILITIES-}
+      DDH_ADMIN_WEB_HOTELS: ${DDH_ADMIN_WEB_HOTELS-}
     volumes:
       - edge:/install/edge
       - hotel:/install/hotel
@@ -73,7 +91,7 @@ services:
     volumes: [auth:/config:ro]
     logging: { driver: none }
 
-  # The only published ports are TLS. Rust and its private dependencies
+  # Only loopback HTTPS is published. Rust and its private dependencies
   # keep their original loopback checks inside this network namespace.
   edge:
     <<: *safe
@@ -83,10 +101,7 @@ services:
     restart: unless-stopped
     volumes: [edge:/run/edge:ro]
     ports:
-      - "127.0.0.1:${DDH_TRAVELER_PORT:-18443}:8443"
-      - "127.0.0.1:${DDH_STUDIO_PORT:-18444}:8444"
-      - "127.0.0.1:${DDH_ADMIN_PORT:-18445}:8445"
-      - "127.0.0.1:${DDH_AUTH_PORT:-18446}:8446"
+      - "127.0.0.1:${DDH_PORT:-18443}:8443"
     healthcheck:
       <<: *health
       test: [CMD, nginx, -t, -c, /run/edge/nginx.conf]

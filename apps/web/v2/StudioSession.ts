@@ -1,4 +1,10 @@
+import { uiActions } from "../../../platform/sdk/src/action-dependencies";
 import type { Snapshot } from "../../../platform/sdk/src/index";
+import {
+  type LocalExecutor,
+  presentBusiness,
+  resolveBusiness,
+} from "../../../platform/sdk/src/local-business";
 import {
   type Action,
   type Invocation,
@@ -29,6 +35,10 @@ export function explain(e: unknown) {
     DENIED: "已模拟拒绝访问。",
     PAYMENT: "调试中禁止真实外发或付费。",
     UNSUPPORTED: "调试环境不提供此操作。",
+    OPERATION_DENIED: "本地业务层没有授权这次操作。",
+    MODULE_UNDECLARED: "本地业务层未声明这项能力。",
+    LOCAL_BACKEND_REQUIRED: "没有可处理此意图的本地业务层。",
+    INVALID_LOCAL_POLICY: "请核对本地业务层的意图和展示规则。",
     EXECUTION_TIMEOUT: "已超时，运行器停止。",
     QUOTA: "已达到本次模拟的资源上限。",
     CANCELLED: "已取消。",
@@ -40,6 +50,7 @@ export function explain(e: unknown) {
 }
 export function isolated() {
   return {
+    program: undefined as Program | undefined,
     state: new Map<string, unknown>(),
     revision: 0,
     session: crypto.randomUUID(),
@@ -50,7 +61,7 @@ export function isolated() {
   };
 }
 export class StudioSession {
-  readonly frontend = new ModuleChannel();
+  readonly frontend: ModuleChannel;
   private readonly abort = new AbortController();
   private state: unknown = {};
   private actions: Action[];
@@ -60,13 +71,12 @@ export class StudioSession {
     private test: ReturnType<typeof isolated>,
     private log: (entry: EventLog) => void,
   ) {
-    const layer = program.layers[source]!;
-    this.actions = program.actions.filter(
-      (a) =>
-        layer.allow?.includes(a.name) &&
-        a.audience.includes("ui") &&
-        layer.requires[a.layer] === program.layers[a.layer]?.interface,
-    );
+    this.actions = uiActions(program, source);
+    // The preview is keyed by the verified package. Resizing or changing
+    // layouts keeps the same account, switching packages starts fresh.
+    if (test.program && test.program !== program) throw Error("INVALID_PACKAGE");
+    test.program = program;
+    this.frontend = new ModuleChannel();
   }
   close() {
     this.abort.abort();
@@ -86,7 +96,40 @@ export class StudioSession {
       this.log({ stage, status, ms: Math.round(performance.now() - start) });
     }
   }
-  private async invoke(call: Invocation, options: Options) {
+  private async invoke(intent: Invocation, options: Options) {
+    if (intent.temporaryFile) throw Error("UNSUPPORTED");
+    const execute: LocalExecutor = async (module, payload) => {
+      const layer = this.program.layers[module];
+      if (!layer || layer.role !== "local" || layer.kind !== "wasm")
+        throw Error("MODULE_UNDECLARED");
+      if (options.mib < this.program.requirements.memoryMiB) throw Error("QUOTA");
+      return invokeWorker(
+        bytes(layer),
+        payload,
+        Math.min(16, options.mib),
+        Math.min(3000, options.timeout),
+        this.abort.signal,
+      );
+    };
+    // Computing in a local WASM module uses a declared direct action. All
+    // cloud requests must originate in the actual selected local business rule.
+    const direct = this.actions.find(
+      (a) =>
+        a.name === intent.name &&
+        a.version === intent.version &&
+        this.program.layers[a.layer]?.role === "local",
+    );
+    if (direct) return this.perform(intent, options);
+    const business = await this.trace("本地 · 处理意图", () =>
+      resolveBusiness(this.program, this.source, intent, execute),
+    );
+    const response = await this.perform(business.call, options);
+    const value = await this.trace("本地 · 交付展示内容", () =>
+      presentBusiness(this.program, this.source, intent, business, response.value, execute),
+    );
+    return { name: intent.name, value, revision: response.revision };
+  }
+  private async perform(call: Invocation, options: Options) {
     const action = this.actions.find((a) => a.name === call.name && a.version === call.version);
     if (!action || !checkFields(action.input, call.input)) throw Error("UNSUPPORTED");
     const layer = this.program.layers[action.layer]!;
@@ -101,7 +144,8 @@ export class StudioSession {
           throw Error("PAYMENT");
         // A local simulation has neither a live authorized row nor the
         // hotel's transaction. Never infer approval for a merge here.
-        if (action.cloud?.operation === "merge" || options.deny) throw Error("DENIED");
+        if (["merge", "record"].includes(action.cloud?.operation ?? "") || options.deny)
+          throw Error("DENIED");
         if (options.offline && layer.role === "cloud") throw Error("OFFLINE");
         if (options.mib < this.program.requirements.memoryMiB) throw Error("QUOTA");
         const now = Date.now();
@@ -110,7 +154,31 @@ export class StudioSession {
         this.test.calls.set(action.name, [...queue, now]);
         const daily = action.cloud?.operation === "daily" ? action.cloud : undefined;
         const day = new Date(now).toISOString().slice(0, 10);
-        const key = daily ? `daily/${daily.resource}` : action.layer;
+        const key = daily ? `daily/${daily.resource}` : `${layer.role}/${action.layer}`;
+        // Even synthetic private state needs the local module's decision.
+        // Never pass prior state into the decision phase itself.
+        const resource =
+          layer.role === "local" &&
+          this.program.resources.find(
+            (item) => item.location === "local" && item.id === this.program.requirements.localState,
+          );
+        if (resource && resource.classification === "private") {
+          const decision = await this.trace("本地 · 核对私密状态", () =>
+            invokeWorker(
+              bytes(layer),
+              { phase: "openState", source: this.source, resource: resource.id, action: call },
+              Math.min(16, options.mib),
+              Math.min(action.timeoutMs, options.timeout),
+              this.abort.signal,
+            ),
+          );
+          if (
+            Object.keys(decision).length !== 1 ||
+            !("stateRead" in decision) ||
+            decision.stateRead !== resource.id
+          )
+            throw Error("OPERATION_DENIED");
+        }
         const old = this.test.state.get(key);
         const previous = old as { day?: string; balance?: number } | undefined;
         const state = daily
@@ -159,11 +227,14 @@ export class StudioSession {
           if (
             value.day !== day ||
             value.amount !== amount ||
+            value.awarded !== (previous?.day !== day) ||
             value.balance !== (previous?.balance ?? 0) + amount
           )
             throw Error("INVALID_OUTPUT");
+          if (this.test.state.get(key) !== old) throw Error("CANCELLED");
           this.test.state.set(key, { balance: value.balance, day });
         } else if (result.state !== undefined) {
+          if (this.test.state.get(key) !== old) throw Error("CANCELLED");
           this.test.state.set(key, result.state);
           this.test.revision++;
         }

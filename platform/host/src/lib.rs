@@ -1,5 +1,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod approval;
+#[cfg(any(windows, target_os = "android"))]
+#[path = "../../native_services.rs"]
+mod native_services;
+#[cfg(any(windows, target_os = "android"))]
+use native_services::Service;
 mod choices;
 pub mod login_policy;
 pub mod sync_cache;
@@ -786,13 +791,15 @@ impl Access {
 #[cfg(any(windows, target_os = "android"))]
 fn rotate(s: &Local, next: &str) -> String {
     let mut key = s.access.lock().unwrap();
-    let mut fresh = Access::new(next);
+    let fresh = Access::new(next);
     #[cfg(windows)]
-    {
+    let fresh = {
+        let mut fresh = fresh;
         fresh.renderer = key.renderer.clone();
         fresh.require_renderer = key.require_renderer;
         fresh.bootstrap_file = key.bootstrap_file.take();
-    }
+        fresh
+    };
     let boot = fresh.boot.clone().unwrap();
     *key = fresh;
     boot
@@ -945,15 +952,22 @@ fn credential(r: &reqwest::Response, name: &str) -> Outcome<String> {
         .map(str::to_owned)
         .ok_or_else(upstream)
 }
-async fn parse(mut res: reqwest::Response) -> Outcome<Value> {
+enum ReadReplyError {
+    Interrupted,
+    Invalid,
+}
+async fn read_reply(mut res: reqwest::Response) -> Result<Value, ReadReplyError> {
     let mut b = vec![];
-    while let Some(chunk) = res.chunk().await.map_err(|_| upstream())? {
+    while let Some(chunk) = res.chunk().await.map_err(|_| ReadReplyError::Interrupted)? {
         if b.len() + chunk.len() > 4 * 1024 * 1024 {
-            return Err(upstream());
+            return Err(ReadReplyError::Invalid);
         }
         b.extend_from_slice(&chunk)
     }
-    serde_json::from_slice(&b).map_err(|_| upstream())
+    serde_json::from_slice(&b).map_err(|_| ReadReplyError::Invalid)
+}
+async fn parse(res: reqwest::Response) -> Outcome<Value> {
+    read_reply(res).await.map_err(|_| upstream())
 }
 fn routing_cookie(headers: &HeaderMap) -> Outcome<String> {
     let Some(value) = headers.get(header::COOKIE) else {
@@ -992,35 +1006,41 @@ pub(crate) async fn revoke_cloud_session(
     }
     Ok(())
 }
-async fn fetch_staged_me_parts(
+fn staged_request(
     http: &reqwest::Client,
     entry: &str,
     routing: &str,
     session: &str,
     visit: Option<&HeaderValue>,
     privacy: Option<&approval::Session>,
-) -> Value {
-    let Ok(cookie) = combine(routing, session) else {
-        return Value::Null;
-    };
+    path: &str,
+) -> Outcome<reqwest::RequestBuilder> {
     let mut req = http
-        .post(format!("{entry}/client/rpc"))
-        .timeout(Duration::from_secs(4))
-        .header(header::COOKIE, cookie)
+        .post(format!("{entry}/client/{path}"))
+        .timeout(Duration::from_secs(6))
+        .header(header::COOKIE, combine(routing, session)?)
         .header("origin", entry)
-        .header("x-daydream", "4")
-        .json(&json!({"command":"me","data":{}}));
+        .header("x-daydream", "4");
     if let Some(p) = privacy {
         req = req.header("x-hotel-privacy", p.guard.clone());
     }
     if let Some(v) = visit {
         req = req.header("x-hotel-visit", v.clone());
     }
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => parse(resp).await.unwrap_or(Value::Null),
-        _ => Value::Null,
-    }
+    Ok(req)
 }
+
+async fn confirm_staged(
+    request: Outcome<reqwest::RequestBuilder>,
+    product: &str,
+) -> Outcome<String> {
+    let reply = request?.send().await.map_err(|_| upstream())?;
+    if reply.status() != StatusCode::NO_CONTENT {
+        return Err(signed_out());
+    }
+    credential(&reply, &format!("__Host-ddh-{product}-session"))
+}
+
 async fn connect(
     State(s): State<Shared>,
     h: HeaderMap,
@@ -1051,7 +1071,7 @@ async fn connect(
     Ok(Json(out))
 }
 async fn resolve(s: &Local, v: Value) -> Outcome<Connection> {
-    resolve_with_cache(s, v, None).await
+    resolve_with_cache(s, v, None, false).await
 }
 #[cfg(not(all(
     any(windows, target_os = "android"),
@@ -1245,9 +1265,16 @@ fn loopback_test_ca_spki(_url: &Url) -> Option<String> {
     None
 }
 
-async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcome<Connection> {
+async fn resolve_with_cache(
+    s: &Local, v: Value, cached: Option<&str>, restoring: bool,
+) -> Outcome<Connection> {
     let entry = address(v["entry"].as_str().ok_or_else(bad)?)?;
     let mut headers = HeaderMap::new();
+    if v.get("headers").is_some_and(|h| !h.is_object())
+        || v.get("proxy").is_some_and(|p| !p.is_string())
+    {
+        return Err(bad());
+    }
     if let Some(map) = v["headers"].as_object() {
         if map.len() > 16 {
             return Err(bad());
@@ -1291,7 +1318,10 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         .default_headers(headers);
     if let Some(proxy) = v["proxy"].as_str().filter(|s| !s.is_empty()) {
         let u = Url::parse(proxy).map_err(|_| bad())?;
-        if u.scheme() != "https" && !(u.scheme() == "http" && u.host_str() == Some("127.0.0.1")) {
+        if (u.scheme() != "https" && !(u.scheme() == "http" && u.host_str() == Some("127.0.0.1")))
+            || u.path() != "/" || u.query().is_some() || u.fragment().is_some()
+            || u.host_str().is_none() || proxy.len() > 2048
+        {
             return Err(bad());
         }
         builder = builder.proxy(reqwest::Proxy::all(u).map_err(|_| bad())?)
@@ -1302,8 +1332,11 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
     let http = builder.build().map_err(|_| bad())?;
     let (info, disconnected) = match http.get(format!("{entry}/client/info")).send().await {
         Ok(response) if response.status().is_success() => (parse(response).await?, false),
-        Err(e) if cached.is_some() && (e.is_connect() || e.is_timeout()) => (
-            json!({"instance":cached,"product":"traveler","native":true,"modes":[]}),
+        other if cached.is_some() && match &other {
+            Ok(response) => response.status().is_server_error() || response.status() == StatusCode::TOO_MANY_REQUESTS,
+            Err(e) => e.is_connect() || e.is_timeout(),
+        } => (
+            json!({"instance":cached,"product":s.product,"native":true,"modes":[],"nativeModes":[],"nativeIdentityTransport":"direct"}),
             true,
         ),
         _ => return Err(upstream()),
@@ -1317,25 +1350,28 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         .ok_or_else(upstream)?
         .to_string();
     let tunnel = match &info["nativeIdentityTransport"] {
-        v if v.is_null() || v == "direct" => false,
+        v if v == "direct" => false,
         v if v == "tunnel" => true,
         _ => return Err(fail(StatusCode::CONFLICT, "UNKNOWN_IDENTITY_TRANSPORT")),
     };
-    let modes = info["modes"]
+    #[cfg(any(windows, target_os = "android"))]
+    let modes = profiles::trust::advertised_modes(&info)?;
+    #[cfg(not(any(windows, target_os = "android")))]
+    let modes = info["nativeModes"]
         .as_array()
         .ok_or_else(upstream)?
         .iter()
         .filter_map(Value::as_str)
         .filter(|m| {
             *m == "external"
-                || (*m == "internal" && (!tunnel || cfg!(any(windows, target_os = "android"))))
+                || (*m == "internal" && tunnel && cfg!(any(windows, target_os = "android")))
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if modes.is_empty() && tunnel && !cfg!(any(windows, target_os = "android")) {
+    if !restoring && modes.is_empty() && info["modes"].as_array().is_some_and(|v| v.iter().any(|m| m == "internal")) {
         return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
     }
-    if modes.is_empty() && !disconnected {
+    if modes.is_empty() && !disconnected && !restoring {
         return Err(fail(StatusCode::CONFLICT, "NO_LOGIN_METHOD"));
     }
     #[cfg(any(windows, target_os = "android"))]
@@ -1350,6 +1386,12 @@ async fn resolve_with_cache(s: &Local, v: Value, cached: Option<&str>) -> Outcom
         },
         &v,
     )?;
+    #[cfg(any(windows, target_os = "android"))]
+    if !disconnected {
+        let current = profiles::trust::Snapshot::read(&info, &entry)?;
+        if !restoring { current.require(Service::Identity)?; }
+        binding.services.install(current);
+    }
     Ok(Connection {
         legal:info["legal"].clone(),
         disconnected,
@@ -1503,6 +1545,8 @@ async fn browser_channel(
         // Route CONNECT strictly by matching target authority so active privacy/manage
         // tunnels and Studio community windows coexist cleanly without shadowing each other.
         if let Some(privacy) = c.privacy.as_ref().filter(|p| p.accepts_target(&req)) {
+            #[cfg(any(windows, target_os = "android"))]
+            c.binding.services.require(Service::Identity)?;
             let (r, ch, dur) = privacy.prepare_tunnel(c, &req)?;
             (
                 r,
@@ -1536,6 +1580,10 @@ async fn browser_channel(
                     "COMMUNITY_DENIED",
                 )
             } else if let Some(p) = c.pending.as_ref() {
+                #[cfg(any(windows, target_os = "android"))]
+                if c.binding.services.authority()? != p.login.origin {
+                    return Err(fail(StatusCode::CONFLICT, "CONNECTION_REVIEW_REQUIRED"));
+                }
                 let remain = p
                     .expires
                     .checked_duration_since(tokio::time::Instant::now())
@@ -1735,6 +1783,33 @@ fn open_profile(
     Ok(browser)
 }
 
+fn login_ticket(value: &Value, expected: Option<&str>, mode: &str, tunnel: bool) -> Option<(Url, String)> {
+    let raw = value["authorize"].as_str()?;
+    let url = Url::parse(raw).ok()?;
+    let token = |v: &str| {
+        v.len() == 43
+            && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    let state = value["nativeState"].as_str()?;
+    let origin = url.origin().ascii_serialization();
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.query().is_some()
+        || expected.is_some_and(|v| origin != v)
+        || !matches!(mode, "internal" | "external")
+        || value["mode"] != mode
+        || (value["nativeIdentityTransport"] == "tunnel") != tunnel
+        || !token(state)
+        || !token(url.path().strip_prefix("/_ddh/start/")?)
+        || raw != format!("{origin}{}", url.path())
+    {
+        return None;
+    }
+    Some((url, state.to_owned()))
+}
+
 async fn login(state: State<Shared>, h: HeaderMap, body: Json<Value>) -> Outcome<Json<Value>> {
     login_with_opener(
         state,
@@ -1756,7 +1831,9 @@ async fn login_with_opener(
 ) -> Outcome<Json<Value>> {
     check(&s, &h)?;
     let mode = v["mode"].as_str().unwrap_or("external").to_owned();
-    let (start, tunnel, session_gen, http_snap, entry_snap, routing_snap, tool) = {
+    #[cfg(any(windows, target_os = "android"))]
+    profiles::trust::refresh(&s, Some(&h), false).await?;
+    let (start, tunnel, session_gen, http_snap, entry_snap, routing_snap, tool, authority) = {
         let mut lock = s.connection.lock().await;
         check(&s, &h)?;
         let c = lock.as_mut().ok_or_else(bad)?;
@@ -1770,7 +1847,14 @@ async fn login_with_opener(
         let tool = c.automation.bind_login(v.get("pairing"))?;
         #[cfg(not(any(windows, target_os = "android")))]
         let tool = ();
-        let tunnel = c.tunnel && mode == "internal";
+        if mode == "internal" && !c.tunnel {
+            return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
+        }
+        #[cfg(any(windows, target_os = "android"))]
+        let authority = Some(c.binding.services.authority()?);
+        #[cfg(not(any(windows, target_os = "android")))]
+        let authority: Option<String> = None;
+        let tunnel = mode == "internal";
         let mut start = c
             .http
             .post(format!("{}/client/login", c.entry))
@@ -1796,6 +1880,7 @@ async fn login_with_opener(
             c.entry.clone(),
             c.routing.clone(),
             tool,
+            authority,
         )
     };
     #[cfg(not(any(windows, target_os = "android")))]
@@ -1806,39 +1891,10 @@ async fn login_with_opener(
     }
     let pending = credential(&reply, &format!("__Host-ddh-{}-pending", s.product))?;
     let value = parse(reply).await?;
-    let url =
-        Url::parse(value["authorize"].as_str().ok_or_else(upstream)?).map_err(|_| upstream())?;
-    let get = |key: &str| {
-        url.query_pairs()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.to_string())
-            .unwrap_or_default()
-    };
-    let gated = value["nativeState"].as_str();
-    let state = gated.map(str::to_owned).unwrap_or_else(|| get("state"));
-    if url.scheme() != "https"
-        || url.username() != ""
-        || url.password().is_some()
-        || state.len() != 43
-        || url.fragment().is_some()
-        || value["mode"] != mode
-        || (value["nativeIdentityTransport"] == "tunnel") != tunnel
-        || (mode == "internal" && gated.is_none())
-        || (gated.is_some()
-            && (url.query().is_some()
-                || !url.path().strip_prefix("/_ddh/start/").is_some_and(|id| {
-                    id.len() == 43
-                        && id
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-                })))
-        || (gated.is_none()
-            && (get("code_challenge_method") != "S256"
-                || get("redirect_uri") != format!("http://127.0.0.1:{}/client/callback", s.port)))
-    {
+    let Some((url, state)) = login_ticket(&value, authority.as_deref(), &mode, tunnel) else {
         let _ = revoke_cloud_session(&http_snap, &entry_snap, &routing_snap, &pending).await;
         return Err(upstream());
-    }
+    };
     let ticket_expires_at = value["ticketExpiresAt"].as_u64();
     let login_expires_at = value["loginExpiresAt"].as_u64();
     let attempt = next_session_gen();
@@ -2006,6 +2062,10 @@ async fn callback_with_confirm(
         {
             return Err(signed_out());
         }
+        #[cfg(any(windows, target_os = "android"))]
+        if c.binding.services.authority()? != c.pending.as_ref().unwrap().login.origin {
+            return Err(fail(StatusCode::CONFLICT, "CONNECTION_REVIEW_REQUIRED"));
+        }
         let pending = c.pending.take().unwrap();
         let req = c
             .http
@@ -2070,8 +2130,8 @@ async fn callback_with_confirm(
         close_auth_later(auth_browser, s.port);
         return Err(fail(StatusCode::UNAUTHORIZED, "LOGIN_CANCELLED"));
     }
-    // Nothing in the active connection changes until the new cookie is valid.
-    let session = match credential(&res, &format!("__Host-ddh-{}-session", s.product)) {
+    // A callback never contains a business session, only a one-use summary receipt.
+    let staged = match credential(&res, &format!("__Host-ddh-{}-staged", s.product)) {
         Ok(cookie) => cookie,
         Err(e) => {
             #[cfg(windows)]
@@ -2091,15 +2151,46 @@ async fn callback_with_confirm(
             v
         });
     let privacy = approval::Session::receive(pending.login, res.headers());
-    let me_preview = fetch_staged_me_parts(
-        &http,
-        &entry,
-        &routing,
-        &session,
-        visit.as_ref(),
-        privacy.as_ref(),
-    )
-    .await;
+    let summary = async {
+        let response = staged_request(
+            &http, &entry, &routing, &staged, visit.as_ref(), privacy.as_ref(), "native-summary",
+        )?.send().await.map_err(|_| upstream())?;
+        if response.status() != StatusCode::OK {
+            return Err(signed_out());
+        }
+        let confirm = credential(&response, &format!("__Host-ddh-{}-confirm", s.product))?;
+        let me = parse(response).await?;
+        Ok((confirm, me))
+    }.await;
+    let (session, me_preview) = match summary {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = revoke_cloud_session(&http, &entry, &routing, &staged).await;
+            #[cfg(windows)]
+            close_auth_later(auth_browser, s.port);
+            return Err(e);
+        }
+    };
+    let matches_account = s.connection.lock().await.as_ref().is_some_and(|c| {
+        if c.session_gen != session_gen || me_preview["instance"] != c.instance
+            || me_preview["product"] != s.product
+            || me_preview["id"].as_str().and_then(|id| id.parse::<uuid::Uuid>().ok()).is_none()
+            || !me_preview["name"].is_string() || !me_preview["loginChoices"].is_object()
+        {
+            return false;
+        }
+        #[cfg(any(windows, target_os = "android"))]
+        if !c.binding.accepts_identity(&me_preview) {
+            return false;
+        }
+        true
+    });
+    if !matches_account {
+        let _ = revoke_cloud_session(&http, &entry, &routing, &session).await;
+        #[cfg(windows)]
+        close_auth_later(auth_browser, s.port);
+        return Err(fail(StatusCode::CONFLICT, "ACCOUNT_CHANGED"));
+    }
     let (chosen_preset, retention) = choices::effective_staged_retention(
         me_preview["loginChoices"]["preset"].as_str(),
         binding_retention,
@@ -2313,6 +2404,7 @@ async fn shortcut_file(
                 .collect();
             format!("{id}.{hash}")
         };
+        c.binding.services.require(Service::Business)?;
         (c.http.clone(), c.entry.clone(), c.routing.clone(), cookie, target)
     };
     let reply = http
@@ -2320,7 +2412,7 @@ async fn shortcut_file(
         .header(header::COOKIE, combine(&routing, &cookie)?)
         .header("origin", &entry)
         .header("x-daydream", "4")
-        .json(&json!({"command":"catalog","data":{}}))
+        .json(&json!({"command":"catalog","data":{"ids":[id],"limit":1}}))
         .send()
         .await
         .map_err(|_| upstream())?;
@@ -2371,22 +2463,27 @@ fn probe_request_parts(
         .json(&json!({"command":"check","data":probe})))
 }
 fn probe_request(c: &Connection, cookie: &str, probe: &Value) -> Outcome<reqwest::RequestBuilder> {
+    #[cfg(any(windows, target_os = "android"))]
+    c.binding.services.require(Service::Business)?;
     probe_request_parts(&c.http, &c.entry, &c.routing, cookie, probe)
 }
 fn location_probe_allowed(choices: &choices::Choices, loc: &Value) -> bool {
+    if loc["precision"] != "coarse" || loc.get("background").is_some()
+        || loc.get("continuous").is_some()
+    {
+        return false;
+    }
     match loc["mode"].as_str() {
-        Some("once" | "single") => {
-            let continuous = loc["continuous"] == true || loc["background"] == true;
-            choices.allows_location(continuous)
-        }
-        Some("foreground" | "background") => choices.allows_location(true),
+        Some("once") => choices.allows_location(false),
+        Some("foreground") => choices.allows_location(true),
+        // Precise and background positioning always need separate confirmation.
         _ => false,
     }
 }
 // A policy 403 can mean either the device or the whole program was
 // disabled. Only keep a run when the hotel still accepts its exact package.
 // This repeats a read-only base check, never the denied operation.
-async fn only_capture_refused(
+async fn only_device_refused(
     c: &Connection, cookie: &str, status: StatusCode, check: &Value, failure: &Value,
 ) -> bool {
     if status != StatusCode::FORBIDDEN
@@ -2395,7 +2492,7 @@ async fn only_capture_refused(
     {
         return false;
     }
-    let Some(base) = c.runs.revoke_capture(check) else {
+    let Some(base) = c.runs.revoke_device_probe(check) else {
         return false;
     };
     let Ok(request) = probe_request(c, cookie, &base) else {
@@ -2448,16 +2545,20 @@ async fn revalidate(c: &Connection, cookie: &str) -> Outcome<()> {
             profiles::offline::refresh(&c.binding, &probe, &reply).await?;
         } else if matches!(status.as_u16(), 400 | 403 | 404 | 409 | 410) {
             profiles::offline::denied(&c.binding, &probe).await?;
-            c.runs.forget(&probe["dream"]);
+            c.runs.forget_checked(&probe);
         } else {
             return Err(upstream());
         }
     }
     Ok(())
 }
-async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) -> Outcome<Response> {
+async fn call(State(s): State<Shared>, h: HeaderMap, Json(mut body): Json<Value>) -> Outcome<Response> {
     check(&s, &h)?;
     if body["command"]=="pushListen" || body["command"]=="watchEditions" {return Err(bad())}
+    #[cfg(any(windows, target_os = "android"))]
+    if body["command"] == "me" && body["data"]["reconnect"] == true {
+        profiles::trust::refresh(&s, Some(&h), true).await?;
+    }
     #[cfg(any(windows, target_os = "android"))]
     if body["command"]=="versionChannel" && s.product=="traveler" {
         let lock=s.connection.lock().await;
@@ -2480,6 +2581,14 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         return locker::control(&s,&h,cmd,&body["data"]).await;
     }
     if s.product == "traveler" && body["command"] == "netIO" {
+        {
+            let connection = s.connection.lock().await;
+            let c = connection.as_ref().ok_or_else(signed_out)?;
+            #[cfg(any(windows,target_os="android"))]
+            c.binding.verify(&h)?;
+            if c.session.is_none() { return Err(signed_out()); }
+            c.runs.verify_business("netIO",&mut body["data"]).map_err(|e|fail(StatusCode::FORBIDDEN,e))?;
+        }
         return network::dispatch(&s,&h,&body["data"]).await;
     }
     let mut lock = s.connection.lock().await;
@@ -2505,6 +2614,21 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     #[cfg(any(windows, target_os = "android"))]
     if body["command"] != "me" || c.binding.owner.is_some() {
         c.binding.verify(&h)?;
+    }
+    let mls_ticket = device_runtime::Sessions::mls_ticket(
+        body["command"].as_str().unwrap_or_default(), &body["data"],
+    );
+    #[cfg(windows)]
+    let background_ticket = if s.product == "traveler" && body["command"] == "backgroundRun" {
+        c.runs.pending_background(&body["data"])
+            .map_err(|e| fail(StatusCode::FORBIDDEN, e))?
+    } else {
+        None
+    };
+    if s.product == "traveler" {
+        let command = body["command"].clone();
+        c.runs.verify_business(command.as_str().ok_or_else(bad)?,&mut body["data"])
+            .map_err(|e|fail(StatusCode::FORBIDDEN,e))?;
     }
     #[cfg(any(windows, target_os = "android"))]
     let permission = if s.product == "traveler"
@@ -2661,7 +2785,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         let Some(decision) = decision else {
             return Ok(Json(json!({"managed":true,"changed":false,"revoked":[],"clearedLocal":[]})).into_response());
         };
-        let (revoked, vault_for_forget, objects_to_forget) = {
+        let (revoked, vault_for_forget, objects_to_forget,reminder_cleanup) = {
             let mut lock = s.connection.lock().await;
             check(&s, &h)?;
             let c = lock.as_mut().ok_or_else(signed_out)?;
@@ -2680,11 +2804,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 if !valid_local {
                     continue;
                 }
+                let before = c.choices.active_local_permissions();
                 if c.choices.close(&scope) {
-                    revoked.push(scope.clone());
+                    let after = c.choices.active_local_permissions();
+                    revoked.extend(before.difference(&after).map(|p| p.wire_name().to_owned()));
                     match scope.as_str() {
                         "device" => {
-                            c.network.withdraw(None);
+                            c.network.withdraw_presets();
                             #[cfg(windows)]
                             {
                                 let apps: Vec<String> = c.automation.jobs_keys();
@@ -2728,10 +2854,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                     }
                 }
             }
+            let reminder_cleanup = s.product == "traveler"
+                && revoked.iter().any(|p|p=="notifications")
+                && reminders::clear_login(c).await.is_err();
             let vault = (s.product == "traveler" && !decision.forget_local_objects.is_empty())
                 .then(|| c.binding.vault())
                 .flatten();
-            (revoked, vault, decision.forget_local_objects)
+            (revoked, vault, decision.forget_local_objects,reminder_cleanup)
         };
         let cleared_local = if let Some(v) = vault_for_forget {
             tokio::task::spawn_blocking(move || {
@@ -2755,6 +2884,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             "managed": true,
             "changed": changed,
             "revoked": revoked,
+            "reminders":reminder_cleanup.then_some("SYSTEM_CLEANUP_REQUIRED"),
             "clearedLocal": cleared_local,
         }))
         .into_response());
@@ -2787,12 +2917,6 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .and_then(|v| v.parse::<uuid::Uuid>().ok())
             .ok_or_else(bad)?
             .to_string();
-        let resource = body["data"]["resource"].as_str().ok_or_else(bad)?.to_owned();
-        let local_digest = body["data"]["localDigest"]
-            .as_str()
-            .ok_or_else(bad)?
-            .to_owned();
-        let run_id = body["data"]["run"].as_str().map(str::to_owned);
         let owner = connection_owner(c).ok_or_else(signed_out)?.to_owned();
         let session_gen = c.session_gen;
         let vault_opt = c.binding.vault();
@@ -2822,15 +2946,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         }
         let opened = c
             .sync_keys
-            .open_cached_object(
-                &c.instance,
-                &owner,
-                &dream,
-                &resource,
-                &local_digest,
-                run_id.as_deref(),
-                None,
-            )
+            .read_authorized(&c.instance, &owner, &body["data"])
             .map_err(|code| fail(StatusCode::CONFLICT, code))?;
         return Ok(with_connection(c.disconnected, Json(opened).into_response()));
     }
@@ -2855,6 +2971,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 return Err(reject("OFFLINE"));
             }
             let session_gen = c.session_gen;
+            #[cfg(any(windows, target_os = "android"))]
+            c.binding.services.require(Service::Business)?;
             let req = probe_request_parts(
                 &c.http,
                 &c.entry,
@@ -2899,6 +3017,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             let remote = if c.disconnected {
                 None
             } else {
+                #[cfg(any(windows, target_os = "android"))]
+                c.binding.services.require(Service::Business)?;
                 let req = probe_request_parts(
                     &c.http,
                     &c.entry,
@@ -2973,11 +3093,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             if !status.is_success() {
                 let cookie_now = c.session.clone().unwrap_or_default();
                 if status.is_client_error()
-                    && !only_capture_refused(c, &cookie_now, status, &check_probe, &answer).await
+                    && !only_device_refused(c, &cookie_now, status, &check_probe, &answer).await
                 {
                     #[cfg(any(windows, target_os = "android"))]
                     profiles::offline::denied(&c.binding, &check_probe).await?;
-                    c.runs.forget(&check_probe["dream"])
+                    c.runs.forget_checked(&check_probe)
                 }
                 return Ok((status, Json(answer)).into_response());
             }
@@ -2997,6 +3117,7 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .call_approved(body["data"].clone(), permission)
             .await
             .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+        c.network.end_run(&body["data"]);
         #[cfg(windows)]
         let answer = {
             let mut checked = answer;
@@ -3006,6 +3127,21 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             checked
         };
         return Ok(Json(answer).into_response());
+    }
+    if s.product == "traveler" {
+        let command = body["command"].as_str().ok_or_else(bad)?;
+        // A Windows background task can resume its existing instance.
+        #[cfg(windows)]
+        let resume = command == "open"
+            && body["data"].get("restart").is_none()
+            && body["data"]["dream"].as_str().is_some_and(|app|
+                c.automation.deck.contains(app) || c.automation.jobs.contains(app));
+        #[cfg(not(windows))]
+        let resume = false;
+        if !resume {
+            c.runs.preflight(command, &body["data"])
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        }
     }
     #[cfg(windows)]
     let admitted =
@@ -3032,6 +3168,9 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             .and_then(|v| v.parse::<uuid::Uuid>().ok())
         && let Some(surfaces) = c.surfaces.as_mut()
     {
+        if !c.runs.owns_view(&body["data"]) {
+            return Err(fail(StatusCode::CONFLICT, "SESSION_CLOSED"));
+        }
         if c.automation.jobs.contains(&app.to_string()) {
             c.automation.jobs.close_view(&app.to_string(),true);
             c.runs.detach_hosted(&app.to_string());
@@ -3041,8 +3180,26 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         c.automation.deck.stop(&app.to_string());
     }
     let cmd = body["command"].as_str().ok_or_else(bad)?;
+    if s.product == "traveler" && cmd == "close" {
+        c.runs.close_view(&body["data"])
+            .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    }
     #[cfg(any(windows, target_os = "android"))]
     let initial_verification = c.binding.owner.is_none();
+    #[cfg(any(windows, target_os = "android"))]
+    if !c.binding.policy.keys
+        && (matches!(cmd, "beginDevice" | "confirmDevice" | "recoverDevice")
+            || (cmd == "openCloudManage"
+                && matches!(body["data"]["kind"].as_str(), Some("device" | "recovery"))))
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "TEMPORARY_DEVICE"));
+    }
+    #[cfg(any(windows, target_os = "android"))]
+    if cmd == "notifications" && body["data"]["decision"] == "login"
+        && !c.choices.allows_local_permission(login_policy::LoginPermission::Notifications)
+    {
+        return Err(fail(StatusCode::FORBIDDEN, "LOCAL_PERMISSION_DENIED"));
+    }
     if body["data"].get("pairedReader").is_some() {
         return Err(fail(StatusCode::FORBIDDEN,"AUTOMATION_DENIED"));
     }
@@ -3064,6 +3221,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             profiles::offline::record_cache::invalidate(&c.binding, q).await?;
         }
     }
+    // Ending the local frontend ends its grant even if the network is gone.
+    if s.product == "traveler" && cmd == "endPrivacyRun"
+        && let Some(run) = body["data"]["run"].as_str()
+    {
+        c.sync_keys.discard_run(run);
+    }
+    let sync_revision = c.sync_keys.revision();
     let reconnect = cmd == "me" && body["data"]["reconnect"] == true;
     let session_gen = c.session_gen;
     let snap_cookie = c.session.clone().ok_or_else(signed_out)?;
@@ -3076,10 +3240,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         .then(|| c.binding.vault())
         .flatten();
     let offline_only = c.disconnected && !reconnect;
+    let delivery = s.product == "traveler" && cmd == "sealed" && mls_ticket.is_some()
+        && body["data"]["sealed"]["action"] == "send";
 
     enum UpstreamOutcome {
         Offline,
         NetworkDisconnect,
+        DeliveryInterrupted,
         Response {
             status: StatusCode,
             value: Option<Outcome<Value>>,
@@ -3092,6 +3259,8 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         drop(lock);
         UpstreamOutcome::Offline
     } else {
+        #[cfg(any(windows, target_os = "android"))]
+        c.binding.services.require(Service::command(cmd))?;
         let mut request = c.http.post(format!("{}/client/rpc", c.entry));
         if let Some(session) = &c.privacy {
             request = request.header("x-hotel-privacy", session.guard.clone());
@@ -3099,13 +3268,29 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         if let Some(proof) = &c.visit {
             request = request.header("x-hotel-visit", proof.clone());
         }
+        let mut packet;
+        let upstream_body = if matches!(cmd, "open" | "close") {
+            packet = body.clone();
+            packet["data"] = device_runtime::remote_data(cmd, &body["data"]);
+            &packet
+        } else {
+            &body
+        };
         let built = request
             .header(header::COOKIE, combine(&c.routing, &snap_cookie)?)
             .header("origin", &c.entry)
             .header("x-daydream", "4")
-            .json(&body);
+            .json(upstream_body);
         drop(lock);
         match built.send().await {
+            Ok(reply) if delivery && reply.status().is_success() => {
+                let status = reply.status();
+                match read_reply(reply).await {
+                    Ok(value) => UpstreamOutcome::Response { status, value: Some(Ok(value)) },
+                    Err(ReadReplyError::Interrupted) => UpstreamOutcome::DeliveryInterrupted,
+                    Err(ReadReplyError::Invalid) => return Err(upstream()),
+                }
+            }
             Ok(reply) => {
                 let status = reply.status();
                 let value = if status.is_redirection() {
@@ -3128,6 +3313,11 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             {
                 UpstreamOutcome::NetworkDisconnect
             }
+            Err(e) if delivery && !e.is_builder() && !e.is_redirect() && !e.is_status()
+                && (e.is_connect() || e.is_timeout() || e.is_request() || e.is_body()) =>
+            {
+                UpstreamOutcome::DeliveryInterrupted
+            }
             Err(_) => return Err(upstream()),
         }
     };
@@ -3135,6 +3325,20 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     // Offload blocking `vault.review_open` DPAPI/disk check before re-acquiring `s.connection`.
     let (from_server, status, parsed_value) = match upstream_result {
         UpstreamOutcome::Offline => (false, StatusCode::OK, None),
+        UpstreamOutcome::DeliveryInterrupted => {
+            let lock = s.connection.lock().await;
+            check(&s, &h)?;
+            let c = lock.as_ref().ok_or_else(signed_out)?;
+            if c.session_gen != session_gen || c.session.as_deref() != Some(snap_cookie.as_str()) {
+                return Err(signed_out());
+            }
+            #[cfg(any(windows, target_os = "android"))]
+            c.binding.verify(&h)?;
+            let ticket = mls_ticket.as_deref().ok_or_else(upstream)?;
+            c.runs.lost_room_receipt(ticket, &body["data"])
+                .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            return Err(fail(StatusCode::BAD_GATEWAY, "DELIVERY_TRANSPORT_LOST"));
+        }
         UpstreamOutcome::NetworkDisconnect => {
             let mut lock = s.connection.lock().await;
             check(&s, &h)?;
@@ -3202,6 +3406,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 return Err(expired);
             }
             let val = value.ok_or_else(upstream)??;
+            // HTTP responses never constitute evidence of a lost receipt.
+            if delivery && val["error"] == "DELIVERY_TRANSPORT_LOST" {
+                return Err(upstream());
+            }
             #[cfg(any(windows, target_os = "android"))]
             if status.is_success()
                 && let Some(vault) = vault_for_review
@@ -3253,8 +3461,24 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
         None => return Err(upstream()),
     };
     if s.product == "traveler" {
+        if from_server && let Some(ticket) = mls_ticket {
+            if status.is_success() {
+                c.runs.accepted_mls(&ticket, cmd, &body["data"], &value)
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            } else if cmd == "mlsSubmitCommit" && status == StatusCode::CONFLICT
+                && value["error"] == "MLS_EPOCH_CONFLICT"
+            {
+                c.runs.mls_conflict(&ticket, &body["data"], &value)
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            }
+        }
         #[cfg(any(windows, target_os = "android"))]
         if from_server && status.is_success() {
+            #[cfg(windows)]
+            if let Some(ticket) = background_ticket {
+                c.runs.accepted_background(&ticket, &body["data"], &value)
+                    .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+            }
             if snapshot {
                 value = profiles::offline::record_cache::read(&c.binding, body["data"].clone(), Some(value)).await?;
             }
@@ -3272,11 +3496,10 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             {
                 // The hotel reports policy. Only the verified native login can
                 // waive the matching per-capability prompt. A system grant is separate.
-                let mut revoked_clipboard = false;
                 let allowed_by_login = if let Some(cap) = body["data"].get("captureProbe") {
                     let dev = cap["device"].as_str().unwrap_or_default();
                     let bg = cap["background"] == true;
-                    c.choices.allows_capture(dev, bg)
+                    !bg && dev != "screen" && c.choices.allows_capture(dev, bg)
                 } else if let Some(loc) = body["data"].get("locationProbe") {
                     location_probe_allowed(&c.choices, loc)
                 } else if let Some(clip) = body["data"].get("clipboardProbe") {
@@ -3286,17 +3509,15 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                         _ => None,
                     };
                     if let Some(p) = perm {
-                        revoked_clipboard = c.choices.is_local_denied(p);
-                        c.choices.allows_local_permission(p)
+                        // Withdrawing advance permission only ends the shortcut.
+                        // A new action may still ask its own explicit question.
+                        !c.choices.is_local_denied(p) && c.choices.allows_local_permission(p)
                     } else {
                         false
                     }
                 } else {
                     false
                 };
-                if revoked_clipboard {
-                    result.insert("allowed".into(), Value::Bool(false));
-                }
                 let automatic = c.binding.owner.is_some()
                     && !c.disconnected
                     && allowed_by_login
@@ -3313,31 +3534,49 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 automation::background::retire(&mut c.automation,&c.runs,c.surfaces.as_mut(),app);
             }
             #[cfg(windows)]
-            let resumed = if cmd == "open"
+            let resumed = if cmd == "open" && body["data"]["download"] != true
                 && let Some(app) = body["data"]["dream"].as_str()
                 && (c.automation.deck.contains(app) || c.automation.jobs.contains(app))
             {
-                c.automation.jobs.close_view(app,false);
-                let ok = c.runs.resume_playing(&body["data"], &mut value);
-                if !ok {
-                    c.automation.deck.stop(app);
-                    c.automation.jobs.stop(&c.runs,app);
+                if body["data"].get("restart").is_some() {
+                    if !c.runs.owns_view(&body["data"]) {
+                        return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
+                    }
+                    // Retire background work only once the replacement has
+                    // actually passed local verification.
+                    false
+                } else if c.runs.resume_playing(&body["data"], &mut value) {
+                    c.automation.jobs.close_view(app, false);
+                    true
+                } else {
+                    return Err(fail(StatusCode::CONFLICT, "ALREADY_RUNNING"));
                 }
-                ok
             } else {
                 false
             };
             #[cfg(not(windows))]
             let resumed = false;
-            if !resumed {
+            if !resumed && cmd != "close" {
                 c.runs
                     .accepted(cmd, &body["data"], &mut value)
                     .await
                     .map_err(|e| fail(StatusCode::FORBIDDEN, e))?;
+                #[cfg(windows)]
+                if cmd == "open" && body["data"]["download"] != true && body["data"].get("restart").is_some()
+                    && let Some(app) = body["data"]["dream"].as_str()
+                {
+                    c.automation.deck.stop(app);
+                    c.automation.jobs.stop(&c.runs, app);
+                }
+            }
+            if from_server && cmd == "releaseNetwork" && body["data"]["all"] == true
+                && let Some(id) = body["data"]["dream"].as_str().and_then(|s| s.parse().ok())
+            {
+                c.network.withdraw(Some(id));
             }
             if from_server
                 && cmd == "revoke"
-                && (body["data"]["cap"] == "read" || device_runtime::closes_run(&body["data"]["cap"]))
+                && (matches!(body["data"]["cap"].as_str(), Some("read" | "fileRead")) || device_runtime::closes_run(&body["data"]["cap"]))
                 && let Some(dream) = body["data"]["dream"].as_str()
             {
                 let owner = connection_owner(c).map(str::to_owned);
@@ -3403,11 +3642,13 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
             }
         } else if matches!(cmd, "check" | "open") && status.is_client_error()
             && !(cmd == "check"
-                && only_capture_refused(c, &cookie, status, &body["data"], &value).await)
+                && only_device_refused(c, &cookie, status, &body["data"], &value).await)
         {
             #[cfg(any(windows, target_os = "android"))]
             profiles::offline::denied(&c.binding, &body["data"]).await?;
-            c.runs.forget(&body["data"]["dream"]);
+            if cmd == "check" {
+                c.runs.forget_checked(&body["data"]);
+            }
         }
     }
     // Commit only after decoding an accepted response. On failure or
@@ -3531,9 +3772,39 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     let mut post_sync_save: Option<(profiles::offline::Vault, String, Value)> = None;
     #[cfg(any(windows, target_os = "android"))]
     let mut post_sync_forget: Option<(profiles::offline::Vault, String)> = None;
+    if s.product == "traveler" && from_server && !status.is_success()
+        && let Some(dream) = body["data"]["dream"].as_str()
+    {
+        let reason = value["error"].as_str();
+        let table_denied = matches!(cmd, "syncPull" | "privacyRead")
+            && matches!(reason, Some("TABLE_MODE_DISABLED" | "RECORD_DENIED" | "RECORD_SCHEMA_CHANGED"));
+        if table_denied
+            || matches!(reason, Some("DATA_GENERATION_CHANGED" | "VERSION_REVOKED" | "PRIVACY_CONTEXT_CHANGED"))
+            || (status == StatusCode::FORBIDDEN && matches!(cmd, "syncPull" | "privacyRead" | "check"))
+        {
+            let owner = connection_owner(c).map(str::to_owned);
+            if table_denied
+                && let Some(user) = owner.as_deref()
+                && let Some(resource) = body["data"]["resource"].as_str()
+            {
+                c.sync_keys.discard_resource(&c.instance, user, dream, resource);
+            } else {
+                c.sync_keys.discard_dream(&c.instance, owner.as_deref(), dream);
+            }
+        }
+    }
     let should_present_approval = from_server && status.is_success();
     if should_present_approval {
         if s.product == "traveler" {
+            #[cfg(any(windows, target_os = "android"))]
+            if cmd == "notifications" {
+                let data = &body["data"];
+                if data["op"] == "save" {
+                    reminders::clear_category(c, data, &value["cleared"]).await?;
+                } else if data["op"] == "consent" && data["decision"] == "deny" {
+                    reminders::clear_category(c, data, &json!([data["kind"]])).await?;
+                }
+            }
             #[cfg(any(windows, target_os = "android"))]
             if cmd == "revoke"
                 && body["data"]["cap"] == "open"
@@ -3544,6 +3815,16 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 value["reminders"] = json!("SYSTEM_CLEANUP_REQUIRED");
             }
             let owner = connection_owner(c).map(str::to_owned);
+            if (cmd == "syncPull" || (cmd == "privacyRead" && value.get("syncKey").is_some()))
+                && sync_revision != c.sync_keys.revision()
+            {
+                return Err(fail(StatusCode::CONFLICT, "PRIVACY_CONTEXT_CHANGED"));
+            }
+            if matches!(cmd, "open" | "check" | "startPrivacyRun" | "close")
+                && let Some(user) = owner.as_deref()
+            {
+                c.sync_keys.transition(&c.instance, user, cmd, &body["data"], &value);
+            }
             c.sync_keys.observe_rpc(
                 &c.instance,
                 owner.as_deref(),
@@ -3558,15 +3839,15 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
                 obj.remove("syncKey");
             }
             #[cfg(any(windows, target_os = "android"))]
-            if cmd == "syncPull"
-                && let (Some(u), Some(dream), Some(vault)) = (
-                    owner.as_deref(),
-                    body["data"]["dream"].as_str(),
-                    c.binding.vault(),
-                )
-            {
-                let snapshot = c.sync_keys.export_dream_packets(&c.instance, u, dream);
-                post_sync_save = Some((vault, dream.to_owned(), snapshot));
+            if cmd == "syncPull" {
+                let user = owner.as_deref().ok_or_else(signed_out)?;
+                let dream = body["data"]["dream"].as_str().ok_or_else(bad)?;
+                let complete = c.sync_keys.accept_pull(&c.instance, user, &body["data"], &value)
+                    .map_err(|code| fail(StatusCode::CONFLICT, code))?;
+                if complete && let Some(vault) = c.binding.vault() {
+                    let snapshot = c.sync_keys.export_dream_packets(&c.instance, user, dream);
+                    post_sync_save = Some((vault, dream.to_owned(), snapshot));
+                }
             }
             #[cfg(any(windows, target_os = "android"))]
             if matches!(cmd, "revoke" | "legalWithdraw")
@@ -3581,16 +3862,24 @@ async fn call(State(s): State<Shared>, h: HeaderMap, Json(body): Json<Value>) ->
     }
     let is_disconnected = c.disconnected;
     drop(lock);
+    #[cfg(windows)]
+    if cmd == "studioCapabilities" && s.product == "studio" && status.is_success() {
+        studio_build::report_host(&mut value);
+    }
     if should_present_approval {
         approval::present_shared(&s, session_gen, cmd, &body["data"], &mut value).await?;
     }
     #[cfg(any(windows, target_os = "android"))]
     if let Some((vault, dream, snapshot)) = post_sync_save {
-        let _ = tokio::task::spawn_blocking(move || vault.save_sync_packets(&dream, snapshot)).await;
+        tokio::task::spawn_blocking(move || vault.save_sync_packets(&dream, snapshot))
+            .await.map_err(|_| upstream())?
+            .map_err(|_| fail(StatusCode::CONFLICT, "SYNC_PULL_INCOMPLETE"))?;
     }
     #[cfg(any(windows, target_os = "android"))]
     if let Some((vault, dream)) = post_sync_forget {
-        let _ = tokio::task::spawn_blocking(move || vault.forget_sync_packets(&dream)).await;
+        tokio::task::spawn_blocking(move || vault.forget_sync_packets(&dream))
+            .await.map_err(|_| upstream())?
+            .map_err(|_| fail(StatusCode::CONFLICT, "LOCAL_STORAGE_UNAVAILABLE"))?;
     }
     Ok(with_connection(
         is_disconnected,
@@ -3755,6 +4044,8 @@ async fn listener(root: PathBuf,product:String)->std::io::Result<(String,Shared,
         access: std::sync::Mutex::new(access),
         connection: Mutex::new(None),
     });
+    #[cfg(any(windows, target_os = "android"))]
+    profiles::trust::watch(&state);
     let router = Router::new();
     #[cfg(windows)]
     let router = router
@@ -3916,6 +4207,37 @@ mod tests {
         assert!(h.is_sensitive());
     }
     #[test]
+    fn both_login_methods_require_a_bound_gateway_start_ticket() {
+        let origin = "https://identity.example.test";
+        let id = "t".repeat(43);
+        for mode in ["external", "internal"] {
+            let tunnel = mode == "internal";
+            let mut reply = json!({
+                "authorize": format!("{origin}/_ddh/start/{id}"),
+                "mode": mode,
+                "nativeIdentityTransport": if tunnel { "tunnel" } else { "direct" },
+                "nativeState": "s".repeat(43),
+            });
+            let valid = |v: &Value| login_ticket(v, Some(origin), mode, tunnel).is_some();
+            assert!(valid(&reply));
+            for url in [
+                format!("{origin}/auth/v1/oidc/authorize?state={id}&code_challenge_method=S256"),
+                format!("https://elsewhere.example.test/_ddh/start/{id}"),
+                format!("{origin}/_ddh/start/{id}?next=/"),
+                format!("{origin}/_ddh/extra/../start/{id}"),
+                format!("{origin}/_ddh/start/invalid"),
+            ] {
+                let mut malformed = reply.clone();
+                malformed["authorize"] = json!(url);
+                assert!(!valid(&malformed));
+            }
+            reply["nativeState"] = Value::Null;
+            assert!(!valid(&reply));
+            reply["nativeState"] = json!("!".repeat(43));
+            assert!(!valid(&reply));
+        }
+    }
+    #[test]
     fn product_route_never_overrides_the_authorized_application() {
         assert!(product_route(
             "x-hotel-product",
@@ -4022,12 +4344,28 @@ mod tests {
     #[tokio::test]
     async fn stage2_local_cancel_and_timeout_revoke_cloud_session_atomically() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let active_cloud = Arc::new(AtomicBool::new(true));
+        let active_cloud = Arc::new(AtomicBool::new(false));
+        let activate = active_cloud.clone();
+        let delivery = format!("__Host-ddh-traveler-session={}", "d".repeat(43));
+        let delivery_for_server = delivery.clone();
         let revoked_cookie = Arc::new(std::sync::Mutex::new(Option::<String>::None));
         let active_for_logout = active_cloud.clone();
         let revoked_for_logout = revoked_cookie.clone();
         let active_for_rpc = active_cloud.clone();
         let mock = Router::new()
+            .route(
+                "/client/native-confirm",
+                post(move |headers: HeaderMap| {
+                    let active = activate.clone();
+                    let delivery = delivery_for_server.clone();
+                    async move {
+                        assert!(headers[header::COOKIE].to_str().unwrap().starts_with("__Host-ddh-traveler-confirm="));
+                        assert_eq!(headers["x-daydream"], "4");
+                        assert!(!active.swap(true, Ordering::SeqCst));
+                        (StatusCode::NO_CONTENT, [(header::SET_COOKIE, delivery)])
+                    }
+                }),
+            )
             .route(
                 "/client/logout",
                 post(move |h: HeaderMap| {
@@ -4063,7 +4401,7 @@ mod tests {
             let _ = axum::serve(listener, mock).await;
         });
         let entry = format!("http://{addr}");
-        let session_cookie = format!("__Host-ddh-traveler-session={}", "a".repeat(43));
+        let session_cookie = format!("__Host-ddh-traveler-confirm={}", "a".repeat(43));
 
         let make_state = |session_cookie: String, op_id: uuid::Uuid, now_secs: u64| {
             let mut staged_choices = choices::Choices::stage_handshake(
@@ -4133,7 +4471,7 @@ mod tests {
             })
         };
 
-        // 1. Cancel path: staged session discarded, cloud session revoked via /client/logout, me -> 401
+        // 1. A cancelled receipt never reaches the activation endpoint.
         let op1 = uuid::Uuid::new_v4();
         let s1 = make_state(session_cookie.clone(), op1, 1000);
         let res = choices::resolve_staged_confirmation(&s1, op1, choices::CANCELLED, 1010).await;
@@ -4219,8 +4557,8 @@ mod tests {
         );
         assert!(!active_cloud.load(Ordering::SeqCst));
 
-        // 3. Confirm path: commits staged session cleanly
-        active_cloud.store(true, Ordering::SeqCst);
+        // 3. Confirmation rotates the receipt before anything becomes active.
+        active_cloud.store(false, Ordering::SeqCst);
         *revoked_cookie.lock().unwrap() = None;
         let op3 = uuid::Uuid::new_v4();
         let s3 = make_state(session_cookie.clone(), op3, 3000);
@@ -4229,7 +4567,7 @@ mod tests {
         {
             let guard = s3.connection.lock().await;
             let c = guard.as_ref().unwrap();
-            assert_eq!(c.session.as_deref(), Some(session_cookie.as_str()));
+            assert_eq!(c.session.as_deref(), Some(delivery.as_str()));
             assert!(c.staged.is_none());
             assert!(c.choices.allows_device());
             assert!(!c.choices.allows_private());
@@ -4426,13 +4764,39 @@ mod tests {
                 for (k, v) in probe.as_object().unwrap() {
                     data[k] = v.clone();
                 }
+                data["hostSdkVersion"]=json!("0.5.1");
+                data["source"]=json!("main");
+                let runs=host.connection.lock().await.as_ref().unwrap().runs.clone();
+                let (name,input) = if probe.get("clipboardProbe").is_some() {
+                    if probe["clipboardProbe"]["direction"]=="read" {
+                        ("clipboard.read", json!({"format":"text"}))
+                    } else { ("clipboard.write",json!({"format":"text","text":"test"})) }
+                } else if probe.get("locationProbe").is_some() {
+                    ("location.once",json!({"mode":"once","precision":probe["locationProbe"]["precision"]}))
+                } else {
+                    ("capture.start",json!({"device":probe["captureProbe"]["device"],"background":probe["captureProbe"]["background"]}))
+                };
+                data["dreamCall"]=device_runtime::business::test_business(&runs,&data,name,input)
+                    .await.unwrap()["ticket"].clone();
+                let dream=data["dream"].clone();
                 let resp = call(State(host), h, Json(json!({"command":"check","data":data})))
                     .await
                     .unwrap();
+                assert_eq!(resp.status(),StatusCode::OK);
+                runs.forget(&dream);
                 let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
                 serde_json::from_slice::<Value>(&bytes).unwrap()
             }
         };
+
+        for (precision,automatic) in [("coarse",true),("precise",false)] {
+            let loc=check_probe(json!({"locationProbe":{"source":"main","precision":precision,"mode":"once"}})).await;
+            assert_eq!(loc["result"]["automaticDevice"],automatic);
+        }
+        for (device,background,automatic) in [("microphone",false,true),("microphone",true,false),("screen",false,false)] {
+            let cap=check_probe(json!({"captureProbe":{"source":"main","device":device,"background":background}})).await;
+            assert_eq!(cap["result"]["automaticDevice"],automatic);
+        }
 
         // Under Script preset: ClipboardWrite is automatic=true, ClipboardRead is automatic=false.
         let cw = check_probe(json!({"clipboardProbe": {"source":"main","direction":"write","format":"text","bytes":4}})).await;
@@ -4440,7 +4804,7 @@ mod tests {
         let cr = check_probe(json!({"clipboardProbe": {"source":"main","direction":"read","format":"text","bytes":4}})).await;
         assert_eq!(cr["result"]["automaticDevice"], false);
 
-        // Grant ClipboardRead -> automatic=true; then single-item revoke -> allowed=false & automatic=false, ClipboardWrite still true!
+        // Removing a single pre-approval restores the prompt and leaves ClipboardWrite alone.
         {
             let mut guard = host.connection.lock().await;
             let c = guard.as_mut().unwrap();
@@ -4457,7 +4821,7 @@ mod tests {
         }
         let cr_revoked = check_probe(json!({"clipboardProbe": {"source":"main","direction":"read","format":"text","bytes":4}})).await;
         assert_eq!(cr_revoked["result"]["automaticDevice"], false);
-        assert_eq!(cr_revoked["result"]["allowed"], false);
+        assert_eq!(cr_revoked["result"]["allowed"], true);
         let cw_still_on = check_probe(json!({"clipboardProbe": {"source":"main","direction":"write","format":"text","bytes":4}})).await;
         assert_eq!(cw_still_on["result"]["automaticDevice"], true);
         srv.abort();
@@ -4511,32 +4875,27 @@ mod tests {
         let mut ch = choices::Choices::default();
         ch.apply_unified_policy(policy);
 
-        // Single/once allowed when SingleLocation=true and ContinuousLocation=false.
-        assert!(location_probe_allowed(&ch, &json!({"mode": "single"})));
-        assert!(location_probe_allowed(&ch, &json!({"mode": "once"})));
-        // Foreground/background continuous modes MUST be denied when ContinuousLocation=false!
-        assert!(!location_probe_allowed(&ch, &json!({"mode": "foreground"})));
-        assert!(!location_probe_allowed(&ch, &json!({"mode": "background"})));
-        // Missing or unknown modes fail closed.
+        let coarse = |mode: &str| json!({"mode":mode,"precision":"coarse"});
+        let precise = |mode: &str| json!({"mode":mode,"precision":"precise"});
+        assert!(location_probe_allowed(&ch, &coarse("once")));
+        for mode in ["foreground", "background", "single", "unknown"] {
+            assert!(!location_probe_allowed(&ch, &coarse(mode)));
+        }
+        assert!(!location_probe_allowed(&ch, &precise("once")));
+        assert!(!location_probe_allowed(&ch, &json!({"mode":"once"})));
         assert!(!location_probe_allowed(&ch, &json!({})));
-        assert!(!location_probe_allowed(&ch, &json!({"mode": "unknown"})));
         assert!(!location_probe_allowed(
             &ch,
-            &json!({"mode": "single", "background": true})
+            &json!({"mode":"once","precision":"coarse","background":true})
         ));
-
-        // Granting ContinuousLocation enables foreground/background while unknown still fails closed.
-        let mut policy2 =
-            UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
-        policy2
-            .set_local_permission(LoginPermission::ContinuousLocation, true)
-            .unwrap();
+        let mut continuous = UnifiedLoginPolicy::from_preset(LoginPreset::Personal, "traveler").unwrap();
+        continuous.set_local_permission(LoginPermission::ContinuousLocation, true).unwrap();
         let mut ch2 = choices::Choices::default();
-        ch2.apply_unified_policy(policy2);
-        assert!(location_probe_allowed(&ch2, &json!({"mode": "foreground"})));
-        assert!(location_probe_allowed(&ch2, &json!({"mode": "background"})));
-        assert!(!location_probe_allowed(&ch2, &json!({"mode": "single"})));
-        assert!(!location_probe_allowed(&ch2, &json!({"mode": "bogus"})));
+        ch2.apply_unified_policy(continuous);
+        assert!(location_probe_allowed(&ch2, &coarse("foreground")));
+        assert!(!location_probe_allowed(&ch2, &coarse("background")));
+        assert!(!location_probe_allowed(&ch2, &coarse("once")));
+        assert!(!location_probe_allowed(&ch2, &precise("foreground")));
     }
 
     #[tokio::test]
@@ -4660,6 +5019,7 @@ mod tests {
                 verified_custody: None,
                 custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
             };
+            conn.binding.services.test_identity("https://id.example.test");
             *state.connection.lock().await = Some(conn);
         }
 
@@ -4700,6 +5060,28 @@ mod tests {
         let instance = uuid::Uuid::new_v4().to_string();
         let owner = uuid::Uuid::new_v4().to_string();
         let dream = uuid::Uuid::new_v4().to_string();
+        let runs = crate::device_runtime::Sessions::default();
+        let identity = json!({"dream":dream,"epoch":1,"digest":"pkg","version":"0.1.0","sdk":5,
+            "manifestVersion":1,"protocolVersion":5,"hostSdkVersion":"0.5.1"});
+        let tx = crate::device_runtime::business::test_business(
+            &runs,
+            &identity,
+            "records.request",
+            json!({"resource":"diary","operation":{"kind":"syncCachedRead","authorize":true}}),
+        )
+        .await
+        .unwrap();
+        let mut context = identity.clone();
+        context["session"] = tx["session"].clone();
+        context["channel"] = tx["channel"].clone();
+        let dispatch = || {
+            let mut req = context.clone();
+            req["method"] = json!("dispatch");
+            req["request"] = json!(uuid::Uuid::new_v4());
+            req["intent"] = json!({"name":"sample.business","version":1,"input":{}});
+            req
+        };
+        let module_digest = tx["moduleDigest"].clone();
         let sync_key = SyncObjectKey::generate("obj-sec04", 1).unwrap();
         let pkt = sync_key
             .seal_item(
@@ -4726,25 +5108,32 @@ mod tests {
                 let key_b64 = key_b64_srv.clone();
                 let dream = dream_srv.clone();
                 let pkt_val = pkt_val.clone();
+                let module_digest = module_digest.clone();
                 async move {
+                    assert!(req["data"].get("dreamCall").is_none());
+                    if req["command"] == "privacyRead" {
+                        assert_eq!(req["data"]["issuingModule"], "bridge");
+                    }
                     match req["command"].as_str() {
                         Some("syncPull") => Json(json!({
                             "epoch": 1,
-                            "dream": dream,
+                            "dream": dream,"digest":"pkg",
                             "objects": [{
-                                "objectId": "obj-sec04",
+                                "objectId": "obj-sec04","kind":"database",
                                 "resource": "diary",
-                                "localDigest": "dig-sec04",
+                                "localDigests": [module_digest],
                                 "keyVersion": 1,
                                 "items": [pkt_val]
                             }]
                         })),
                         Some("privacyRead") => Json(json!({
                             "state": "approved",
-                            "value": {"ok": true},
+                            "value": {"authorized": true},
                             "syncKey": {
+                                "digest":"pkg", "epoch":1,
+                                "expires":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+3600,
                                 "objectId": "obj-sec04",
-                                "localDigest": "dig-sec04",
+                                "issuingModule": "bridge","localDigest": module_digest,
                                 "mode": "once",
                                 "version": 1,
                                 "keyB64": key_b64
@@ -4788,7 +5177,7 @@ mod tests {
             choices: choices::Choices::default(),
             privacy: None,
             visit: None,
-            runs: Default::default(),
+            runs: runs.clone(),
             network: Default::default(),
             sync_keys: Default::default(),
             automation: Default::default(),
@@ -4816,83 +5205,90 @@ mod tests {
             connection: Mutex::new(Some(conn)),
         });
 
-        // 1. Pull encrypted packet into SyncKeyCache.
-        let _ = call(
+        // Background synchronization carries ciphertext only.
+        call(
             State(host.clone()),
             h.clone(),
-            Json(json!({"command":"syncPull","data":{"dream":dream}})),
+            Json(json!({"command":"syncPull","data":{"dream":dream,"digest":"pkg","epoch":1,
+                "pullId":uuid::Uuid::new_v4()}})),
         )
         .await
         .unwrap();
 
-        // 2. Approved once-mode privacyRead MUST NOT expose syncKey/keyB64 in response JSON!
-        let pr_resp = call(
+        let run = uuid::Uuid::new_v4();
+        let request = uuid::Uuid::new_v4();
+        let read = |ticket: &Value| json!({
+            "dream":dream,"digest":"pkg","epoch":1,"run":run,"resource":"diary",
+            "dreamCall":ticket,"localDigest":tx["moduleDigest"],"issuingModule":"untrusted"
+        });
+        let first = call(
             State(host.clone()),
             h.clone(),
-            Json(json!({
-                "command": "privacyRead",
-                "data": {"dream": dream, "digest": "dig-sec04", "run": "run-1", "resource": "diary"}
-            })),
-        )
-        .await
-        .unwrap();
-        let pr_bytes = axum::body::to_bytes(pr_resp.into_body(), 65536)
-            .await
-            .unwrap();
-        let pr_text = String::from_utf8_lossy(&pr_bytes);
-        assert!(
-            !pr_text.contains("syncKey") && !pr_text.contains(&key_b64),
-            "syncKey must be stripped before sending to renderer: {pr_text}"
-        );
-
-        // 3. Renderer supplying forged syncKey in syncCachedRead MUST be rejected 400!
-        let forged = call(
-            State(host.clone()),
-            h.clone(),
-            Json(json!({
-                "command": "syncCachedRead",
-                "data": {
-                    "dream": dream,
-                    "resource": "diary",
-                    "localDigest": "dig-sec04",
-                    "run": "run-1",
-                    "syncKey": {"version": 1, "keyB64": key_b64}
-                }
-            })),
+            Json(json!({"command":"syncCachedRead","data":read(&tx["ticket"])})),
         )
         .await
         .unwrap_err();
-        assert_eq!(forged.0, StatusCode::BAD_REQUEST);
-        assert_eq!(forged.1.0["error"], "SYNC_KEY_NOT_ALLOWED");
+        assert_eq!(first.1.0["error"], "SYNC_KEY_REQUIRED");
 
-        // 4. Legitimate syncCachedRead WITHOUT syncKey consumes host Once slot ONCE.
-        let read1 = call(
+        // The issuer is supplied by the business ticket. The renderer sees only the decision.
+        let pr_resp = call(
             State(host.clone()),
             h.clone(),
-            Json(json!({
-                "command": "syncCachedRead",
-                "data": {"dream": dream, "resource": "diary", "localDigest": "dig-sec04", "run": "run-1"}
-            })),
+            Json(json!({"command":"privacyRead","data":{
+                "dream":dream,"digest":"pkg","epoch":1,"request":request,"dreamCall":tx["ticket"],
+                "issuingModule":"untrusted","run":run,"resource":"diary",
+                "operation":{"kind":"authorizeCacheRead"}
+            }})),
         )
         .await
         .unwrap();
-        let r1_bytes = axum::body::to_bytes(read1.into_body(), 65536).await.unwrap();
-        let r1_json: Value = serde_json::from_slice(&r1_bytes).unwrap();
-        assert_eq!(r1_json["items"][0]["value"]["note"], "top-secret");
+        let pr_bytes = axum::body::to_bytes(pr_resp.into_body(), 65536).await.unwrap();
+        let pr_text = String::from_utf8_lossy(&pr_bytes);
+        assert!(!pr_text.contains("syncKey") && !pr_text.contains(&key_b64));
+        assert_eq!(serde_json::from_slice::<Value>(&pr_bytes).unwrap()["value"]["authorized"], true);
 
-        // 5. Second syncCachedRead fails closed (Once slot already consumed).
+        let mut retry = read(&tx["ticket"]);
+        retry["cacheRequest"] = json!(request);
+        let read1 = call(
+            State(host.clone()),
+            h.clone(),
+            Json(json!({"command":"syncCachedRead","data":retry})),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(read1.into_body(), 65536).await.unwrap();
+        let mut present = context.clone();
+        present["method"] = json!("present");
+        present["ticket"] = tx["ticket"].clone();
+        present["value"] = serde_json::from_slice(&bytes).unwrap();
+        let displayed = runs.call(present).await.unwrap();
+        assert_eq!(displayed["value"]["items"][0]["value"]["note"], "top-secret");
+
+        // A fresh, valid call has no remaining authorization.
+        let second = runs.call(dispatch()).await.unwrap();
         let read2 = call(
             State(host.clone()),
             h.clone(),
-            Json(json!({
-                "command": "syncCachedRead",
-                "data": {"dream": dream, "resource": "diary", "localDigest": "dig-sec04", "run": "run-1"}
-            })),
+            Json(json!({"command":"syncCachedRead","data":read(&second["ticket"])})),
         )
         .await
         .unwrap_err();
         assert_eq!(read2.0, StatusCode::CONFLICT);
         assert_eq!(read2.1.0["error"], "SYNC_KEY_REQUIRED");
+
+        // A valid ticket does not allow the renderer to provide any key material.
+        let third = runs.call(dispatch()).await.unwrap();
+        let mut forged = read(&third["ticket"]);
+        forged["syncKey"] = json!({"version":1,"keyB64":key_b64});
+        let err = call(
+            State(host.clone()),
+            h.clone(),
+            Json(json!({"command":"syncCachedRead","data":forged})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1.0["error"], "SYNC_KEY_NOT_ALLOWED");
 
         srv.abort();
     }
@@ -5028,7 +5424,8 @@ mod tests {
 
     #[tokio::test]
     async fn a2_callback_redirects_to_clean_done_page_without_code_or_state_and_serves_branded_card() {
-        let session_cookie = format!("__Host-ddh-traveler-session={}", "b".repeat(43));
+        let instance = uuid::Uuid::new_v4();
+        let session_cookie = format!("__Host-ddh-traveler-staged={}", "b".repeat(43));
         let cookie_for_srv = session_cookie.clone();
         let mock = Router::new()
             .route(
@@ -5053,13 +5450,16 @@ mod tests {
                 }),
             )
             .route(
-                "/client/rpc",
-                post(|| async {
+                "/client/native-summary",
+                post(move |headers: HeaderMap| async move {
+                    assert!(headers[header::COOKIE].to_str().unwrap().starts_with("__Host-ddh-traveler-staged="));
+                    ([(header::SET_COOKIE, format!("__Host-ddh-traveler-confirm={}", "m".repeat(43)))],
                     Json(json!({
+                        "instance": instance.to_string(), "product": "traveler",
                         "id": uuid::Uuid::new_v4().to_string(),
                         "name": "小梦",
                         "loginChoices": {"preset": "personal", "cloudAllowed": [], "cloudPrivacy": false}
-                    }))
+                    })))
                 }),
             );
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5094,7 +5494,7 @@ mod tests {
             surfaces: None,
             entry,
             routing: String::new(),
-            instance: uuid::Uuid::new_v4().to_string(),
+            instance: instance.to_string(),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
@@ -5133,6 +5533,8 @@ mod tests {
             connection: Mutex::new(Some(conn)),
         });
 
+        #[cfg(any(windows, target_os = "android"))]
+        host.connection.lock().await.as_ref().unwrap().binding.services.test_identity("https://id.example.test");
         let noop_confirm: fn(&Shared, &mut Connection, &Value) = |_, _, _| {};
         let resp = callback_with_confirm(
             host.clone(),
@@ -5142,6 +5544,12 @@ mod tests {
         .await
         .unwrap();
 
+        {
+            let lock = host.connection.lock().await;
+            let conn = lock.as_ref().unwrap();
+            assert!(conn.session.is_none());
+            assert!(conn.staged.as_ref().unwrap().session.starts_with("__Host-ddh-traveler-confirm="));
+        }
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let loc = resp.headers()[header::LOCATION].to_str().unwrap();
         assert_eq!(loc, "/client/callback/done");
@@ -5222,7 +5630,13 @@ mod tests {
         let browser = Arc::new(SpawnedBrowser::from_child_with_close(&dummy, close_tx).unwrap());
 
         let op_id = uuid::Uuid::new_v4();
-        let session_cookie = format!("__Host-ddh-traveler-session={}", "c".repeat(43));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let entry = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route("/client/native-confirm", post(|| async {
+            (StatusCode::NO_CONTENT, [(header::SET_COOKIE, format!("__Host-ddh-traveler-session={}", "a".repeat(43)))])
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session_cookie = format!("__Host-ddh-traveler-confirm={}", "c".repeat(43));
         let mut staged_choices = choices::Choices::stage_handshake(
             op_id,
             "traveler",
@@ -5246,7 +5660,7 @@ mod tests {
             automation: Default::default(),
             binding: profiles::Binding::new(
                 profiles::Route {
-                    entry: "https://hotel.invalid".into(),
+                    entry: entry.clone(),
                     proxy: String::new(),
                     headers: Default::default(),
                 },
@@ -5254,7 +5668,7 @@ mod tests {
             )
             .unwrap(),
             surfaces: None,
-            entry: "https://hotel.invalid".into(),
+            entry: entry.clone(),
             routing: String::new(),
             instance: uuid::Uuid::new_v4().to_string(),
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
@@ -5290,6 +5704,7 @@ mod tests {
         );
         let _ = dummy.kill();
         let _ = dummy.wait();
+        server.abort();
     }
 
     #[tokio::test]
@@ -5462,9 +5877,7 @@ mod tests {
     async fn b3_login_forwards_ticket_and_login_expiry_timestamps() {
         let state_val = "s".repeat(43);
         let pending_cookie = format!("__Host-ddh-traveler-pending={}", "p".repeat(43));
-        let auth_url = format!(
-            "https://id.example.test/authorize?state={state_val}&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A54333%2Fclient%2Fcallback"
-        );
+        let auth_url = format!("https://id.example.test/_ddh/start/{}", "t".repeat(43));
         let cookie_srv = pending_cookie.clone();
         let auth_srv = auth_url.clone();
         let mock = Router::new().route(
@@ -5472,6 +5885,7 @@ mod tests {
             post(move || {
                 let cookie = cookie_srv.clone();
                 let authorize = auth_srv.clone();
+                let state = state_val.clone();
                 async move {
                     (
                         StatusCode::OK,
@@ -5482,6 +5896,7 @@ mod tests {
                         Json(json!({
                             "authorize": authorize,
                             "mode": "external",
+                            "nativeState": state,
                             "ticketExpiresAt": 1766540180000_u64,
                             "loginExpiresAt": 1766540300000_u64,
                         })),
@@ -5551,6 +5966,8 @@ mod tests {
             connection: Mutex::new(Some(conn)),
         });
 
+        #[cfg(any(windows, target_os = "android"))]
+        host.connection.lock().await.as_ref().unwrap().binding.services.test_identity("https://id.example.test");
         let Json(resp) = login(
             State(host),
             h,
@@ -5965,7 +6382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sec_p0_3_login_internal_respects_direct_transport_when_tunnel_disabled() {
+    async fn internal_requires_tunnel_registers_the_browser_and_refuses_direct_downgrade() {
         let seen_transport = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
         let seen_clone = seen_transport.clone();
         let app = Router::new().route(
@@ -5987,7 +6404,7 @@ mod tests {
                             "authorize": format!("https://login.example/_ddh/start/{start_id}"),
                             "nativeState": native_state,
                             "mode": "internal",
-                            "nativeIdentityTransport": "direct"
+                            "nativeIdentityTransport": "tunnel"
                         })),
                     )
                 }
@@ -6040,6 +6457,8 @@ mod tests {
                 custody_cache: Arc::new(Mutex::new(custody::VaultSessionCache::default())),
             })),
         });
+        #[cfg(any(windows, target_os = "android"))]
+        host.connection.lock().await.as_ref().unwrap().binding.services.test_identity("https://login.example");
         let session_ticket = host.access.lock().unwrap().ticket.clone();
         let mut h = HeaderMap::new();
         h.insert("origin", HeaderValue::from_static("http://127.0.0.1:45555"));
@@ -6048,6 +6467,19 @@ mod tests {
             HeaderValue::from_str(&session_ticket).unwrap(),
         );
 
+        let rejected = login_with_opener(
+            State(host.clone()), h.clone(), Json(json!({"mode":"internal"})),
+            #[cfg(windows)]
+            |_, _, _| panic!("never open an unbound browser"),
+        ).await.unwrap_err();
+        assert_eq!(rejected.1.0["error"], "IDENTITY_TRANSPORT_UNAVAILABLE");
+        assert!(seen_transport.lock().unwrap().is_empty());
+        {
+            let mut state = host.connection.lock().await;
+            let connection = state.as_mut().unwrap();
+            assert!(connection.pending.is_none());
+            connection.tunnel = true;
+        }
         #[cfg(windows)]
         let (child_tx, child_rx) = std::sync::mpsc::sync_channel(1);
         #[cfg(windows)]
@@ -6058,7 +6490,7 @@ mod tests {
             Json(json!({"mode": "internal"})),
             #[cfg(windows)]
             move |url: &Url, tunnel, port| {
-                assert!(!tunnel);
+                assert!(tunnel);
                 let expected = format!("https://login.example/_ddh/start/{}", "a".repeat(43));
                 assert_eq!(url.as_str(), expected);
                 assert_eq!(port, expected_port);
@@ -6074,22 +6506,12 @@ mod tests {
             },
         )
         .await;
-        // Upstream /client/login MUST NOT receive x-identity-transport: tunnel when c.tunnel == false.
-        assert!(res.is_ok(), "direct internal login failed: {:?}", res.err());
-        assert_eq!(seen_transport.lock().unwrap().as_slice(), &[None]);
+        assert!(res.is_ok(), "tunneled internal login failed: {:?}", res.err());
+        assert_eq!(seen_transport.lock().unwrap().as_slice(), &[Some("tunnel".into())]);
         let guard = host.connection.lock().await;
-        let pending = guard
-            .as_ref()
-            .and_then(|c| c.pending.as_ref())
-            .expect("pending login stored in direct internal mode");
-        assert!(
-            !pending.login.tunnel,
-            "Pending.login.tunnel must stay false when Connection.tunnel is false"
-        );
-        assert!(
-            pending.channel.is_none(),
-            "Pending.channel must stay None when Connection.tunnel is false"
-        );
+        let pending = guard.as_ref().and_then(|c| c.pending.as_ref()).unwrap();
+        assert!(pending.login.tunnel);
+        assert!(pending.channel.is_some());
         #[cfg(windows)]
         {
             use std::process::{Child, ExitStatus};

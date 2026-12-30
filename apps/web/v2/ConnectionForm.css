@@ -1,0 +1,36 @@
+.connectionPanel,
+.connectionForm[data-invite="true"] {
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.connectionPanel .fui-Checkbox {
+  display: flex;
+  min-width: 0;
+  width: fit-content;
+}
+.connectionPanel .fui-Checkbox__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.connectionPanel .fui-Select,
+.connectionPanel .fui-Textarea,
+.connectionPanel .fui-Input,
+.connectionForm .fui-Field {
+  min-width: 0;
+  max-width: 100%;
+}
+.connectionPanel .fui-Textarea__textarea {
+  font-family: var(--ddh-family-mono);
+  overflow-wrap: anywhere;
+}
+.connectionSummary {
+  padding: 12px;
+  border-radius: var(--borderRadiusMedium);
+  background-color: var(--colorNeutralBackground2);
+}
+.connectionSummary p {
+  color: var(--colorNeutralForeground2);
+}
+.entry .connectionSummary p + p {
+  margin-top: 4px;
+}

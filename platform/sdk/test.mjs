@@ -8,20 +8,21 @@ import {
   manageLocalPermissions,
   openCloudManage,
 } from "./dist/client.js";
+import { attachments } from "./dist/client.js";
+import { createMlsClient } from "./dist/e2ee.js";
 import { bindHost } from "./dist/host.js";
 import {
   cloudPreferences,
   defaultProtocols,
   dream,
   evaluate,
-  libraryProtocols,
   manifestVersion,
   protocolVersion,
+  pullCompleteEncryptedSync,
   pullEncryptedSync,
   readCachedSync,
   sdkVersion,
   startCloudSession,
-  supportsLibrary,
   transferQueue,
 } from "./dist/index.js";
 test("live capability reads do not cache limits or survive close", async () => {
@@ -50,20 +51,21 @@ test("constraints keep input alternatives separate from real limits", () => {
   assert.equal(evaluate(rules, env, { limits: { space: 1 } }).compatible, false);
 });
 test("identity, subscriptions, concurrency, no replay, immediate revocation", async () => {
-  let writes = 0;
+  let checks = 0;
   let events = 0;
   let stopped = 0;
   const h = bindHost(
-    { dream: "id", digest: "p", version: "v", sdk: 4 },
+    { dream: "id", digest: "p", version: "v", sdk: 5 },
     {},
     () => ({}),
     async (cmd, v) => {
       assert.equal(v.dream, "id");
       assert.equal(v.hostSdkVersion, sdkVersion);
-      assert.equal(v.protocolVersion, 4);
+      assert.equal(v.protocolVersion, 5);
       assert.equal(v.manifestVersion, 1);
-      if (cmd === "write") {
-        writes++;
+      assert.equal(cmd, "check");
+      assert.equal(v.dreamCall, undefined);
+      if (++checks > 1) {
         throw Error("UPDATE_REQUIRED");
       }
       return { state: "CURRENT", epoch: 1 };
@@ -75,17 +77,18 @@ test("identity, subscriptions, concurrency, no replay, immediate revocation", as
   await d.app.checkUpdate();
   d.app.onUpdateRequired(() => events++);
   await Promise.allSettled([
-    h.bridge.request("write", {
+    h.bridge.request("check", {
+      dreamCall: "forged",
       dream: "fake",
       hostSdkVersion: "99.0.0",
       manifestVersion: 7,
       protocolVersion: 1,
     }),
-    d.records.write("x", 1, 0),
+    d.app.checkUpdate(),
   ]);
-  assert.deepEqual([events, writes], [1, 2]);
+  assert.deepEqual([events, checks], [1, 3]);
   h.notify({ state: "VERSION_REVOKED" });
-  await assert.rejects(d.records.read("x"), /CLOSED/);
+  await assert.rejects(d.app.checkUpdate(), /CLOSED/);
   assert.equal(stopped, 1);
 });
 
@@ -120,7 +123,7 @@ test("file transfer resumes with the original request and validates downloads", 
   const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
   let checksum;
   let corrupt = false;
-  const files = dream({
+  const files = attachments({
     async request(cmd, v) {
       calls.push(cmd);
       if (cmd === "fileBegin") {
@@ -145,7 +148,7 @@ test("file transfer resumes with the original request and validates downloads", 
       }
       throw Error("unexpected command");
     },
-  }).files;
+  });
   assert.equal(await files.upload(blob, { name: "data", request: "fixed" }), "id");
   assert.deepEqual(calls, ["fileBegin", "filePart", "fileCommit"]);
   const content = [];
@@ -163,32 +166,19 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
   assert.equal(release.previewVersion, `${release.softwareVersion}-preview`);
   assert.equal(release.protocolVersion, protocolVersion);
   assert.deepEqual(release.defaultProtocols, defaultProtocols);
-  assert.deepEqual(release.formats["daydream.library"].protocols, libraryProtocols);
-  assert.ok(supportsLibrary(read("../examples/library/protocol4.fixture.json").manifest));
+  assert.deepEqual(release.formats, {
+    "daydream.dream": { protocols: [protocolVersion], manifestVersion },
+  });
+  assert.deepEqual(defaultProtocols, [protocolVersion]);
   assert.equal(sdkVersion, "0.5.1");
   assert.equal(protocolVersion, 5);
   assert.equal(manifestVersion, 1);
-  const data = { format: "daydream.library/1", sdk: 4 };
-  assert.ok(!supportsLibrary({ ...data, sdk: 3 }));
-  assert.ok(supportsLibrary({ ...data, sdk: 3 }, [5, 4, 3]));
-  assert.ok(supportsLibrary(data));
-  for (const sdkVersion of ["0.4.1", "1.0.0", "7.2.0-alpha.1+test"])
-    assert.ok(supportsLibrary({ ...data, sdkVersion }));
-  for (const sdkVersion of [null, 4, "1.0", "01.0.0", "1.2.3-01", "1.0.0+", "1.2.3+..", "1.2.3\n"])
-    assert.ok(!supportsLibrary({ ...data, sdkVersion }));
-  assert.ok(supportsLibrary({ ...data, sdk: 4 }));
-  assert.ok(!supportsLibrary({ ...data, sdk: 2 }));
-  assert.ok(supportsLibrary({ ...data, sdk: 2 }, [4, 3, 2]));
-  assert.ok(!supportsLibrary({ ...data, sdk: 5 }, [5]));
-  assert.ok(!supportsLibrary({ ...data, sdk: "0.4.1" }));
-  assert.ok(!supportsLibrary({ ...data, manifestVersion: 2 }));
-  assert.ok(!supportsLibrary({ ...data, protocolVersion: 5 }));
 });
 
 test("sealed bridge denies raw RPC, detaches references and disposes pending reads on update", async () => {
   const setup = (hooks) =>
     bindHost(
-      { dream: "test", sdk: 4 },
+      { dream: "test", sdk: 5 },
       {},
       async () => ({}),
       async () => {
@@ -199,16 +189,20 @@ test("sealed bridge denies raw RPC, detaches references and disposes pending rea
       hooks,
     );
   const absent = setup();
-  await assert.rejects(dream(absent.bridge).e2ee.sessions.open("example"), /E2EE_UNAVAILABLE/);
+  await assert.rejects(dream(absent.bridge).e2ee.sessions.open("example"), /INVALID_SECURE_ACCESS/);
+  await assert.rejects(
+    dream(absent.bridge).e2ee.sessions.open("example", "read"),
+    /E2EE_UNAVAILABLE/,
+  );
   await assert.rejects(absent.bridge.request("sealed", {}), /DENIED/);
   absent.close();
   let release;
   let disposed = 0;
-  const original = { ref: "one", access: "view", expires: 42 };
+  const original = { ref: "one", access: "read", expires: 42 };
   const h = setup({
     request: async (cmd, args) => {
       if (cmd === "sessions.open") {
-        assert.deepEqual(args, { purpose: "example", access: "view" });
+        assert.deepEqual(args, { purpose: "example", access: "read" });
         return original;
       }
       assert.equal(cmd, "messages.read");
@@ -221,7 +215,7 @@ test("sealed bridge denies raw RPC, detaches references and disposes pending rea
     },
   });
   const sdk = dream(h.bridge);
-  const handle = await sdk.e2ee.sessions.open("example");
+  const handle = await sdk.e2ee.sessions.open("example", "read");
   handle.ref = "forged";
   assert.equal(original.ref, "one");
   const pending = sdk.e2ee.messages.read("one", "message");
@@ -235,10 +229,12 @@ test("sealed bridge denies raw RPC, detaches references and disposes pending rea
   const readable = dream(opened.bridge);
   assert.deepEqual(await readable.e2ee.messages.read("one", "message"), { text: "approved" });
   await assert.rejects(readable.e2ee.messages.send("one", "text"), /PRIVATE_SESSION/);
-  await assert.rejects(readable.records.write("leak", "text", 1), /PRIVATE_SESSION/);
-  await assert.rejects(readable.files.list(), /PRIVATE_SESSION/);
+  assert.equal(readable.records, undefined);
+  assert.equal(readable.files, undefined);
+  for (const cmd of ["records", "fileList", "fileBegin"])
+    await assert.rejects(opened.bridge.request(cmd, {}), /DENIED/);
   await assert.rejects(readable.e2ee.attachments.prepare("one"), /PRIVATE_SESSION/);
-  await assert.rejects(readable.e2ee.sessions.open("body in purpose"), /PRIVATE_SESSION/);
+  await assert.rejects(readable.e2ee.sessions.open("body in purpose", "send"), /PRIVATE_SESSION/);
   opened.close();
 });
 
@@ -250,7 +246,7 @@ test("SEC-04 & REQ-07: renderer never caches or forwards raw syncKey and exposes
     if (cmd === "privacyRead") {
       return {
         state: "approved",
-        value: { ok: true },
+        value: data.operation.kind === "authorizeCacheRead" ? { authorized: true } : { ok: true },
         syncKey: {
           objectId: "obj-1",
           localDigest: "d".repeat(64),
@@ -292,17 +288,33 @@ test("SEC-04 & REQ-07: renderer never caches or forwards raw syncKey and exposes
     epoch: 2,
     hostSdkVersion: sdkVersion,
   };
-  const session = await startCloudSession(call, ctx, "main", async () => {});
+  const session = await startCloudSession(
+    call,
+    { ...ctx, issuingModule: "bridge" },
+    "main",
+    async () => {},
+  );
   const res = await session.request("diary", { kind: "list", limit: 1 });
   assert.deepEqual(res, { ok: true });
-  assert.equal(session.takeSyncKey("diary"), undefined);
+  assert.equal(Object.hasOwn(session, "takeSyncKey"), false);
+  const cacheRequest = await session.authorizeCacheRead("diary");
+  const consent = seen.at(-1)[1];
+  assert.deepEqual(consent.operation, { kind: "authorizeCacheRead" });
+  assert.equal(cacheRequest, consent.request);
+  assert.equal(consent.issuingModule, "bridge");
   await readCachedSync(call, {
-    dream: ctx.dream,
+    ...ctx,
+    cacheRequest,
     resource: "diary",
     localDigest: "d".repeat(64),
+    issuingModule: "bridge",
     run: session.run,
     syncKey: { version: 1, keyB64: "forged-key" },
   });
+  assert.equal(seen.at(-1)[1].cacheRequest, cacheRequest);
+  assert.equal(seen.at(-1)[1].issuingModule, "bridge");
+  assert.equal(seen.at(-1)[1].digest, ctx.digest);
+  assert.equal(seen.at(-1)[1].epoch, ctx.epoch);
   const pulled = await pullEncryptedSync(call, ctx, "diary", "cursor-1");
   assert.equal(pulled.nextCursor, "cursor-2");
   assert.equal(seen.find(([c]) => c === "syncPull")[1].cursor, "cursor-1");
@@ -325,6 +337,181 @@ test("SEC-04 & REQ-07: renderer never caches or forwards raw syncKey and exposes
   assert.equal((await prefs.openManage("obj-1")).state, "pending");
   assert.equal((await prefs.checkManage(manage.id)).state, "completed");
   assert.equal((await prefs.checkPrompt(manage.id)).state, "approved");
+});
+
+test("MLS mailbox sends only ciphertext and verifies receipts, cursors and history targets", async () => {
+  const id = crypto.randomUUID();
+  const groupId = crypto.randomUUID();
+  const targetDeviceId = crypto.randomUUID();
+  const message = {
+    id,
+    groupId,
+    transportGroup: groupId,
+    route: "mail",
+    epoch: 2,
+    ciphertextB64: "cGFja2V0",
+    plaintext: "must not cross the wire",
+  };
+  const receipt = {
+    id,
+    groupId,
+    transportGroup: groupId,
+    epoch: 2,
+    route: "mail",
+    stored: true,
+    seq: 7,
+  };
+  const envelope = {
+    ...receipt,
+    ciphertextB64: message.ciphertextB64,
+    senderId: crypto.randomUUID(),
+    senderDevice: crypto.randomUUID(),
+    sourceId: null,
+    targetDeviceId: null,
+  };
+  let response = receipt;
+  const calls = [];
+  const api = createMlsClient(async (command, data) => {
+    calls.push([command, data]);
+    return response;
+  });
+  assert.deepEqual(await api.postMessage(message), receipt);
+  assert.equal(calls[0][0], "mlsPostMessage");
+  assert.deepEqual(Object.keys(calls[0][1]).sort(), [
+    "ciphertextB64",
+    "epoch",
+    "groupId",
+    "id",
+    "route",
+    "transportGroup",
+  ]);
+  for (const wrong of [
+    { id: crypto.randomUUID() },
+    { epoch: 1 },
+    { route: "misrouted" },
+    { seq: 0 },
+    { stored: false },
+  ]) {
+    response = { ...receipt, ...wrong };
+    await assert.rejects(api.postMessage(message), /INVALID_MLS_RESPONSE/);
+  }
+  response = { messages: [envelope], hasMore: true };
+  assert.equal((await api.fetchMessages(groupId, "mail", 6)).cursor, 7);
+  await assert.rejects(api.fetchMessages(groupId, "mail", 7), /INVALID_MLS_RESPONSE/);
+  response = { messages: [], hasMore: true };
+  await assert.rejects(api.fetchMessages(groupId, "mail"), /INVALID_MLS_RESPONSE/);
+  const target = { groupId, route: "mail", sourceId: id, targetDeviceId };
+  response = {
+    historyMode: "approved_history",
+    joinKind: "device",
+    source: envelope,
+    transportGroup: null,
+    targetDeviceId,
+  };
+  assert.equal((await api.prepareHistory(target)).source.id, id);
+  for (const wrong of [{ historyMode: "after_join" }, { targetDeviceId: crypto.randomUUID() }]) {
+    response = { ...response, ...wrong };
+    await assert.rejects(api.prepareHistory(target), /INVALID_MLS_RESPONSE/);
+  }
+  const count = calls.length;
+  await assert.rejects(api.postMessage({ ...message, targetDeviceId }), /INVALID_MLS_REQUEST/);
+  assert.equal(calls.length, count);
+});
+
+test("sync completes every page of one logical object or fails explicitly", async () => {
+  const ctx = {
+    dream: "dream",
+    digest: "a".repeat(64),
+    epoch: 1,
+    version: "1.0.0",
+    hostSdkVersion: sdkVersion,
+  };
+  const packet = (id) => ({
+    format: "daydream.autosync/1",
+    scope: {
+      instanceId: "hotel",
+      userId: "reader",
+      dreamId: "dream",
+      objectId: "db",
+      itemId: String(id),
+      keyVersion: 2,
+      revision: 1,
+    },
+    nonceB64: "A".repeat(16),
+    ciphertextB64: "A".repeat(24),
+  });
+  const part = (items, nextCursor) => ({
+    ...ctx,
+    nextCursor,
+    objects: [
+      {
+        objectId: "db",
+        resource: "book",
+        kind: "database",
+        keyVersion: 2,
+        localDigests: ["b".repeat(64)],
+        items,
+      },
+    ],
+  });
+  const pages = (last) => {
+    let id;
+    return async (cmd, data) => {
+      assert.equal(cmd, "syncPull");
+      assert.equal(data.resource, "book");
+      if (!id) {
+        id = data.pullId;
+        assert.ok(id);
+        assert.equal(data.cursor, undefined);
+        return part(
+          Array.from({ length: 128 }, (_, i) => packet(i)),
+          "page-2",
+        );
+      }
+      assert.equal(data.pullId, id);
+      assert.equal(data.cursor, "page-2");
+      return last;
+    };
+  };
+  const pull = (last) => pullCompleteEncryptedSync(pages(last), ctx, "book");
+  const complete = await pull(part([packet(128)], null));
+  assert.equal(complete.objects.length, 1);
+  assert.equal(complete.objects[0].items.length, 129);
+  assert.equal(complete.nextCursor, null);
+  const paused = [{ resource: "notes", objectId: "diary", error: "TABLE_MODE_DISABLED" }];
+  const full = (entries) =>
+    pullCompleteEncryptedSync(
+      async (_, data) =>
+        data.cursor
+          ? part([packet(1)], null)
+          : { ...ctx, objects: [], paused: entries, nextCursor: "next" },
+      ctx,
+    );
+  const filtered = await full(paused);
+  assert.deepEqual(filtered.paused, paused);
+  assert.deepEqual(
+    filtered.objects.map((item) => item.resource),
+    ["book"],
+  );
+  for (const conflict of [{ resource: "book" }, { objectId: "db" }])
+    await assert.rejects(full([{ ...paused[0], ...conflict }]), /PRIVACY_CONTEXT_CHANGED/);
+  await assert.rejects(pull({ ...part([packet(128)], null), paused }), /PRIVACY_CONTEXT_CHANGED/);
+  await assert.rejects(pull(part([packet(0)], null)), /SYNC_PULL_INCOMPLETE/);
+  await assert.rejects(pull(part([packet(128)], "page-2")), /SYNC_PULL_INCOMPLETE/);
+  await assert.rejects(pull({ ...part([], null), digest: "changed" }), /PRIVACY_CONTEXT_CHANGED/);
+  await assert.rejects(pull({ ...part([], null), epoch: 2 }), /PRIVACY_CONTEXT_CHANGED/);
+  const other = packet(128);
+  other.scope.userId = "other";
+  await assert.rejects(pull(part([other], null)), /PRIVACY_CONTEXT_CHANGED/);
+  const controller = new AbortController();
+  const call = async (...args) => {
+    controller.abort(Error("interrupted"));
+    return pages(null)(...args);
+  };
+  await assert.rejects(
+    pullCompleteEncryptedSync(call, ctx, "book", controller.signal),
+    /interrupted/,
+  );
 });
 
 test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, and stream prefetches", async () => {
@@ -357,7 +544,7 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
   const uploadedParts = new Map();
   const progress = [];
 
-  const files = dream({
+  const files = attachments({
     async request(cmd, v) {
       if (cmd === "fileBegin") {
         checksum = v.checksum;
@@ -388,7 +575,7 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
       }
       throw Error(`unexpected ${cmd}`);
     },
-  }).files;
+  });
 
   const id = await files.upload(trackedBlob, {
     name: "big.bin",
@@ -416,7 +603,7 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
   let committedAfterFail = false;
   let progressAfterFail = 0;
   let part0Failed = false;
-  const failingFiles = dream({
+  const failingFiles = attachments({
     async request(cmd, v) {
       if (cmd === "fileBegin") return { id: "file-fail", received: [], committed: false };
       if (cmd === "filePart") {
@@ -435,7 +622,7 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
       }
       throw Error(`unexpected ${cmd}`);
     },
-  }).files;
+  });
   await assert.rejects(
     failingFiles.upload(failBlob, {
       name: "fail.bin",
@@ -497,9 +684,14 @@ test("startCloudSession handles prompt approval, abort cancellation, close guard
     hostSdkVersion: sdkVersion,
   };
   const opened = [];
-  const session = await startCloudSession(call, ctx, "main", async (prompt) => {
-    opened.push(prompt.id);
-  });
+  const session = await startCloudSession(
+    call,
+    { ...ctx, issuingModule: "bridge" },
+    "main",
+    async (prompt) => {
+      opened.push(prompt.id);
+    },
+  );
   const approved = await session.request("notes", { kind: "list" });
   assert.deepEqual(approved, { ok: "yes" });
   assert.deepEqual(opened, [promptId]);

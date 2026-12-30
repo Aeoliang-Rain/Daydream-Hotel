@@ -1,3 +1,4 @@
+export { type BusinessIntent, type BusinessRoute, localPolicySource } from "./local-business.js";
 import { forge } from "./forge.js";
 export * from "./forge.js";
 export * from "./migration.js";
@@ -9,7 +10,7 @@ export type OriginReceipt = {
   revision: string;
   packageManifestDigest: string;
   source: string;
-  format: "daydream.library/1" | "daydream.dream/1";
+  format: "daydream.dream/1";
   signature: string;
 };
 export type Project = {
@@ -63,6 +64,35 @@ export type Build = {
   created: string;
   published: boolean;
 };
+export type StudioCandidate = { dream: string; digest: string };
+export type StudioReview = StudioCandidate & {
+  job: string;
+  revision: string;
+  inputSha256: string;
+  terms: string;
+};
+export type StudioCapabilities = Omit<StudioReview, "terms"> & {
+  base: string | null;
+  terms: string | null;
+  version: string;
+  host: { capabilities: boolean; publish: boolean; compileLocal: boolean; tools: boolean };
+  instance: BuildSettings;
+  authorization: { queue: boolean; publish: boolean };
+  quota: { pending: number; limit: number; remaining: number };
+  candidate: {
+    current: boolean;
+    enabled: boolean;
+    protocol: boolean;
+    input: boolean;
+    signed: boolean;
+    sourcePolicy: boolean;
+    eligible: boolean;
+    recheckAtPublish: true;
+  };
+};
+export type StudioToolCapabilities = StudioCapabilities & {
+  tool: { publish: boolean; perMinute: number; remaining: number; expiresIn: number };
+};
 export type PrivacyCorrection = {
   resource: string;
   fromDigest: string;
@@ -95,11 +125,15 @@ export function developer(call: Transport) {
     cancelBuild: (dream: string, id: string, runId: string) =>
       call<{ cancelled: true }>("cancelBuild", { dream, id, runId }),
     jobs: (dream?: string) => call<Build[]>("jobs", dream === undefined ? {} : { dream }),
+    capabilities: (dream: string, digest: string) =>
+      call<StudioCapabilities>("studioCapabilities", { dream, digest }),
     releaseDetails: (dream: string, digest: string) =>
-      call<{ revision: string; digest: string; manifest: Record<string, unknown> }>(
-        "releaseDetails",
-        { dream, digest },
-      ),
+      call<{
+        revision: string;
+        digest: string;
+        manifest: Record<string, unknown>;
+        recordTables: import("./records.js").PublishedTables;
+      }>("releaseDetails", { dream, digest }),
     withdraw: (dream: string, base: string) =>
       call<{ withdrawn: true }>("withdraw", { dream, base }),
     publish: (
@@ -110,7 +144,7 @@ export function developer(call: Transport) {
       until?: number,
       privacyCorrections?: readonly PrivacyCorrection[],
     ) =>
-      call("publish", {
+      call<StudioReview & { publisher: string }>("publish", {
         dream,
         digest,
         base,

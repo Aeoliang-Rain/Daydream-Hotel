@@ -3,6 +3,7 @@ import { type Fields, checkFields } from "../../../platform/sdk/src/program";
 import { type Task, sensitiveField, tasks } from "./AssistProtocol";
 export type View = Task["kind"];
 export type Command = {
+  localState?: string;
   name: string;
   version: number;
   input: Fields;
@@ -155,6 +156,7 @@ export function authorization(s: Selection) {
   };
 }
 export const feedback: Record<string, string> = {
+  PERSONAL_CONFIRMATION_CANCELLED: "已取消或超时，授权范围未变。",
   MICROPHONE: "前台录音申请须单独授权一次，请取消其他范围。",
   ARGS: "请核对参数的字段、类型与长度。不要输入凭据或秘密信息。",
   RATE: "请设置每分钟 1 至 60 次。",

@@ -28,12 +28,23 @@ CREATE TABLE IF NOT EXISTS function_receipt (
     FOREIGN KEY (dream,actor) REFERENCES app_member
 );
 CREATE INDEX IF NOT EXISTS function_window ON function_receipt(actor,dream,created);
+CREATE INDEX IF NOT EXISTS function_outbound_day
+    ON function_receipt(dream, (result->>'outboundScope'), created)
+    WHERE result ? 'outboundScope';
 CREATE TABLE IF NOT EXISTS function_meter (
     actor uuid NOT NULL, dream uuid NOT NULL, operation text NOT NULL,
     minute bigint NOT NULL, units int NOT NULL,
     PRIMARY KEY (actor,dream,operation),
     FOREIGN KEY (dream,actor) REFERENCES app_member
 );
+CREATE INDEX IF NOT EXISTS function_meter_minute ON function_meter(minute) WHERE operation='';
+-- Provider lookups and submissions each consume one outbound operation.
+CREATE TABLE IF NOT EXISTS connector_meter (
+    actor uuid NOT NULL, dream uuid NOT NULL, minute bigint NOT NULL, units int NOT NULL,
+    PRIMARY KEY(actor,dream),
+    FOREIGN KEY (dream,actor) REFERENCES app_member
+);
+CREATE INDEX IF NOT EXISTS connector_meter_minute ON connector_meter(minute);
 -- The one-account-per-dream key is independent of bundle, device, role,
 -- action version and request id. The balance itself lives in the journal.
 CREATE TABLE IF NOT EXISTS function_award (
@@ -63,6 +74,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS connector_active_key ON connector_key(dream,sc
 CREATE TABLE IF NOT EXISTS connector_consent (
     actor uuid NOT NULL, dream uuid NOT NULL, package text NOT NULL, request uuid NOT NULL, fingerprint text NOT NULL,
     expires timestamptz NOT NULL,
+    scope text NOT NULL, operation text NOT NULL, prompt uuid NOT NULL UNIQUE,
     PRIMARY KEY(actor,dream,request),
     FOREIGN KEY (dream,actor) REFERENCES app_member,
     FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest)
@@ -81,6 +93,7 @@ CREATE TABLE IF NOT EXISTS connector_charge (
     FOREIGN KEY (dream,actor) REFERENCES app_member,
     FOREIGN KEY (dream,package) REFERENCES edition(dream_id,digest)
 );
+CREATE INDEX IF NOT EXISTS connector_charge_day ON connector_charge(created) INCLUDE(dream,actor,state,ceiling,cost);
 CREATE INDEX IF NOT EXISTS connector_charge_scope ON connector_charge(dream,scope,created);
 CREATE INDEX IF NOT EXISTS connector_charge_key ON connector_charge(key_id,created);
 COMMIT;

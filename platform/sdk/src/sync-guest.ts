@@ -1,7 +1,7 @@
 import type { Invocation } from "./program.js";
 
-/** Portable guest request constructors for host-managed encrypted cloud sync cache.
- * Sync keys stay inside the trusted host cache and are never exposed to guest code. */
+/** Requests for the dream's local business layer. The hotel local backend
+ * checks the issuing ticket and keeps decryption keys out of both frontends. */
 export const sync = {
   pull: (resource: string): Invocation => ({
     name: "records.request",

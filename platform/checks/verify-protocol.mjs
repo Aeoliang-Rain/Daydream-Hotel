@@ -21,62 +21,49 @@ export async function verifyProtocol({ rpc, db, hotel, data }) {
   };
   await rpc("protocolPolicy", {}, "studio", 403);
   await rpc("setProtocol", {}, "traveler", 403);
-  await rpc("previewProtocol", await params(6, "pin"), "admin", 400);
+  await rpc("previewProtocol", await params(6, "hold"), "admin", 400);
   const initial = await get();
-  assert.deepEqual(
-    initial.items.map((i) => i.status),
-    ["default", "default", "disabled", "disabled", "disabled"],
-  );
-  const next = await preview(4, "rollover");
+  assert.deepEqual(initial.items, [
+    { protocol: 5, status: "default", available: true, enabled: true },
+  ]);
+  await ready([5]);
+  const next = await preview(5, "hold");
   assert.equal(next.travelers, 1);
   assert.equal(next.versions, 1);
   assert.equal(next.items[0].digest, data.digest);
   assert.equal(next.items[0].dream, data.dream);
-  assert.equal(next.to, "disabled");
-  await save(next, 400);
-  const pin = await preview(4, "pin");
-  await save({ ...pin, operation: "hold" }, 409);
-  await save({ ...pin, confirmation: null }, 409);
+  assert.equal(next.to, "held");
+  await save({ ...next, operation: "release" }, 400);
+  await save({ ...next, confirmation: null }, 409);
   await rpc("grant", { dream: data.dream, cap: "open" }, "traveler", 200, "bob");
-  assert.equal((await save(pin, 409)).error, "PROTOCOL_REVIEW_STALE");
-  assert.equal((await preview(4, "pin")).travelers, 2);
+  assert.equal((await save(next, 409)).error, "PROTOCOL_REVIEW_STALE");
+  assert.equal((await preview(5, "hold")).travelers, 2);
   await rpc("revoke", { dream: data.dream, cap: "open" }, "traveler", 200, "bob");
-  await change(4, "pin");
-  await save(pin, 409);
-  await change(2, "pin");
-  await ready([5, 4, 2]);
-  await change(2, "reset");
-  await ready([5, 4]);
-  const watch = () =>
-    rpc("watchEditions", {
-      bindings: [{ ...data, protocolVersion: 4, hostSdkVersion: "0.5.1", manifestVersion: 1 }],
-    });
+  const watch = () => rpc("watchEditions", { bindings: [data] });
   const active = await watch();
-  const stop = await preview(4, "hold");
+  const stop = await preview(5, "hold");
   const outcomes = await Promise.all([save(stop, [200, 409]), save(stop, [200, 409])]);
   assert.equal(outcomes.filter((r) => r.error === "PROTOCOL_REVIEW_STALE").length, 1);
   assert.equal(active.rows[0].state, "CURRENT");
   assert.equal((await watch()).rows[0].reason, "PROTOCOL_HELD");
-  await ready([5]);
-  await rpc("previewProtocol", await params(4, "pin"), "admin", 400);
-  for (const cmd of ["open", "check", "write"])
+  await ready([]);
+  await rpc("previewProtocol", await params(5, "hold"), "admin", 400);
+  for (const cmd of ["open", "check", "records"])
     assert.equal((await rpc(cmd, data, "traveler", 409)).error, "PROTOCOL_HELD");
-  const restored = await change(4, "release");
-  assert.equal(restored.items.find((i) => i.protocol === 4).status, "pinned");
+  const restored = await change(5, "release");
+  assert.equal(restored.items[0].status, "default");
+  await save(stop, 409);
   await rpc("open", data);
-  await change(4, "disable");
-  assert.equal((await rpc("open", data, "traveler", 409)).error, "PROTOCOL_DISABLED");
-  await change(4, "reset");
-  await ready([5, 4]);
+  await ready([5]);
   await db.query("UPDATE edition SET revoked=true WHERE digest=$1", [data.digest]);
   assert.equal((await rpc("open", data, "traveler", 410)).error, "VERSION_REVOKED");
   await db.query("UPDATE edition SET revoked=false WHERE digest=$1", [data.digest]);
   assert.equal(
     (await db.query("SELECT count(*)::int n FROM event_log WHERE action='setProtocol'")).rows[0].n,
-    7,
+    2,
   );
   console.log(
-    "S6.6 rollover preview, cohort changes, concurrent hold, pin retention, denied live operations and independent revocation OK",
+    "S6.6 review, cohort changes, concurrent hold, stale confirmation, denied live operations and independent revocation OK",
   );
 }
 
@@ -100,19 +87,19 @@ export async function verifyProgramHold({ rpc, ctx, db }) {
   );
   const run = (
     await db.query(
-      "INSERT INTO cloud_run(actor,dream,package,source,operation,epoch,expires) VALUES($2,$1,$3,'review','test-hold',1,now()+interval '1 minute') RETURNING id",
+      "INSERT INTO cloud_run(actor,dream,package,source,issuer,operation,epoch,expires) VALUES($2,$1,$3,'review','bridge','test-hold',1,now()+interval '1 minute') RETURNING id",
       [...pair, ctx.digest],
     )
   ).rows[0].id;
   const lease = (
     await db.query(
-      "INSERT INTO net_lease(dream,actor,binding,persistent,service,provider,caps,generation,expires) VALUES($1,$2,'hold',false,'x','developer','{}',1,now()+interval '1 minute') RETURNING id",
+      "INSERT INTO net_lease(dream,actor,actor_login,request_tag,binding,persistent,service,provider,caps,generation,expires) VALUES($1,$2,gen_random_uuid(),gen_random_uuid(),'hold',false,'x','developer','{}',1,now()+interval '1 minute') RETURNING id",
       pair,
     )
   ).rows[0].id;
   const cursor = (
     await db.query(
-      "INSERT INTO managed_subscription(dream,actor,scope,generation,known) VALUES ($1,$2,'hold',1,'{}') RETURNING cursor_id",
+      "INSERT INTO managed_subscription(dream,actor,scope,generation,known,binding) VALUES ($1,$2,'hold',1,'{}','held-edition') RETURNING cursor_id",
       pair,
     )
   ).rows[0].cursor_id;
@@ -125,7 +112,7 @@ export async function verifyProgramHold({ rpc, ctx, db }) {
   await change("hold");
   const entry = (await rpc("catalog")).find((x) => x.id === ctx.dream);
   assert.equal(entry.protocolHeld, true);
-  assert.deepEqual(entry.protocols, [4]);
+  assert.deepEqual(entry.protocols, []);
   assert.equal((await rpc("allowProgram", ctx, "traveler", 409)).error, "PROTOCOL_HELD");
   assert.equal((await rpc("check", ctx, "traveler", 409)).error, "PROTOCOL_HELD");
   await change("release");

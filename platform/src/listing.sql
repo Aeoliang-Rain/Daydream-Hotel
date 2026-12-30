@@ -23,3 +23,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS active_listing_report
  ON listing_report(sender,dream,kind,review_id) NULLS NOT DISTINCT WHERE decision IS NULL;
 CREATE INDEX IF NOT EXISTS reports_queue ON listing_report(created) WHERE decision IS NULL;
 CREATE INDEX IF NOT EXISTS reports_actor ON listing_report(sender,created DESC);
+CREATE INDEX IF NOT EXISTS catalog_recent ON dream(published DESC, id)
+ WHERE NOT unlisted AND current_digest IS NOT NULL;
+CREATE INDEX IF NOT EXISTS catalog_featured ON dream(published DESC, id)
+ WHERE NOT unlisted AND recommended AND current_digest IS NOT NULL;

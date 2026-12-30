@@ -242,7 +242,12 @@ async fn ssh_fixture() {
         assert_eq!(output["phase"], "saved");
         let history = history(&folder, &t.authority().unwrap(), &t.instance).unwrap();
         assert_eq!(history.len(), 1);
-        assert_eq!(history[0]["checkpoints"], 5);
+        let points: u64 = std::env::var("DDH_SSH_EXPECTED_POINTS")
+            .expect("source checkpoint inventory")
+            .parse()
+            .unwrap();
+        assert!(points >= 6);
+        assert_eq!(history[0]["checkpoints"], points);
     }
     drop(conn);
     clean();

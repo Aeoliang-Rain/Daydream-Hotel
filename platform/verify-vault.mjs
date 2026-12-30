@@ -34,7 +34,7 @@ export async function verifyVault({ rpc, db, builder, instance }) {
   assert.equal(each.revision, initial.revision + 1);
   assert.equal((await set(initial, initial.rule, 409)).error, "STALE_VAULT_POLICY");
   const pkg = JSON.parse(
-    readFileSync(new URL("./examples/conductor/dream.json", import.meta.url), "utf8"),
+    readFileSync(new URL("./fixtures/programs/conductor/dream.json", import.meta.url), "utf8"),
   );
   pkg.resources = [
     {

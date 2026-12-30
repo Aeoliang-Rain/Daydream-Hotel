@@ -1,4 +1,4 @@
-import { type ReactNode, useLayoutEffect, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export interface Detached {
@@ -181,6 +181,9 @@ export function Surface({
 }) {
   const [home] = useState(() => document.createElement("div"));
   const [slot] = useState(() => document.createElement("div"));
+  // Reparenting the slot moves the existing nodes but loses browser focus. Keep
+  // only a reference to the last text editor, never a copy of its contents.
+  const editor = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
   // React can hide the old dock before its layout effects run. A hidden
   // scroll container reports zero, so remember offsets while it is visible.
   const [offsets] = useState(() => new WeakMap<HTMLElement, { left: number; top: number }>());
@@ -190,8 +193,19 @@ export function Surface({
       if (el.clientHeight || el.clientWidth)
         offsets.set(el, { left: el.scrollLeft, top: el.scrollTop });
     };
+    const trackEditor = (event: FocusEvent) => {
+      const item = event.target as HTMLElement;
+      if (item.closest(".capsule")) return;
+      editor.current = item.matches(
+        "textarea, input:not([type]), input:is([type=text],[type=search],[type=url],[type=tel])",
+      )
+        ? (item as HTMLInputElement | HTMLTextAreaElement)
+        : null;
+    };
+    slot.addEventListener("focusin", trackEditor);
     slot.addEventListener("scroll", remember, true);
     return () => {
+      slot.removeEventListener("focusin", trackEditor);
       slot.removeEventListener("scroll", remember, true);
       slot.remove();
       home.remove();
@@ -204,7 +218,25 @@ export function Surface({
     slot.hidden = !visible;
     slot.toggleAttribute("data-notch", insets);
     const moved = slot.parentNode !== target;
-    if (moved) target.append(slot);
+    if (moved) {
+      const field = editor.current;
+      const resume =
+        visible &&
+        target.ownerDocument !== slot.ownerDocument &&
+        field &&
+        slot.contains(field) &&
+        !field.disabled;
+      const cursor = resume
+        ? ([field.selectionStart, field.selectionEnd, field.selectionDirection] as const)
+        : undefined;
+      target.append(slot);
+      if (field && cursor && !field.closest("[hidden], [inert]")) {
+        field.focus({ preventScroll: true });
+        if (cursor[0] !== null && cursor[1] !== null) {
+          field.setSelectionRange(cursor[0], cursor[1], cursor[2] ?? undefined);
+        }
+      }
+    }
     const restore = () => {
       if (!visible || slot.parentNode !== target) return;
       for (const el of slot.querySelectorAll<HTMLElement>("*")) {
@@ -219,7 +251,7 @@ export function Surface({
         ).filter((link) => !link.sheet)
       : [];
     for (const link of styles) link.addEventListener("load", restore, { once: true });
-    slot.querySelector(".library")?.dispatchEvent(new Event("ddh-host"));
+    slot.querySelector(".programView")?.dispatchEvent(new Event("ddh-host"));
     return () => {
       for (const link of styles) link.removeEventListener("load", restore);
     };

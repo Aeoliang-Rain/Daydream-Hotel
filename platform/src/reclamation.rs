@@ -87,9 +87,7 @@ async fn expire_staging(t: &Transaction<'_>, target: &str) -> Res<()> {
             .await?;
         if removed == 0
             || t.query_opt(
-                "SELECT 1 WHERE EXISTS(SELECT 1 FROM attachment_chunk WHERE object_key=$1)
-                         OR EXISTS(SELECT 1 FROM chunk_staging WHERE object_key=$1)
-                         OR EXISTS(SELECT 1 FROM quarantine WHERE old_object=$1)",
+                "SELECT 1 FROM recovery_chunk_usage($1) WHERE refs>0 OR staged>0 OR quarantined",
                 &[&key],
             )
             .await?
@@ -116,16 +114,36 @@ async fn expire_staging(t: &Transaction<'_>, target: &str) -> Res<()> {
 }
 
 const BATCH: &str = "
-WITH candidates AS (
- SELECT p.id,c.part,c.object_key,c.hash,c.bytes,p.reason,a.traveler_id,a.dream_id
- FROM legal_attachment_protection p JOIN attachment a USING(id) JOIN attachment_chunk c ON c.file_id=a.id
- WHERE p.reason IN ('expired','unreferenced')
- AND ($1::text IS NULL OR p.reason=$1)
- AND NOT EXISTS(SELECT FROM encrypted_edition x WHERE x.file_id=a.id)
+WITH candidates AS MATERIALIZED (
+ SELECT p.id,c.part,c.object_key,c.hash,c.bytes,p.reason,a.traveler_id,a.dream_id,
+        a.kind,m.room
+ FROM recovery_file_state p JOIN attachment a USING(id) JOIN attachment_chunk c ON c.file_id=a.id
+ LEFT JOIN secure_media m ON m.file_id=a.id
+ WHERE p.disposable AND ($1::text IS NULL OR p.reason=$1)
  ORDER BY p.reason,p.id,c.part LIMIT 128
 )
-SELECT *, (SELECT count(*) FROM attachment_chunk WHERE object_key=b.object_key)
-FROM candidates b ORDER BY reason,id,part";
+SELECT b.*,u.refs,u.staged,u.quarantined
+FROM candidates b CROSS JOIN LATERAL recovery_chunk_usage(b.object_key) u ORDER BY reason,id,part";
+
+// A physical chunk can appear in several files or repeatedly in a single file.
+// Every candidate reference is shown, but its bytes can be credited only once.
+struct Chunk {
+    base: String,
+    hash: String,
+    bytes: i32,
+    owner: Uuid,
+    dream: Uuid,
+    left: i64,
+    staged: i64,
+    quarantined: bool,
+    references: Vec<Value>,
+}
+
+impl Chunk {
+    fn releasable(&self) -> bool {
+        self.left == 0 && self.staged == 0 && !self.quarantined
+    }
+}
 
 pub async fn plan(
     t: &Transaction<'_>,
@@ -157,7 +175,7 @@ async fn batch(
         return Err(Fault(409, "CHECKPOINT_REPAIR_REQUIRED"));
     }
     let rows = t.query(BATCH, &[&reason]).await?;
-    let mut keys = BTreeMap::<String, (String, String, i32, i64)>::new();
+    let mut keys = BTreeMap::<String, Chunk>::new();
     let mut h = Sha256::new();
     h.update(target.as_bytes());
     h.update(actor.unwrap_or_default().as_bytes());
@@ -169,42 +187,85 @@ async fn batch(
         let hash: String = r.get(3);
         let size: i32 = r.get(4);
         let reason: &str = r.get(5);
-        let base = files::key(r.get(6), r.get(7), &hash);
-        let count: i64 = r.get(8);
+        let owner: Uuid = r.get(6);
+        let dream: Uuid = r.get(7);
+        let kind: &str = r.get(8);
+        let room: Option<Uuid> = r.get(9);
+        let count: i64 = r.get(10);
+        let staged: i64 = r.get(11);
+        let quarantined: bool = r.get(12);
+        let base = files::key(owner, dream, &hash);
+        let reference = json!({"file":file,"part":part,"kind":kind,"room":room,"reason":reason});
         h.update(
-            serde_json::to_vec(&(file, part, &object, &hash, size, reason, &base, count)).unwrap(),
+            serde_json::to_vec(&(
+                &reference, &object, &hash, size, &base, count, staged, quarantined,
+            ))
+            .unwrap(),
         );
         if reason == "expired" {
             expired += 1
         }
-        let v = keys
-            .entry(object)
-            .or_insert_with(|| (base.clone(), hash.clone(), size, count));
-        if v.0 != base || v.1 != hash || v.2 != size || v.3 < 1 {
+        let v = keys.entry(object).or_insert_with(|| Chunk {
+            base: base.clone(),
+            hash: hash.clone(),
+            bytes: size,
+            owner,
+            dream,
+            left: count,
+            staged,
+            quarantined,
+            references: vec![],
+        });
+        if v.base != base || v.hash != hash || v.bytes != size || v.left < 1 {
             return Err(CORRUPT);
         }
-        v.3 -= 1;
+        v.left -= 1;
+        v.references.push(reference);
     }
+    let epoch: i64 = t.query_one("SELECT epoch FROM hotel_instance", &[]).await?.get(0);
+    h.update(epoch.to_be_bytes());
     let plan = format!("{:x}", h.finalize());
+    let mut candidates = Vec::new();
     let mut bytes = 0i64;
     let mut shared = 0;
-    for (key, (base, _, size, left)) in &keys {
-        if generation(t, base).await? != *key {
+    let mut staged = 0;
+    let mut objects = 0;
+    for (key, chunk) in &keys {
+        if generation(t, &chunk.base).await? != *key {
             return Err(CORRUPT);
         }
-        if *left == 0 {
-            bytes += i64::from(*size)
+        let released = if chunk.releasable() {
+            objects += 1;
+            bytes += i64::from(chunk.bytes);
+            chunk.bytes
         } else {
-            shared += 1
+            0
+        };
+        if chunk.left > 0 {
+            shared += 1;
+        }
+        if chunk.staged > 0 {
+            staged += 1;
+        }
+        if cmd == "reviewCleanup" {
+            // Do not reveal the actual volume key, original name or content.
+            candidates.push(json!({
+                "id":digest(key.as_bytes()),"traveler":chunk.owner,"dream":chunk.dream,
+                "bytes":chunk.bytes,"estimated":released,"shared":chunk.left,
+                "staged":chunk.staged,"quarantined":chunk.quarantined,
+                "references":chunk.references,
+            }));
         }
     }
-    let mut info = json!({"references":rows.len(),"expired":expired,"shared":shared,"estimated":bytes,"objects":keys.len()-shared});
+    let mut info = json!({"references":rows.len(),"expired":expired,"shared":shared,
+        "staged":staged,"estimated":bytes,"objects":objects});
     if cmd == "reviewCleanup" {
         let token = secret();
         t.execute("INSERT INTO removal_review VALUES($1,$2,$3,clock_timestamp()+interval '2 minutes')
           ON CONFLICT(actor) DO UPDATE SET token_hash=excluded.token_hash, plan_hash=excluded.plan_hash, expires=excluded.expires",
           &[&actor,&digest(token.as_bytes()),&plan]).await?;
         info["plan"] = json!(token);
+        info["candidates"] = Value::Array(candidates);
         info["protected"]=json!(t.query("SELECT jsonb_build_object('file',p.id,'point',p.point,'captured',p.captured,'locked',p.locked,'bytes',p.bytes)
          FROM legal_attachment_protection p WHERE p.reason='protected' ORDER BY p.bytes DESC,p.id LIMIT 20",&[]).await?.into_iter().map(|r|r.get::<_,Value>(0)).collect::<Vec<_>>());
         return Ok(info);
@@ -225,8 +286,8 @@ async fn batch(
         let file: Uuid = r.get(0);
         let part: i32 = r.get(1);
         if t.execute(
-            "DELETE FROM attachment_chunk WHERE file_id=$1 AND part=$2",
-            &[&file, &part],
+            "DELETE FROM attachment_chunk WHERE file_id=$1 AND part=$2 AND object_key=$3",
+            &[&file, &part, &r.get::<_, &str>(2)],
         )
         .await?
             != 1
@@ -245,36 +306,29 @@ async fn batch(
     let stripes=t.query("DELETE FROM repair_link l WHERE file_id=ANY($1) AND NOT EXISTS(SELECT 1 FROM attachment_chunk c WHERE c.file_id=l.file_id) RETURNING stripe",&[&ids]).await?
        .iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
     t.execute("DELETE FROM repair_stripe s WHERE stripe=ANY($1) AND NOT EXISTS(SELECT 1 FROM repair_link l WHERE l.stripe=s.stripe)",&[&stripes]).await?;
-    for (key, (base, hash, size, left)) in keys {
-        if left != 0 {
-            continue;
-        }
+    // Staging reservations can commit independently of the checkpoint
+    // fence. Lock keys in deterministic order and recheck the *same* view,
+    // including the keys whose bytes were not credited. Any change aborts
+    // this transaction, including the reference deletions above.
+    for (key, chunk) in keys {
         t.execute(
             "SELECT pg_advisory_xact_lock(hashtextextended($1,4))",
-            &[&base],
+            &[&chunk.base],
         )
         .await?;
-        if t.query_opt(
-            "SELECT 1 FROM chunk_staging WHERE object_key=$1 LIMIT 1",
-            &[&key],
-        )
-        .await?
-        .is_some()
-        {
-            // The staging sweep owns the last reference and will rotate the key.
-            continue;
-        }
-        if t.query_opt(
-            "SELECT 1 FROM attachment_chunk WHERE object_key=$1 LIMIT 1",
-            &[&key],
-        )
-        .await?
-        .is_some()
+        let usage = t.query_one("SELECT * FROM recovery_chunk_usage($1)", &[&key]).await?;
+        if usage.get::<_, i64>(0) != chunk.left
+            || usage.get::<_, i64>(1) != chunk.staged
+            || usage.get::<_, bool>(2) != chunk.quarantined
+            || generation(t, &chunk.base).await? != key
         {
             return Err(STALE);
         }
-        t.execute("INSERT INTO chunk_generation VALUES ($1,gen_random_uuid()) ON CONFLICT(base_key) DO UPDATE SET nonce=excluded.nonce",&[&base]).await?;
-        t.execute("INSERT INTO chunk_retirement(object_key,hash,bytes,target,batch,actor) VALUES($1,$2,$3,$4,$5,$6)",&[&key,&hash,&size,&target,&batch,&actor]).await?;
+        if !chunk.releasable() {
+            continue;
+        }
+        t.execute("INSERT INTO chunk_generation VALUES ($1,gen_random_uuid()) ON CONFLICT(base_key) DO UPDATE SET nonce=excluded.nonce",&[&chunk.base]).await?;
+        t.execute("INSERT INTO chunk_retirement(object_key,hash,bytes,target,batch,actor) VALUES($1,$2,$3,$4,$5,$6)",&[&key,&chunk.hash,&chunk.bytes,&target,&batch,&actor]).await?;
     }
     t.execute(
         "INSERT INTO event_log(actor,action,detail) VALUES($1,'cleanStorage',$2)",
@@ -324,7 +378,7 @@ pub async fn drain(db: &mut deadpool_postgres::Object, disk: &Volume, limit: usi
         let action;
         let res = if t
             .query_opt(
-                "SELECT 1 FROM attachment_chunk WHERE object_key=$1 LIMIT 1",
+                "SELECT 1 FROM recovery_chunk_usage($1) WHERE refs>0 OR staged>0 OR quarantined",
                 &[&key],
             )
             .await?

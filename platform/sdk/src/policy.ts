@@ -8,7 +8,6 @@ export type Action =
   | "fileRead"
   | "fileUpload"
   | "fileDelete"
-  | "e2eeView"
   | "e2eeSend"
   | "e2eeRead"
   | "e2eeExport"
@@ -68,7 +67,9 @@ export type Mode = "open" | "disabled" | "specified" | "approval";
 export type Subject = "Everyone" | { Person: string } | { Role: string } | { Group: string };
 export type Rule = { who: Subject; effect: "Allow" | "Deny" | "Block" };
 export type Entity = { id: string; name?: string; used?: number; reserved?: number };
-export type Level = "person" | "dream" | "member";
+/** An instance quota has a null target and is shared across all accounts
+ * and dreams. A null person or dream target sets a per-entity default. */
+export type Level = "instance" | "person" | "dream" | "member";
 export type Quota = { scope: Level; target: string | null; bytes: number; item: number };
 export type Decision = "approved" | "specified" | "rejected" | "revoked";
 export type DirectoryEntry = { id: string; kind: "role" | "group"; label: string; roles: string[] };
@@ -86,6 +87,8 @@ export type RuntimeBudget = {
   computeOutput?: number | null;
   recordsPerMinute?: number | null;
   functionsPerMinute?: number | null;
+  connectorCallsPerMinute?: number | null;
+  connectorCostPerDay?: number | null;
   uploadBytes?: number | null;
   locationIntervalMs?: number | null;
   clipboardBytes?: number | null;
@@ -93,6 +96,23 @@ export type RuntimeBudget = {
   streams?: number | null;
   traffic?: number | null;
 };
+/** Result of env.getLimits. This snapshot grants no authority and reserves
+ * nothing. Present values already reflect the tightest applicable scope. */
+export type EffectiveLimits = Readonly<
+  Partial<Record<keyof RuntimeBudget, number>> & {
+    recordBytes: number;
+    storageBytes?: number;
+    remainingBytes?: number;
+    remainingSubscriptions: number;
+    remainingRecordUnits: number;
+    remainingFunctions: number;
+    remainingConnections: number;
+    remainingStreams: number;
+    remainingTraffic: number;
+    remainingConnectorCalls: number;
+    remainingConnectorCost?: number;
+  }
+>;
 export interface PermissionDecision {
   allowed: boolean;
   mode: Mode;
@@ -145,6 +165,8 @@ export type Settings = {
     reason: string;
     changed: string;
   }[];
+  /** Only returned to instance administrators. Used includes reserved. */
+  instanceUsage?: { used: number; reserved: number };
   people?: Entity[];
   dreams?: Entity[];
   policies?: { cap: Action; rules: Rule[] }[];

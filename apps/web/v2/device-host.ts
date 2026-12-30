@@ -91,6 +91,7 @@ type PendingOp = {
 
 type WorkerPoolEntry = {
   key: string;
+  temporary: boolean;
   worker: Worker;
   nextId: number;
   pending: Map<number, PendingOp>;
@@ -123,7 +124,7 @@ export function disposeDeviceWorker() {
 
 function scheduleIdle(entry: WorkerPoolEntry) {
   if (entry.idleTimer !== undefined) clearTimeout(entry.idleTimer);
-  if (entry.pending.size > 0 || activePool !== entry) return;
+  if (entry.temporary || entry.pending.size > 0 || activePool !== entry) return;
   entry.idleTimer = setTimeout(() => {
     if (activePool === entry && entry.pending.size === 0) {
       teardownWorker("DEVICE_UNAVAILABLE");
@@ -132,7 +133,8 @@ function scheduleIdle(entry: WorkerPoolEntry) {
 }
 
 function getWorkerEntry(account: Account): WorkerPoolEntry {
-  const key = JSON.stringify([account.context ?? "", account.instance, account.id]);
+  const temporary = account.loginChoices?.retention?.retainDeviceKeys !== true;
+  const key = JSON.stringify([account.context ?? "", account.instance, account.id, temporary]);
   if (activePool && activePool.key !== key) {
     teardownWorker("DEVICE_CHANGED");
   }
@@ -146,6 +148,7 @@ function getWorkerEntry(account: Account): WorkerPoolEntry {
   const worker = new Worker("./device/worker.js", { type: "module" });
   const entry: WorkerPoolEntry = {
     key,
+    temporary,
     worker,
     nextId: 1,
     pending: new Map(),
@@ -185,10 +188,22 @@ function getWorkerEntry(account: Account): WorkerPoolEntry {
   return entry;
 }
 
-// Keep worker handles inside the trusted host. Never add this transport to the dream bridge.
-export function operation<T>(account: Account, op: string, generation?: string, args?: unknown) {
+// This private transport never crosses the dream bridge. The backend checks
+// the actual invocation. A UI handle or a page-supplied approval is insufficient.
+export function operation<T>(
+  account: Account,
+  op: string,
+  generation?: string,
+  args?: unknown,
+  transfer: Transferable[] = [],
+  business?: object,
+) {
   // A delayed request from an old account must not evict the new account's worker.
   assertAccount(account);
+  const invocation = business && {
+    device: (args as { deviceId?: string } | undefined)?.deviceId,
+    ...business,
+  };
   if (native)
     return post("device", {
       instance: account.instance,
@@ -196,8 +211,71 @@ export function operation<T>(account: Account, op: string, generation?: string, 
       op,
       generation,
       args: encodeArgsForNative(args),
+      ...(invocation ? { business: invocation } : {}),
     }) as Promise<T>;
   if (!window.isSecureContext || typeof Worker === "undefined") throw Error("DEVICE_UNAVAILABLE");
+  if (op === "permit" || op.startsWith("mls")) {
+    if (!invocation) throw Error("ROOM_ACCESS_DENIED");
+    return verifiedDeviceOperation<T>(account, op, generation, args, transfer, invocation);
+  }
+  return sendToDevice<T>(account, op, generation, args, transfer, invocation);
+}
+
+async function verifiedDeviceOperation<T>(
+  account: Account,
+  op: string,
+  generation: string | undefined,
+  args: unknown,
+  transfer: Transferable[],
+  business: object,
+): Promise<T> {
+  const { browserBackend, browserRequest } = await import("./browser/connection");
+  assertAccount(account);
+  if (!browserBackend()) return sendToDevice<T>(account, op, generation, args, transfer, business);
+  // The device Worker constructs the request and compares its exact bytes.
+  // Only the hotel browser backend can authorize it with the active login.
+  const channel = new MessageChannel();
+  channel.port1.onmessage = async ({ data }) => {
+    channel.port1.onmessage = null;
+    try {
+      assertAccount(account);
+      const proof = await browserRequest(
+        "roomDeviceAuthorization",
+        data,
+        undefined,
+        account.context,
+      );
+      assertAccount(account);
+      channel.port1.postMessage(proof);
+    } catch {
+      channel.port1.postMessage(null);
+    }
+  };
+  try {
+    return await sendToDevice<T>(
+      account,
+      op,
+      generation,
+      args,
+      [...transfer, channel.port2],
+      business,
+      channel.port2,
+    );
+  } finally {
+    channel.port1.close();
+  }
+}
+
+function sendToDevice<T>(
+  account: Account,
+  op: string,
+  generation: string | undefined,
+  args: unknown,
+  transfer: Transferable[],
+  business?: object,
+  authorization?: MessagePort,
+) {
+  assertAccount(account);
   const entry = getWorkerEntry(account);
   const id = entry.nextId++;
   const timeoutMs = op.startsWith("password") ? PASSWORD_OP_TIMEOUT_MS : OP_TIMEOUT_MS;
@@ -217,14 +295,21 @@ export function operation<T>(account: Account, op: string, generation?: string, 
       reject,
     });
     try {
-      entry.worker.postMessage({
-        id,
-        instance: account.instance,
-        user: account.id,
-        op,
-        generation,
-        args,
-      });
+      entry.worker.postMessage(
+        {
+          id,
+          temporary: entry.temporary,
+          context: account.context,
+          instance: account.instance,
+          user: account.id,
+          op,
+          generation,
+          args,
+          ...(business ? { business } : {}),
+          ...(authorization ? { authorization } : {}),
+        },
+        transfer,
+      );
     } catch {
       entry.pending.delete(id);
       clearTimeout(timer);
@@ -234,19 +319,65 @@ export function operation<T>(account: Account, op: string, generation?: string, 
   });
 }
 export function status(account: Account) {
-  return operation<Current | null>(account, "status");
+  return operation<Current | null>(
+    account,
+    account.loginChoices?.retention?.retainDeviceKeys === true ? "status" : "create",
+  );
 }
 export function createIdentity(account: Account) {
   return operation<Current>(account, "create");
 }
-export function clearIdentity(account: Account, current: Current) {
-  return operation<void>(account, "clear", current.generation);
+export async function clearIdentity(
+  account: Account,
+  current: Current,
+  approve: () => Promise<void>,
+) {
+  assertAccount(account);
+  if (native) return operation<void>(account, "clear", current.generation);
+  await approve();
+  assertAccount(account);
+  const { browserBackend, browserRequest } = await import("./browser/connection");
+  assertAccount(account);
+  if (!browserBackend()) return operation<void>(account, "clear", current.generation);
+  // A single-use port passes a signed request, never a claimed success. The
+  // device worker still obtains the approval directly from the hotel.
+  const channel = new MessageChannel();
+  channel.port1.onmessage = async ({ data }) => {
+    channel.port1.onmessage = null;
+    try {
+      assertAccount(account);
+      if (
+        data.target?.deviceId !== current.device.deviceId ||
+        data.target?.userId !== account.id ||
+        data.target?.instanceId !== account.instance ||
+        (await fingerprint(data.target)) !== (await fingerprint(current.device))
+      ) {
+        throw Error("DEVICE_CHANGED");
+      }
+      const authorization = await browserRequest<{ body: string; headers: Record<string, string> }>(
+        "clearDeviceAuthorization",
+        { target: data.target, nonce: data.nonce },
+      );
+      assertAccount(account);
+      channel.port1.postMessage(authorization);
+    } catch {
+      channel.port1.postMessage(null);
+    }
+  };
+  try {
+    await operation<void>(account, "clear", current.generation, { port: channel.port2 }, [
+      channel.port2,
+    ]);
+  } finally {
+    channel.port1.close();
+  }
 }
 export async function changeTrust(
   account: Account,
   current: Current,
   action: Action,
   target: Identity,
+  approve: (nonce: string) => Promise<void>,
 ) {
   assertAccount(account);
   const challenge = await rpc<{ nonce: string }>("beginDevice", {
@@ -254,6 +385,9 @@ export async function changeTrust(
     action,
     target,
   });
+  assertAccount(account);
+  await approve(challenge.nonce);
+  assertAccount(account);
   const signature = await operation<string>(account, "attest", current.generation, {
     action,
     target,

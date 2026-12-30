@@ -1,7 +1,0 @@
-{
-  "operations": [
-    "net.request",
-    "net.read",
-    "net.close"
-  ]
-}

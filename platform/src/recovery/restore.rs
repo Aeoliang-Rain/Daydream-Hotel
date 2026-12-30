@@ -135,7 +135,11 @@ async fn impacts(
                 conflict.resource = meta["resource"].as_str().map(str::to_owned);
                 conflict.records.insert(n);
                 conflict.owners.insert(owner);
-                conflict.later += r.get::<_, i64>(10);
+                // Intermediate revisions can be compacted without changing
+                // the latest hash. Bind the displayed count to this review.
+                let later: i64 = r.get(10);
+                h.update(later.to_be_bytes());
+                conflict.later += later;
                 if let Some(people) = meta["participantIds"].as_array() {
                     for p in people {
                         conflict
@@ -350,7 +354,7 @@ pub(crate) async fn run(
 ) -> Res<Value> {
     let scope = admit(t, actor, operator, v, cmd == "restore").await?;
     if cmd == "restore" {
-        t.batch_execute("LOCK TABLE encrypted_recipient,encrypted_edition,encrypted_release,managed_item,secure_room,secure_member,secure_message,secure_media,device_identity IN SHARE MODE").await?;
+        t.batch_execute("LOCK TABLE encrypted_recipient,encrypted_edition,encrypted_release,managed_item,managed_contract,managed_file_permission,app_member,grants_v2,legal_restriction,secure_room,secure_member,secure_room_device,secure_message,secure_media,mls_group,mls_group_member,mls_delivery,device_identity IN SHARE MODE").await?;
     }
     let (cutoff, _) = seals::inspect(t, volume, scope.point, scope.user, scope.app).await?;
     project(t, scope, cutoff, cmd, v).await
@@ -371,6 +375,28 @@ async fn project(
         app,
         delegation,
     } = scope;
+    if !operator {
+        let dream = app.ok_or(DENIED)?;
+        // Guessed IDs cannot turn an unrelated empty snapshot into an
+        // authorized destructive rollback. Recheck for a live record or
+        // the exact protected dream operation, including after task expiry.
+        t.query_opt(
+            "SELECT 1 WHERE EXISTS (
+                SELECT FROM recovery_guard g JOIN checkpoint c ON c.id=g.point
+                WHERE g.point=$1 AND g.dream=$2 AND c.locked
+            ) OR EXISTS (
+                SELECT FROM journal j WHERE j.dream_id=$2 AND j.change_id<=$3
+                  AND j.digest IS NOT NULL AND NOT EXISTS (
+                    SELECT FROM journal n WHERE n.traveler_id=j.traveler_id
+                    AND n.dream_id=j.dream_id AND n.k=j.k
+                    AND n.change_id>j.change_id AND n.change_id<=$3
+                  )
+            )",
+            &[&point, &dream, &cutoff],
+        )
+        .await?
+        .ok_or(DENIED)?;
+    }
     let profiles = if app.is_none() {
         preferences(t, point, user, cmd == "restore").await?
     } else {
@@ -457,8 +483,8 @@ async fn project(
     if count > 0 {
         let id = history::capture(t, false).await?.ok_or(REVIEW)?;
         t.execute(
-            "INSERT INTO recovery_guard(point,actor,source) VALUES($1,$2,$3)",
-            &[&id, &actor, &point],
+            "INSERT INTO recovery_guard(point,actor,source,dream,kind) VALUES($1,$2,$3,$4,'restore')",
+            &[&id, &actor, &point, &app],
         )
         .await?;
         guard = Some(id);
@@ -485,6 +511,28 @@ async fn project(
                 return Err(REVIEW);
             }
         }
+        // A restored data generation must never reuse an in-flight grant,
+        // subscription or active wrapping key. Trust, refusals and the
+        // immutable revocation history do not travel back with the data.
+        t.execute(
+            "DELETE FROM cloud_run WHERE ($1::uuid IS NULL OR actor=$1)
+               AND ($2::uuid IS NULL OR dream=$2)",
+            &[&user, &app],
+        )
+        .await?;
+        t.execute(
+            "DELETE FROM managed_subscription WHERE ($1::uuid IS NULL OR actor=$1)
+               AND ($2::uuid IS NULL OR dream=$2)",
+            &[&user, &app],
+        )
+        .await?;
+        t.execute(
+            "UPDATE sync_object_key k SET revoked_at=clock_timestamp()
+             FROM cloud_object o WHERE o.object_id=k.object_id AND k.revoked_at IS NULL
+               AND ($1::uuid IS NULL OR k.actor=$1) AND ($2::uuid IS NULL OR o.dream=$2)",
+            &[&user, &app],
+        )
+        .await?;
         t.execute("UPDATE hotel_instance SET epoch=epoch+1", &[])
             .await?;
     }

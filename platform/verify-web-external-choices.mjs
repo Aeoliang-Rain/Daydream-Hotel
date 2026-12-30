@@ -7,6 +7,7 @@
 //    `/private/grant` and `/client/login`.
 // 4. Startup configuration diagnostics and explicit 503 error codes when `HOTEL_VISIT_KEY` lacks
 //    `PRIVACY_HOTEL_ENTRY`/`HOTEL_ENTRY` or `NATIVE_IDENTITY_TRANSPORT=tunnel` lacks identity TLS.
+import { confirmWeb, reviewLocal } from "./checks/web-confirm.mjs";
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import {
@@ -23,7 +24,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import pg from "../apps/api/node_modules/pg/esm/index.mjs";
+import pg from "pg";
 import { testPort } from "./transfer/test-port.mjs";
 import { agreement, readyAccounts, verifyLegal } from "./verify-legal.mjs";
 import { sourceFixture } from "./checks/verify-source.mjs";
@@ -326,6 +327,7 @@ async function run() {
       FILE_RESERVE_PERCENT: "0",
       PUBLIC_GIT_ORIGIN: registry.origin,
       DATABASE_URL: dbWithSchema.href,
+      HOTEL_INITIAL_LOGIN_MODES: "external,internal",
       HOTEL_VISIT_KEY: visitKey.toString("base64url"),
       HOTEL_DATA_KEY: dataKey.toString("base64url"),
       HOTEL_SYNC_KEY: syncKey.toString("base64url"),
@@ -350,6 +352,7 @@ async function run() {
     travelerPort,
     {
       ENABLE_WEB: "1",
+      WEB_CAPABILITIES: "dreams,localCompute,localState,records,functions,mediaPlayback,notifications,network,backgroundRun,privacy,devices,studio,admin,files,fileUpload,delegation,clipboard,location,camera,microphone",
       WEB_ROOT: webTraveler,
       PUBLIC_ORIGIN: travelerOrigin,
       HOTEL_ENTRY: hotelBase,
@@ -467,7 +470,8 @@ async function run() {
     headers: { cookie: pendingCookie },
   });
   assert.equal(cbRes.status, 303, cbRes.text);
-  const sessionCookie = cookiePair(cbRes.headers["set-cookie"], "__Host-ddh-traveler-session=");
+  const localEndpoint = "http://127.0.0.1:" + travelerPort;
+  const sessionCookie = await confirmWeb(localEndpoint, cbRes, { permit: ["notifications"] });
   assert(sessionCookie, "missing traveler session cookie");
 
   // /client/info MUST reflect per-request auth without leaking across info_cache!
@@ -552,6 +556,23 @@ async function run() {
   assert.equal(meAfterRevoke.loginChoices.cloudPrivacy, false);
   assert.deepEqual(meAfterRevoke.loginChoices.cloudAllowed, []);
 
+  // An independently reviewed local withdrawal changes this visit only.
+  const manageLocal = (status) => callRpc("manageLocalPermissions", { status }, me1.context);
+  assert.deepEqual(me1.loginChoices.localAllowed, ["notifications"]);
+  assert.equal((await manageLocal(false)).url, "./client/permissions");
+  assert.equal((await manageLocal(true)).state, "pending");
+  await reviewLocal(localEndpoint, sessionCookie, null);
+  assert.equal((await manageLocal(true)).state, "cancelled");
+  assert.deepEqual((await callRpc("me")).loginChoices.localAllowed, ["notifications"]);
+  await manageLocal(false);
+  await reviewLocal(localEndpoint, sessionCookie, ["notifications"]);
+  const changed = await manageLocal(true);
+  assert.equal(changed.state, "completed");
+  assert.deepEqual(changed.revoked, ["notifications"]);
+  const afterLocal = await callRpc("me");
+  assert.deepEqual(afterLocal.loginChoices.localAllowed, []);
+  assert.deepEqual(afterLocal.loginChoices.cloudAllowed, []);
+
   // Verify stashed multi-account state (`action: "add"`) sets authenticated=false, hasAccounts=true.
   const stashRes = await rawHttp({
     port: travelerPort,
@@ -587,6 +608,9 @@ async function run() {
   });
   assert.equal(statusOk.status, 200);
   assert.deepEqual(statusOk.json(), {
+    origin: identityOrigin,
+    product: "traveler",
+    webCallback: `${travelerOrigin}/client/callback`,
     tls: false,
     visitKeyConfigured: true,
     privacyEntryConfigured: true,
@@ -617,6 +641,9 @@ async function run() {
     headers: { "x-identity-key": identityKey },
   });
   assert.deepEqual(badStatus.json(), {
+    origin: badIdentityOrigin,
+    product: "traveler",
+    webCallback: null,
     tls: false,
     visitKeyConfigured: true,
     privacyEntryConfigured: false,
@@ -674,6 +701,9 @@ async function run() {
     badTraveler.stderr().includes("IDENTITY_PRIVACY_ENTRY_MISSING"),
     `expected IDENTITY_PRIVACY_ENTRY_MISSING warning, got: ${badTraveler.stderr()}`,
   );
+  const affected = await rawHttp({ port: badTravelerPort, path: "/client/info" });
+  assert.equal(affected.status, 200);
+  assert.deepEqual(affected.json().modes, ["external"]);
   const tunnelStartFail = await rawHttp({
     port: badTravelerPort,
     path: "/client/login?mode=internal",

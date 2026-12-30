@@ -13,7 +13,7 @@ import { captureScope } from "../../../platform/sdk/src/capture";
 import type { Account } from "../../../platform/sdk/src/client";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { type CaptureDriver, type Intent, recordingOptions } from "./CaptureBridge";
-import { native, rpc } from "./connection";
+import { rpc } from "./connection";
 import { useDialogFocusRestore } from "./dialogFocus";
 const names = { microphone: "麦克风", camera: "摄像头", screen: "屏幕共享" };
 type Prompt = { intent: Intent; answer: (ok: boolean) => void };
@@ -212,14 +212,27 @@ export function captureDriver(
       (device === "screen"
         ? typeof navigator.mediaDevices?.getDisplayMedia === "function"
         : typeof navigator.mediaDevices?.getUserMedia === "function"),
-    verify: async ({ device, background, processor }, signal) => {
+    release: async ({ device, background, processor }, auth) => {
+      await rpc("check", {
+        ...context,
+        ...auth,
+        validationOnly: true,
+        captureProbe: {
+          source,
+          ...captureScope(device, background),
+          ...(processor ? { processor: processor.layer } : {}),
+        },
+      });
+    },
+    verify: async ({ device, background, processor }, signal, auth) => {
       const out = await rpc<{
         epoch: number;
-        result?: { allowed?: boolean; automaticDevice?: boolean };
+        result?: { allowed?: boolean; automaticDevice?: boolean; revision?: string };
       }>(
         "check",
         {
           ...context,
+          ...auth,
           validationOnly: true,
           captureProbe: {
             source,
@@ -231,7 +244,8 @@ export function captureDriver(
       );
       return {
         allowed: out.epoch === context.epoch && out.result?.allowed === true,
-        automaticDevice: native && out.result?.automaticDevice === true,
+        automaticDevice: out.result?.automaticDevice === true,
+        revision: out.result?.revision ?? "",
       };
     },
     request,

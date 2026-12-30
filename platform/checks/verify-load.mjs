@@ -1,5 +1,6 @@
 // Explicitly invoked through verify.mjs only. Uses its isolated schema,
 // synthetic accounts, signed publication and loopback hotel. No real users.
+import { notebook } from "./program-fixture.mjs";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 import { statfsSync } from "node:fs";
@@ -30,39 +31,26 @@ export async function verifyLoad({ tier, db, rpc, root, data, pid }) {
     console.log(JSON.stringify({ time: new Date().toISOString(), tier, pid, ...fields }));
   const accounts = [];
   const payload = () => randomUUID().padEnd(size, ".");
-  const head = (actor) => ({
-    ...data,
-    key: "reading",
-    revision: actor.revision,
-    value: null,
-    request: randomUUID(),
-  });
+  const notes = notebook(rpc, data);
+  const key = "reading";
   const read = async (actor) => {
-    const { result } = await rpc("read", head(actor), "traveler", 200, actor.subject);
+    const result = await notes.read(key, 200, actor.subject);
     assert(result.revision === actor.revision && result.value === actor.value, "readback mismatch");
   };
   const write = async (actor) => {
     const value = payload();
-    const { result } = await rpc(
-      "write",
-      { ...head(actor), value },
-      "traveler",
-      200,
-      actor.subject,
+    const { changes: [result] } = await notes.set(
+      { key, request: randomUUID(), value, revision: actor.revision }, 200, actor.subject,
     );
-    assert(
-      Number.isSafeInteger(result.revision) && result.revision > actor.revision,
-      "missing revision",
-    );
+    assert(typeof result.revision === "string" && result.revision !== actor.revision, "missing revision");
     actor.value = value;
     actor.revision = result.revision;
   };
   for (let i = 0; i < total; i++) {
-    const subject = `load${i}`;
+    const subject = 'load' + i;
     await db.query("INSERT INTO traveler(subject,name) VALUES ($1,$1)", [subject]);
-    for (const cap of ["open", "read", "write"])
-      await rpc("grant", { dream: data.dream, cap }, "traveler", 200, subject);
-    const actor = { subject, value: null, revision: 0 };
+    await notes.admit(subject);
+    const actor = { subject, value: null };
     await rpc("open", data, "traveler", 200, subject);
     await write(actor);
     await read(actor);
@@ -138,10 +126,10 @@ export async function verifyLoad({ tier, db, rpc, root, data, pid }) {
         try {
           await (mutating ? write : read)(actor);
         } catch (e) {
-          if (e.code === "ERR_ASSERTION" && !/^(read|write) [1-5]\d\d /.test(e.message)) throw e;
+          if (e.code === "ERR_ASSERTION" && !/^records [1-5]\d\d /.test(e.message)) throw e;
           failures++;
           if (failures <= 5)
-            log({ error: e.name, status: e.message.match(/^(?:read|write) (\d{3}) /)?.[1] });
+            log({ error: e.name, status: e.message.match(/^records (\d{3}) /)?.[1] });
         } finally {
           (mutating ? writes : reads).record(
             Math.max(1, Math.round((performance.now() - before) * 1000)),

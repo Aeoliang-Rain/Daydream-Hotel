@@ -1,3 +1,5 @@
+import { identityTools } from "./catalog.js";
+import { callbackDestination, identityConnections } from "./connections.js";
 const byId = (id) => document.getElementById(id);
 const submit = byId("submit");
 const password = byId("password");
@@ -24,8 +26,9 @@ let busy = false;
 let passwordless = false;
 let view = "login";
 let visit;
-let selectedPreset = "personal";
-let scriptEnforced = false;
+// The signed preset seeds the local review. Editing cloud choices changes
+// the visible label only. Both login paths submit the exact selected list.
+let initialPreset = "personal";
 let submittedEmail = "";
 // The identity page knows the product, not whether the return surface is a native app.
 // Keep these descriptions in step with AccountRetention and effective_staged_retention.
@@ -35,7 +38,7 @@ const presetScope = {
   temporary: "「临时」只记住账号和设备密钥，不保留本机数据，不保持登录、自动登录或后台在线。",
   incognito:
     "「无痕」不记住账号，不保留本机数据和设备密钥，不保持登录、自动登录或后台在线。浏览器和系统仍可能保留访问记录。",
-  script: `「脚本」会${personalRetention}脚本或 AI 仍须获得相应操作授权。`,
+  script: `「脚本」会${personalRetention}默认勾选六项普通本机权限，可逐项取消。工具仍须另行授权。`,
   custom: "「自定义」沿用这台设备的账号、数据、密钥、登录及后台设置，请在本机确认时逐项核对。",
 };
 function syncCloudPermsUi() {
@@ -43,9 +46,15 @@ function syncCloudPermsUi() {
   const label = byId("cloudPermsLabel");
   const badge = byId("cloudPermsCount");
   const activeCount = selectedCloudAllowed().length;
-  const script = scriptEnforced && selectedPreset === "custom" ? "仍按脚本权限规则处理。" : "";
+  const labelPreset = activeCount ? "custom" : initialPreset;
+  for (const radio of document.querySelectorAll('input[name="loginPreset"]')) {
+    radio.checked = radio.value === labelPreset;
+  }
   byId("presetScope").textContent =
-    `网页版只确认本次云端权限，由当前浏览器会话管理登录。原生应用中，${presetScope[selectedPreset]}${script}已有设备设置可能限制保留范围。已选高风险云端权限 ${activeCount} 项。`;
+    (labelPreset !== initialPreset ? "已切换为自定义。账号保留方式和本地权限沿用原预设。" : "") +
+    presetScope[initialPreset] +
+    "登录后请在独立界面确认本地权限和保留方式。未勾选的项目仍可按需申请，需本人确认的操作会单独提示。" +
+    "已选高风险云端权限 " + activeCount + " 项。";
   if (card) card.classList.toggle("has-active", activeCount > 0);
   if (label) {
     label.textContent = activeCount > 0 ? "高风险云端权限" : "高风险云端权限（默认全部关闭）";
@@ -56,12 +65,8 @@ function syncCloudPermsUi() {
   }
 }
 function resetCloudChoices() {
-  selectedPreset = "personal";
-  scriptEnforced = false;
+  initialPreset = "personal";
   submittedEmail = "";
-  for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
-    r.checked = r.value === "personal";
-  }
   byId("cloudPrivacy").checked = false;
   for (const cb of document.querySelectorAll(".cloud-perm")) cb.checked = false;
   const card = byId("cloudPermsDisclosure");
@@ -79,14 +84,9 @@ function selectedCloudAllowed() {
 for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
   r.addEventListener("change", () => {
     if (!r.checked) return;
-    selectedPreset = r.value;
-    if (selectedPreset === "script") {
-      scriptEnforced = true;
-    } else if (selectedPreset !== "custom") {
-      scriptEnforced = false;
-    }
+    initialPreset = r.value;
     const card = byId("cloudPermsDisclosure");
-    if (selectedPreset === "custom") {
+    if (initialPreset === "custom") {
       if (card) card.open = true;
     } else {
       // High-risk cloud permissions are never pre-checked by any preset.
@@ -99,9 +99,6 @@ for (const r of document.querySelectorAll('input[name="loginPreset"]')) {
 }
 for (const cb of [byId("cloudPrivacy"), ...document.querySelectorAll(".cloud-perm")]) {
   cb.addEventListener("change", () => {
-    selectedPreset = "custom";
-    const customRadio = document.querySelector('input[name="loginPreset"][value="custom"]');
-    if (customRadio) customRadio.checked = true;
     const card = byId("cloudPermsDisclosure");
     if (card) card.open = true;
     syncCloudPermsUi();
@@ -120,13 +117,14 @@ function visitChoice() {
       ? `还包括经你另行授权的 AI「${visit.tool.name}」（自报名称）。请核对配对号 ${visit.tool.pair}。若不是你的工具，请取消登录。其他工具和设备不会继承。`
       : "未包含 AI 或其他设备。";
     byId("visitScope").textContent =
-      `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限默认关闭，修改后转为自定义。仅 Windows 和 Android 应用另有本机确认。保留范围以本机确认结果为准。取消本机确认或超时将撤销本次云端登录。${scope}`;
+      `${location.host} · 客户端自称「${client}」（无法核验是否被篡改，请仅在可信酒店客户端登录）。高风险权限默认关闭，修改后转为自定义。本地权限和账号保留方式须由你另行确认。取消或超时将撤销本次云端登录。${scope}`;
   }
 }
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) resetCloudChoices();
 });
 let registrationOpen = false;
+let entryReady = false;
 let signupFields = {};
 const signupEntries = [
   ["family_name", "family", "姓氏", "family-name"],
@@ -180,9 +178,9 @@ const actions = {
   register: ["注册旅者账号", "发送验证邮件", entryNotice],
   reset: ["找回密码", "发送重置邮件", "输入注册时使用的邮箱，按邮件指引重置密码。"],
   confirm: [
-    "验证邮箱",
+    "核对酒店邮件",
     "核对链接",
-    "从注册或找回密码的邮件中复制链接，粘贴到下方。请勿把链接分享给他人。",
+    "粘贴注册、更换邮箱、找回密码或陌生地点登录提醒中的完整链接。撤销会话需要另行确认，请勿分享链接。",
   ],
   password: ["设置密码", "保存密码", ""],
 };
@@ -206,20 +204,24 @@ async function proof() {
   if (!response.ok) throw Error();
   const input = await response.text();
   const challenge = input.startsWith('"') ? JSON.parse(input) : input;
-  return new Promise((resolve, reject) => {
-    worker = new Worker("/auth/v1/hotel/proof.js", { type: "module" });
-    const timer = setTimeout(() => reject(Error("timeout")), 45000);
-    worker.onerror = () => {
-      clearTimeout(timer);
-      reject(Error("proof"));
-    };
-    worker.onmessage = ({ data }) => {
-      clearTimeout(timer);
-      if (data) resolve(data);
-      else reject(Error("proof"));
-    };
-    worker.postMessage(challenge);
-  });
+  const current = new Worker("/auth/v1/hotel/proof.js", { type: "module" });
+  worker = current;
+  let timer;
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(Error("timeout")), 45000);
+      current.onerror = () => reject(Error("proof"));
+      current.onmessage = ({ data }) => {
+        if (data) resolve(data);
+        else reject(Error("proof"));
+      };
+      current.postMessage(challenge);
+    });
+  } finally {
+    clearTimeout(timer);
+    current.terminate();
+    if (worker === current) worker = undefined;
+  }
 }
 function cleanup() {
   activeCredential?.abort();
@@ -233,19 +235,6 @@ addEventListener("pagehide", cleanup, { once: true });
 addEventListener("pageshow", (e) => {
   if (e.persisted) location.reload();
 });
-async function provider(dest) {
-  if (busy) return;
-  lock(true);
-  clearSecrets();
-  try {
-    const result = await send("hotel/provider");
-    if (!result.ok) throw Error();
-    location.replace(dest);
-  } catch {
-    message("认证已中断，请返回客户端重新发起登录。");
-    lock(false);
-  }
-}
 function change(mode) {
   if (busy) return;
   forget();
@@ -265,6 +254,7 @@ function change(mode) {
   password.required = signingIn && !passwordless;
   byId("pass").hidden = !password.required;
   byId("passkeyLogin").hidden = !signingIn;
+  byId("useProvider").hidden = !entryReady || !signingIn || passwordless;
   byId("passkeyLogin").textContent = passwordless ? "改用密码" : "使用无密码账号";
   byId("join").hidden = !(signingIn && registrationOpen);
   byId("back").hidden = signingIn;
@@ -278,6 +268,7 @@ function change(mode) {
   byId("verify").hidden = confirm || setting || challenge;
   byId("verification").hidden = !confirm;
   byId("set").hidden = !setting;
+  byId("newKeyName").value = "";
   byId("new").required = setting;
   byId("again").required = setting;
   byId("link").required = confirm;
@@ -285,7 +276,6 @@ function change(mode) {
   byId("hint").textContent = actions[mode][2];
   byId("hint").hidden = signingIn && !accountMode;
   byId("manage").hidden = !signingIn;
-  byId("more").hidden = accountMode;
   if (signingIn && passwordless) {
     byId("hint").hidden = false;
     byId("hint").textContent = "输入无密码账号的邮箱，再用系统通行密钥验证。";
@@ -306,16 +296,26 @@ fetch("/auth/v1/hotel/registration", {
   redirect: "error",
   signal,
 })
-  .then((r) => r.json())
+  .then((r) => {
+    if (!r.ok) throw Error();
+    return r.json();
+  })
   .then((v) => {
     if (v.result === "account") return openAccount();
+    // A federated response can still lead back to the sign-in screen
+    // after a factor or terms prompt. Keep the original client visible.
     visit = v.visit;
+    if (v.result === "federation") return connections.resume(v);
+    if (!["open", "closed"].includes(v.result)) throw Error();
+    entryReady = true;
+    submit.disabled = false;
+    byId("useProvider").hidden = view !== "login" || passwordless || !!consent;
     visitChoice();
     registrationOpen = v.result === "open";
     signupFields = v.fields || {};
     byId("join").hidden = !(registrationOpen && view === "login" && !consent && !accountMode);
   })
-  .catch(() => {});
+  .catch(() => message("无法确认本次登录配置，请返回客户端重新发起。"));
 byId("verify").onclick = () => change("confirm");
 byId("passkeyLogin").onclick = () => {
   if (busy) return;
@@ -362,17 +362,12 @@ function back() {
   change("login");
 }
 function follow(out) {
-  const next = new URL(out.callback);
-  if (
-    next.origin === location.origin ||
-    next.searchParams.get("state") !== new URL(location.href).searchParams.get("state")
-  )
-    throw Error();
-  location.replace(next.href);
+  location.replace(callbackDestination(location.href, out));
 }
 function promptConsent(out) {
   change("login");
   consent = out.id;
+  byId("useProvider").hidden = true;
   byId("consent").hidden = false;
   byId("accept").required = true;
   byId("terms").textContent = [
@@ -380,7 +375,7 @@ function promptConsent(out) {
     out.intro,
     "允许客户端通过 OpenID 确认当前旅者身份。",
     admission ? "同时允许客户端后端核验邮箱与验证状态。" : "",
-    out.description,
+    ...(out.scopes || []).map((s) => [s.warning && "请留意", s.name, s.description].filter(Boolean).join(" · ")),
     out.terms,
   ]
     .filter(Boolean)
@@ -452,6 +447,67 @@ async function requestKey(options, remaining) {
     },
   };
 }
+async function requiredProfile() {
+  await openAccount();
+  accountMessage("身份服务要求补充资料。请在个人身份设置中更新，结束管理后重新登录。");
+}
+
+function showIdentityTerms(state) {
+  lock(false);
+  forget();
+  clearSecrets();
+  const panel = byId("identityTerms");
+  const actions = ["termsAccept", "termsLater", "termsCancel"];
+  byId("regular").hidden = true;
+  byId("welcome").textContent = "核对服务条款";
+  byId("hint").hidden = true;
+  panel.hidden = false;
+  byId("termsLater").hidden = !state.optional;
+  byId("termsVersion").textContent = "版本 " + state.version + (state.html ? " · 以下为条款原文，包含 HTML 标记。" : "");
+  byId("termsContent").textContent = state.content;
+  byId("termsTitle").focus();
+  byId("termsFeedback").textContent = "请先阅读，再选择是否继续本次登录。";
+  let alive = true;
+  function clear() {
+    panel.hidden = true;
+    byId("termsContent").replaceChildren();
+    byId("regular").hidden = false;
+    for (const name of actions) byId(name).onclick = null;
+  }
+  const timer = setTimeout(() => {
+    if (alive) {
+      alive = false;
+      clear();
+      factorMessage("条款确认已超时，请重新登录。");
+    }
+  }, state.remaining * 1000);
+  async function choose(accept) {
+    if (!alive) return;
+    alive = false;
+    clearTimeout(timer);
+    lock(true);
+    try {
+      const result = await send("hotel/terms", { id: state.id, accept });
+      const data = await result.json();
+      clear();
+      if (data.result === "cancelled") {
+        factorMessage("已取消本次登录。");
+        return;
+      }
+      if (data.result === "profileUpdate") return requiredProfile();
+      if (data.result === "account") return openAccount();
+      if (result.status !== 202 || data.result !== "return") throw Error();
+      follow(data);
+    } catch {
+      clear();
+      factorMessage("条款可能已更新，或确认已过期。请重新登录核对。");
+    }
+  }
+  byId("termsAccept").onclick = () => choose(true);
+  byId("termsLater").onclick = () => choose(false);
+  byId("termsCancel").onclick = () => choose(undefined);
+}
+
 async function begin(item) {
   if (busy) return;
   lock(true);
@@ -476,6 +532,8 @@ async function begin(item) {
     const assertion = await requestKey(data.options, data.remaining);
     const finish = await verify("finish", data.id, { assertion });
     const out = await finish.json();
+    if (out.result === "terms") return showIdentityTerms(out);
+    if (out.result === "profileUpdate") return requiredProfile();
     if (out.result === "account") return openAccount();
     if (finish.status === 202 && out.result === "return") {
       follow(out);
@@ -483,7 +541,7 @@ async function begin(item) {
     }
     throw Error();
   } catch {
-    factorMessage("验证已取消或未通过，请重新登录或使用其他验证方式。");
+    factorMessage("验证已取消或未通过，请重新登录或选择已设置的通行密钥。");
   }
 }
 byId("resend").onclick = async () => {
@@ -503,7 +561,6 @@ byId("resend").onclick = async () => {
 };
 
 byId("back").onclick = back;
-byId("more").onclick = () => provider(location.href);
 email.addEventListener("keydown", (e) => {
   if (view === "login" && !passwordless && !password.value && e.key === "Enter" && !e.isComposing) {
     e.preventDefault();
@@ -512,7 +569,7 @@ email.addEventListener("keydown", (e) => {
 });
 document.querySelector("form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (busy) return;
+  if (busy || !entryReady) return;
   if (view === "password" && byId("new").value !== byId("again").value) {
     message("两次密码不一致，请重新确认。");
     byId("again").value = "";
@@ -541,9 +598,8 @@ document.querySelector("form").addEventListener("submit", async (e) => {
           submittedEmail = data.email.toLowerCase();
           if (visit) {
             const allowed = selectedCloudAllowed();
-            data.preset = selectedPreset;
+            data.preset = initialPreset;
             data.cloudAllowed = allowed;
-            if (scriptEnforced || selectedPreset === "script") data.scriptEnforced = true;
             if (allowed.includes("cloudPrivacyRead")) data.cloudPrivacy = true;
           }
         }
@@ -579,6 +635,10 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     if (response.status === 202 && out.result === "return") {
       follow(out);
       leaving = true;
+    } else if (out.result === "terms") {
+      showIdentityTerms(out);
+    } else if (out.result === "profileUpdate") {
+      await requiredProfile();
     } else if (out.result === "account") {
       await openAccount();
     } else if (out.result === "consent") {
@@ -589,6 +649,9 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       choose(out.options);
     } else if (view === "code" || out.error === "FACTOR_EXPIRED") {
       factorMessage("验证未通过或已过期，请重新登录。");
+    } else if (out.result === "reviewMail") {
+      lock(false);
+      connections.mail(out);
     } else if (out.result === "verified") {
       lock(false);
       const p = out.policy;
@@ -602,8 +665,13 @@ document.querySelector("form").addEventListener("submit", async (e) => {
         if (p[key]) rules.push(`至少 ${p[key]} 个${name}`);
       }
       if (p.not_recently_used) rules.push(`不能与最近 ${p.not_recently_used} 次密码相同`);
+      byId("newPasskey").hidden = !out.canRegister;
       actions.password[2] = `${rules.join("，")}。`;
       change("password");
+    } else if (out.result === "emailVerified") {
+      lock(false);
+      change("login");
+      message("邮箱验证已完成，请使用新邮箱登录。", true);
     } else if (out.result === "changed") {
       lock(false);
       change("login");
@@ -612,9 +680,9 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     } else if (out.result === "invalid" || (view === "confirm" && response.status === 403)) {
       lock(false);
       change("confirm");
-      message("验证未完成，请确认是本酒店最新的邮件。若需额外验证，请选择其他验证方式。");
+      message("验证未完成，请确认是本酒店最新的邮件。请按提示使用通行密钥或重新申请邮件。");
     } else if (out.result === "policy") {
-      message("未能设置密码。请检查密码要求，若需额外验证，请选择其他验证方式。");
+      message("未能设置密码。请检查密码要求，请按提示使用通行密钥或重新申请邮件。");
     } else if (out.result === "letter") {
       message("若信息符合酒店要求，邮件将送到该邮箱。请检查收件箱和垃圾邮件。");
       status.className = "done";
@@ -622,16 +690,16 @@ document.querySelector("form").addEventListener("submit", async (e) => {
       registrationOpen = false;
       message("酒店暂未开放注册，请返回登录。");
     } else if (out.result === "requirements") {
-      message("请检查所填信息。如酒店有额外要求，请使用其他验证方式。");
-    } else if (out.result === "provider") {
-      message("请点“其他验证方式”，在身份服务中继续完成验证。");
+      message("请检查所填信息。如酒店要求额外资料，请联系管理员。");
+    } else if (out.result === "unsupported") {
+      message("酒店暂不支持此验证方式。请使用已绑定的通行密钥、邮箱验证或联系管理员。");
     } else if (out.result === "limited") {
       message("请求过于频繁，请稍后再试。");
     } else if (out.result === "rejected") {
       message(
         passwordless
           ? "无法使用无密码登录。请核对邮箱和验证方式。"
-          : "登录未成功，请检查邮箱和密码，或使用其他验证方式。",
+          : "登录未成功，请检查邮箱和密码，或选择已设置的通行密钥。",
       );
     } else {
       message("登录请求已失效，请回到客户端重试。");
@@ -644,7 +712,7 @@ document.querySelector("form").addEventListener("submit", async (e) => {
     message(
       err.message === "limited"
         ? "请求过于频繁，请稍后再试。"
-        : "暂时无法完成验证，请重新登录或使用其他验证方式。",
+        : "暂时无法完成验证，请重新登录或选择已设置的通行密钥。",
     );
   } finally {
     worker?.terminate();
@@ -667,7 +735,14 @@ const accountMessage = (text, good = false) => {
   status.textContent = text;
   status.className = good ? "done" : "";
 };
+let advanced;
 const accountView = (name) => {
+  if (name !== "tools") advanced?.clear();
+  if (name !== "deviceAuthorization") connections.clearDevice();
+  else {
+    byId("welcome").textContent = "账号与验证方式";
+    byId("hint").hidden = true;
+  }
   if (name === "directory" || name === "adminReview" || name === "overview") {
     byId("welcome").textContent = name === "overview" ? "账号与验证方式" : "身份管理";
     byId("hint").hidden = name !== "overview";
@@ -675,6 +750,8 @@ const accountView = (name) => {
   if (name !== "directory") resetDirectory();
   for (const section of [
     "directory",
+    "tools",
+    "deviceAuthorization",
     "adminReview",
     "editProfile",
     "overview",
@@ -689,6 +766,7 @@ const accountView = (name) => {
 };
 const finishAccount = () => {
   clearTimeout(timeout);
+  connections.clear();
   reader = undefined;
   edit = undefined;
   accountView("");
@@ -721,7 +799,9 @@ async function refreshAccount(notice = "") {
   if (data.result !== "profile") throw Error();
   reader = data;
   byId("identityAdmin").hidden = !data.operator;
+  byId("linkProvider").hidden = data.linked;
   byId("openAdmin").hidden = !data.verifiedFactor;
+  byId("openAdvanced").hidden = !data.operator || !data.verifiedFactor;
   byId("needFactor").hidden = data.verifiedFactor;
   edit = undefined;
   const who = [data.family, data.given].filter(Boolean).join("");
@@ -766,20 +846,24 @@ async function inAccount(work) {
   if (accountLocked) return;
   accountLocked = true;
   accountMessage("正在核验…", true);
-  for (const btn of byId("account").querySelectorAll("button,input")) btn.disabled = true;
+  const controls = Array.from(byId("account").querySelectorAll("button,input,textarea,select"))
+    .filter((node) => !node.disabled);
+  for (const element of controls) element.disabled = true;
   try {
     await work();
   } catch (e) {
     edit = undefined;
     accountView(reader ? "overview" : "");
     accountMessage(
-      e.message === "429"
-        ? "操作频繁，请稍后重试。"
+      e.message === "404"
+        ? "当前实例未提供此功能或指定记录不存在。"
+        : e.message === "429"
+          ? "操作频繁，请稍后重试。"
         : "未能确认操作。请刷新核对账号状态，必要时重新登录。",
     );
   } finally {
     accountLocked = false;
-    for (const btn of byId("account").querySelectorAll("button,input")) btn.disabled = false;
+    for (const element of controls) element.disabled = false;
   }
 }
 async function openAccount() {
@@ -915,6 +999,48 @@ async function enrollKey(options) {
     },
   };
 }
+async function recoveryPasskey(enroll) {
+  if (busy || view !== "password") return;
+  const name = byId("newKeyName").value.trim();
+  if (enroll && !name) {
+    message("请先填写通行密钥名称。");
+    return;
+  }
+  clearSecrets();
+  lock(true);
+  try {
+    const start = await send("hotel/recovery", enroll ? { action: "register", name } : { action: "verify" });
+    const state = await start.json();
+    if (!start.ok || state.result !== (enroll ? "registerKey" : "confirmKey")) throw Error();
+    if (enroll) {
+      state.options.authenticatorSelection = {
+        ...state.options.authenticatorSelection,
+        userVerification: "required",
+      };
+    }
+    message("请在系统窗口完成验证。", true);
+    const credential = enroll ? await enrollKey(state.options) : await requestKey(state.options, 90);
+    const finish = await send("hotel/recovery", { action: "finish", ticket: state.ticket, credential });
+    const answer = await finish.json();
+    if (!finish.ok) throw Error();
+    if (answer.result === "enrolled") {
+      lock(false);
+      change("login");
+      message("通行密钥已登记。请选择“使用无密码账号”完成登录。", true);
+    } else if (answer.result === "confirmed") {
+      message("已验证通行密钥。现在请输入新密码。", true);
+    } else throw Error();
+  } catch {
+    message(enroll
+      ? "未完成密钥注册。请核对新账号邮件和系统验证器。"
+      : "通行密钥验证未完成。请检查重置邮件和验证器后重试。");
+  } finally {
+    lock(false);
+  }
+}
+byId("registerPasskey").onclick = () => recoveryPasskey(true);
+byId("recoverPasskey").onclick = () => recoveryPasskey(false);
+
 async function nextStep(res) {
   if (res.result === "converted") {
     finishAccount();
@@ -1219,20 +1345,77 @@ byId("adminCommit").onclick = () =>
   });
 byId("directorySearch").oninput = directoryList;
 byId("openAdmin").onclick = () => inAccount(() => openDirectory("users"));
+advanced = identityTools({
+  host: byId("tools"),
+  view: accountView,
+  post: accountRequest,
+  send,
+  run: inAccount,
+  report: accountMessage,
+  close: finishAccount,
+});
+byId("openAdvanced").onclick = () => inAccount(() => advanced.open("admin"));
+byId("openPersonal").onclick = () => inAccount(() => advanced.open("user"));
+window.addEventListener("pagehide", () => advanced.clear());
 
 byId("refreshAccount").onclick = () => inAccount(() => refreshAccount());
 byId("endAccount").onclick = () =>
   inAccount(async () => {
-    await accountRequest({ action: "end" });
+    const answer = await accountRequest({ action: "end" });
     finishAccount();
+    if (answer.result === "closedLocally")
+      byId("hint").textContent = "本窗口已结束。身份服务暂未确认退出，请稍后核对身份会话。";
   });
-byId("manage").onclick = () => {
-  accountMode = !accountMode;
+function setManagement(value) {
+  accountMode = value;
   byId("manage").textContent = accountMode ? "返回旅者登录" : "账号与验证方式";
   actions.login = accountMode
     ? ["管理登录身份", "验证身份", "只管理账号，本次不会登录客户端。"]
     : ["欢迎回来，旅者", "登录", ""];
+}
+byId("manage").onclick = () => {
+  setManagement(!accountMode);
   change("login");
 };
 
-submit.disabled = false;
+const connections = identityConnections({
+  byId, send, proof, signal,
+  prepare() {
+    if (busy || accountLocked) return false;
+    clearSecrets();
+    forget();
+    return true;
+  },
+  selection() {
+    if (accountMode) return { manage: true };
+    return visit ? { preset: initialPreset, cloudAllowed: selectedCloudAllowed() } : {};
+  },
+  async complete(out, status, manage) {
+    if (out.result === "linked" || out.result === "account") {
+      await openAccount();
+      if (out.result === "linked" && reader) accountMessage("已核对并绑定外部身份。", true);
+      return;
+    }
+    if (status === 202 && out.result === "return") return follow(out);
+    if (out.result === "profileUpdate") return requiredProfile();
+    if (!["choices", "terms"].includes(out.result)) throw Error();
+    entryReady = true;
+    submit.disabled = false;
+    setManagement(manage);
+    byId("regular").hidden = false;
+    if (out.result === "terms") return showIdentityTerms(out);
+    choose(out.options);
+  },
+  mailDone(revoke) {
+    byId("regular").hidden = false;
+    change("login");
+    message(revoke
+      ? "已提交撤销请求。身份服务没有返回可核验的结果，请另行检查会话，修改密码并联系管理员。"
+      : "已取消撤销请求。");
+  },
+  refresh: refreshAccount,
+  run: inAccount,
+  account: accountRequest,
+  view: accountView,
+  report: accountMessage,
+});

@@ -1,11 +1,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import demo from "../../../platform/fixtures/programs/manual/dream.json";
 import { BuilderHint } from "./BuildPolicy";
 import { CreatorBuilds } from "./CreatorBuilds";
 import { CreatorRelease, type Job } from "./CreatorRelease";
 
 const { rpc, ask } = vi.hoisted(() => ({ rpc: vi.fn(), ask: vi.fn(async () => true) }));
-vi.mock("./connection", () => ({ rpc }));
+vi.mock("./connection", () => ({ rpc, windowsClient: false }));
 vi.mock("./Decision", () => ({ useDecision: () => ({ ask, dialog: null }) }));
 vi.mock("./CreatorIdentity", () => ({ CreatorIdentity: () => null }));
 vi.mock("./ForgePanel", () => ({ ForgePanel: () => null }));
@@ -39,7 +40,7 @@ const job: Job = {
 const release = {
   revision,
   digest: job.digest,
-  manifest: { format: "daydream.library/1", sdk: 4, version: job.version },
+  manifest: { ...demo, version: job.version },
 };
 const run = (fn: () => Promise<unknown>) => {
   void fn().catch(() => undefined);
@@ -127,6 +128,37 @@ it("tracks only the latest attempt when the queue reuses the row; polling stops 
   });
   expect(screen.getByText("已构建")).toBeTruthy();
   expect(screen.queryByText("INVALID_MODULE")).toBeNull();
+});
+
+it("compares the preview only with the expanded build and stops on a failed refresh", async () => {
+  let failed = false;
+  const next = { ...job, id: "other-build", digest: "c".repeat(64) };
+  rpc.mockImplementation(async (cmd) => {
+    if (cmd === "jobs") {
+      if (failed) throw Error("OFFLINE");
+      return [job, next];
+    }
+    return release;
+  });
+  render(
+    <CreatorBuilds
+      debug
+      project={project}
+      run={run}
+      refresh={async () => {}}
+      preview={(row) => <output>对照项 {row?.id ?? "无"}</output>}
+    />,
+  );
+  const cards = await screen.findAllByRole("button", { name: /1\.0\.0/ });
+  expect(screen.getByText("对照项 无")).toBeTruthy();
+  fireEvent.click(cards[0]!);
+  expect(screen.getByText("对照项 build123")).toBeTruthy();
+  fireEvent.click(cards[1]!);
+  expect(screen.getByText("对照项 other-build")).toBeTruthy();
+  failed = true;
+  fireEvent.click(screen.getByRole("button", { name: "刷新记录" }));
+  await screen.findByText(/记录更新失败/);
+  expect(screen.getByText("对照项 无")).toBeTruthy();
 });
 
 it("checks the exact dream package before confirmation and rechecks when the terms are published", async () => {

@@ -24,7 +24,7 @@ npx --no-install daydream verify MyDream
 
 | 工作内容 | 包入口 | 适用范围 |
 | --- | --- | --- |
-| 编写梦境前端 | `@daydream/sdk/guest` | 生成请求，交给宿主校验和执行。构建器只允许从 SDK 导入这个入口 |
+| 编写梦境前端 | `@daydream/sdk/guest` | 用 `intent` 提交业务意图，在 `receive` 中显示本地模块交付的结果。构建器只允许从 SDK 导入这个入口 |
 | 使用标准 SDK | `@daydream/sdk` | 受信环境中的运行接口、类型和版本常量 |
 | 在 React 中接入 | `@daydream/sdk/react` | 用宿主提供的桥为每个运行实例建立 Hook |
 | 开发客户端或造梦工具 | `@daydream/sdk/client`、`@daydream/sdk/developer` | 分别接入客户端会话和造梦者操作 |
@@ -35,6 +35,7 @@ npx --no-install daydream verify MyDream
 
 | 目标 | 操作说明 | 可对照的仓库示例 |
 | --- | --- | --- |
+| 业务请求和数据展示 | [本地模块与酒店的验证边界](business.md) | `points` 和 `relay` 的打卡、`keepsake` 的日记、`report` 的月报 |
 | 界面与成员 | [React 环境](react.md)、[梦境内身份与选人](members.md) | `manual` 的页面导航、`courier` 的成员交互 |
 | 本机计算和运行状态 | [设备计算](compute.md)、[后台计算与生命周期](background.md) | `compass`、`pulse`、`scan` |
 | 申请设备能力 | [剪贴板](clipboard.md)、[地理定位](location.md)、[媒体采集](capture.md) | `clipboard`、`location`、`capture` |
@@ -47,13 +48,14 @@ npx --no-install daydream verify MyDream
 
 ## 版本与仓库入口
 
-当前软件为 `0.3.1`，预览版为 `0.3.1-preview`。SDK 包版本 `0.5.1`、通信协议 `5` 与清单格式 `daydream.dream/1` 分别校验。默认还支持协议 4 的 `daydream.library/1` 数据书库。只更改书库的 `sdk` 数字无法迁移为可执行梦境。
+当前软件为 `0.3.1`，预览版为 `0.3.1-preview`。SDK 包版本 `0.5.1`、通信协议 `5` 与清单格式 `daydream.dream/1` 分别校验。上架前按清单校验通信协议、模块接口、资源权限与构建产物。
 
-上表各篇文档和 OpenAPI 描述随 npm 包提供。下列平台说明与示例位于 [源码仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)。切换到与 SDK 配套的提交，再按仓库根目录下的路径查找。
+上表各篇文档和 OpenAPI 描述随 npm 包提供。平台说明位于 [源码仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)。切换到与 SDK 配套的提交，再按仓库根目录下的路径查找。
 
 - `platform/README.md` 说明客户端预览、独立构建、签名与权限。`platform/versions.md` 和 `platform/release.json` 给出版本策略和支持范围。
-- `platform/examples/README.md` 列出 18 份协议 5 示例及 1 份协议 4 书库。另有 `platform/examples/scan/README.md` 源码练习，从仓库构建时先生成绑定。
-- `daydream-guest-0.5.1.zip` 提供独立项目 `manual`、`radio`、`notes`、`relay`、`scan`、`pulse`、`compass`。其中 `manual` 是纯前端，其余各带本地 Rust SDK。按包内 `README.md` 构建。
+- [造梦空间工具与候选复核](studio.md) 说明 OpenAPI、CLI、MCP 和官方 Agent Skill 的授权边界。
+- `daydream-templates-0.1.0.zip` 提供三个基础模板。完整教学项目由独立示例仓库提供，复建步骤见该仓的 `examples/README.md` 和 `examples/scan/README.md`。
+- `daydream-guest-0.5.1.zip` 提供 Rust SDK 的 `Cargo.toml`、库源码和许可。将它解压到独立示例仓根目录，检查 `sdk-rust/Cargo.toml` 后再编译 Rust 模块。正式应用独立管理源码与发布记录。
 
 ## 从仓库构建和测试 SDK
 
@@ -65,3 +67,40 @@ pnpm exec tsc -p platform/sdk
 node --test platform/sdk/test.mjs platform/sdk/program.test.mjs platform/sdk/agent.test.mjs
 npm pack ./platform/sdk --ignore-scripts
 ```
+
+## 按运行端声明窗口和必需能力
+
+把下面的对象用作清单的 `requirements`。这个示例在 Windows 桌面优先分栏，在 Android 手机上要求触摸全屏。桌面 Web 区分两种运行方式。`browser` 表示酒店本地后端与前端都在浏览器内，`remote` 表示浏览器连接服务器上受限的酒店本地后端。酒店自带站点和独立站点都需按实际运行方式匹配。
+
+```json
+{
+  "platforms": ["windows", "android", "web"],
+  "devices": ["desktop", "phone"],
+  "windows": ["fullscreen", "split", "window"],
+  "orientation": ["portrait", "landscape"],
+  "inputAny": ["pointer", "touch"],
+  "minWidth": 280,
+  "minHeight": 240,
+  "preferredWidth": 800,
+  "preferredHeight": 600,
+  "required": [],
+  "optional": [],
+  "memoryMiB": 8,
+  "offline": "online",
+  "onlyDeclaredHosts": true,
+  "windowRules": [
+    { "platform": "windows", "device": "desktop", "windows": ["split", "fullscreen", "window"], "preferred": "split" },
+    { "platform": "android", "device": "phone", "windows": ["fullscreen"], "inputAny": ["touch"] },
+    { "platform": "web", "device": "desktop", "backend": "browser", "windows": ["fullscreen", "split"] },
+    { "platform": "web", "device": "desktop", "backend": "remote", "windows": ["fullscreen"] }
+  ]
+}
+```
+
+`onlyDeclaredHosts` 为 `true` 时，未列出的组合不允许启动。省略该字段时，未匹配的组合沿用顶层要求。每个组合最多一条规则，总共最多 12 条。Web 优先使用匹配 `backend` 的规则，其次使用未指定 `backend` 的同平台、同设备规则。独立窗口仅限桌面，手机不支持分栏。
+
+规则内的 `required` 可以从顶层 `required` 和 `optional` 中选择当前端必须具备的能力。省略时沿用顶层要求。宿主在启动和更新重开前核对可用空间、输入、方向、能力和酒店策略。读取造梦者发布的公共内容有额外条件。将 `content.read` 列入顶层 `requirements.required`，仅在个别窗口将它从可选改为必需不会开放读取。由梦境本地模块发起 `content.request` 并选择交给前端的内容，详见[业务模块接入](business.md)。
+
+声明不授予权限。酒店本地后端仍需核验实际发起业务调用的梦境本地模块，敏感操作还需按规则取得旅者同意。
+
+兼容性 Web 无持久本地库和离线运行。仅使用普通临时账本的作品可以声明 `localState` 指向账本资源，同时设置 `temporaryState: true` 和 `offline: "online"`，且不能依赖其他本地对象。站点和旅者都需允许对应能力。退出或切换账号即结束临时会话，持久运行授权不会延长临时数据的保留期。

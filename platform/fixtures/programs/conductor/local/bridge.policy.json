@@ -1,0 +1,83 @@
+{
+  "routes": [
+    {
+      "intent": "assistant.find",
+      "operation": "dream.discover",
+      "input": {},
+      "display": [
+        "choices"
+      ]
+    },
+    {
+      "intent": "assistant.inspect",
+      "operation": "dream.invoke",
+      "input": {
+        "id": {
+          "$": "id"
+        },
+        "file": {
+          "$": "file"
+        },
+        "input": {}
+      },
+      "display": [
+        "value"
+      ]
+    },
+    {
+      "intent": "assistant.file",
+      "operation": "dream.file",
+      "input": {
+        "id": {
+          "$": "id"
+        }
+      },
+      "display": [
+        "handle"
+      ]
+    },
+    {
+      "intent": "assistant.report",
+      "operation": "dream.invoke",
+      "input": {
+        "id": {
+          "$": "id"
+        },
+        "input": {
+          "topic": "十二月"
+        }
+      },
+      "display": [
+        "value"
+      ]
+    },
+    {
+      "intent": "assistant.player",
+      "operation": "dream.invoke",
+      "input": {
+        "id": {
+          "$": "id"
+        },
+        "input": {}
+      },
+      "display": [
+        "value"
+      ]
+    },
+    {
+      "intent": "assistant.summary",
+      "operation": "dream.invoke",
+      "input": {
+        "id": {
+          "$": "id"
+        },
+        "input": {
+          "month": 12
+        }
+      },
+      "display": [
+        "value"
+      ]
+    }
+  ]
+}

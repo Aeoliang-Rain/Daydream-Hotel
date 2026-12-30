@@ -217,6 +217,8 @@ pub(crate) async fn configure(
 
 struct Context<'a> {
     user: Uuid,
+    login: Uuid,
+    run: Uuid,
     app: Uuid,
     epoch: i64,
     source: &'a str,
@@ -283,6 +285,8 @@ impl Context<'_> {
         let approval = digest(
             &serde_json::to_vec(&json!([
                 self.user,
+                self.login,
+                self.run,
                 self.app,
                 self.epoch,
                 self.digest,
@@ -304,6 +308,7 @@ impl Context<'_> {
 pub(crate) async fn flow(
     t: &Transaction<'_>,
     user: Uuid,
+    login: Uuid,
     app: Uuid,
     epoch: i64,
     m: &Value,
@@ -315,6 +320,8 @@ pub(crate) async fn flow(
     let s = service(m, field(v, "service")?)?;
     let ctx = Context {
         user,
+        login,
+        run: id(v, "networkRun")?,
         app,
         epoch,
         source: field(v, "source")?,
@@ -322,13 +329,27 @@ pub(crate) async fn flow(
         provider: field(v, "provider")?,
         service: &s,
     };
-    let route = ctx.route(t).await?;
+    if v["op"] != "status" {
+        // Re-read every endpoint revision after taking the same lock as
+        // configuration. A concurrent save cannot resurrect an old route.
+        t.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,20701))",
+            &[&app.to_string()],
+        )
+        .await?;
+    }
+    let mut route = ctx.route(t).await?;
     if v["op"] == "status" {
+        route["dreamName"] = json!(
+            t.query_one("SELECT title FROM dream WHERE id=$1", &[&app])
+                .await?
+                .get::<_, String>(0)
+        );
         return Ok(route);
     }
     leases::run(t, &ctx, v, route).await
 }
-pub(crate) async fn release(t: &Transaction<'_>, user: Uuid, v: &Value) -> Res<Value> {
+pub(crate) async fn release(t: &Transaction<'_>, user: Uuid, login: Uuid, v: &Value) -> Res<Value> {
     if v["all"] == true {
         t.execute(
             "DELETE FROM net_lease WHERE actor=$1 AND dream=$2",
@@ -337,8 +358,8 @@ pub(crate) async fn release(t: &Transaction<'_>, user: Uuid, v: &Value) -> Res<V
         .await?;
     } else {
         t.execute(
-            "DELETE FROM net_lease WHERE actor=$1 AND id=$2",
-            &[&user, &id(v, "lease")?],
+            "DELETE FROM net_lease WHERE actor=$1 AND id=$2 AND actor_login=$3",
+            &[&user, &id(v, "lease")?, &login],
         )
         .await?;
     }

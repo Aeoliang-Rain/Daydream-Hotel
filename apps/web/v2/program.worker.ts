@@ -61,6 +61,10 @@ function buildRunner(engine: QuickJSWASMModule, source: string) {
       if (!ALLOWED_METHODS.includes(method)) throw Error("UNKNOWN_METHOD");
       const data = JSON.stringify(args);
       if (data.length > 65536) throw Error("INPUT_LIMIT");
+      // Frontends can defer their first request to a user action. Only
+      // connect is optional. A declared hook must execute and return data.
+      if (method === "connect" && run("JSON.stringify(typeof Dream.connect)") === "undefined")
+        return {};
       return run(`JSON.stringify(Dream.${method}(...JSON.parse(${JSON.stringify(data)})))`);
     },
     dispose,

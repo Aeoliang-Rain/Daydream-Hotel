@@ -3,28 +3,118 @@ import { createHash, randomBytes, randomUUID as uuid } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { notebookRoutes } from "./business.mjs";
+import { currentProgram } from "./program-fixture.mjs";
 
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const jpegSource = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
   "base64",
 );
-export async function exerciseFiles({ rpc, data, root, instance, db, backend }) {
-  const { dream, version, sdk, digest, epoch } = data;
-  const running = { dream, version, sdk, digest, epoch };
-  const session = uuid();
-  const file = async (cmd, params = {}, status = 200, actor = "alice", login = session) => {
-    const out = await rpc(
-      cmd,
-      { ...running, ...params },
-      "traveler",
-      status,
-      actor,
-      undefined,
-      login,
-    );
-    return out.error ?? out.result;
+// The same signed application exercises managed records and an ordinary
+// cloud folder. The private hotel endpoint still checks the release, login,
+// resource, current epoch, grant and individual upload approval on every call.
+export function recoveryProgram(options = {}) {
+  const base = {
+    location: "cloud",
+    classification: "ordinary",
+    encrypted: false,
+    access: "owner",
   };
+  return currentProgram({
+    routes: [
+      ...notebookRoutes(),
+      {
+        intent: "archive.open",
+        operation: "records.request",
+        input: {
+          resource: "archive",
+          operation: { command: "fileRead", id: { $: "id" }, part: { $: "part" } },
+        },
+        display: "all",
+      },
+    ],
+    ...options,
+    resources: [
+      {
+        ...base,
+        id: "notebook",
+        label: "笔记",
+        kind: "database",
+        schema: {
+          version: 1,
+          kv: true,
+          tables: {
+            docs: {
+              permission: "members",
+              columns: { title: { type: "text", required: true } },
+            },
+          },
+        },
+      },
+      { ...base, id: "archive", label: "附件", kind: "folder" },
+    ],
+  });
+}
+
+export function folderSession(rpc, context, session = uuid()) {
+  const runs = new Map();
+  return async (
+    command,
+    params = {},
+    status = 200,
+    actor = "alice",
+    login = session,
+    signal = undefined,
+  ) => {
+    const { dream, version, sdk, digest, epoch, manifestVersion, protocolVersion, hostSdkVersion } =
+      context;
+    const resource = "archive";
+    const ctx = {
+      dream,
+      version,
+      sdk,
+      digest,
+      epoch,
+      manifestVersion,
+      protocolVersion,
+      hostSdkVersion,
+      issuingModule: "bridge",
+      resource,
+    };
+    const send = (cmd, data, expected) =>
+      rpc(cmd, data, "traveler", expected, actor, undefined, login, signal, {
+        ordinaryRestore: true,
+        interactive: false,
+        visitExpires: Math.floor(Date.now() / 1000) + 900,
+      });
+    const key = JSON.stringify([dream, digest, epoch, login, actor]);
+    if (!runs.has(key)) {
+      runs.set(key, send("startPrivacyRun", { ...ctx, source: "main" }, 200));
+    }
+    const { run, resourceBound } = await runs.get(key);
+    assert.equal(resourceBound, true);
+    assert.ok(run);
+    const out = await send(
+      "privacyRead",
+      {
+        ...ctx,
+        run,
+        request: uuid(),
+        operation: { command, ...params },
+      },
+      status,
+    );
+    if (status === 200) assert.equal(out.state, "approved");
+    return out.error ?? out.value;
+  };
+}
+
+export async function exerciseFiles({ rpc, data, root, instance, db, backend }) {
+  const { dream } = data;
+  const running = { ...data };
+  const session = uuid();
+  const file = folderSession(rpc, running, session);
   let request = uuid();
   const chunks = [randomBytes(524288), Buffer.from("last bytes")];
   const sample = {
@@ -36,7 +126,15 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   };
   await file("fileBegin", sample, 403);
   const consent = (item, login = session, status = 200) =>
-    rpc("consentUpload", { dream, ...item }, "traveler", status, "alice", undefined, login);
+    rpc(
+      "consentUpload",
+      { dream, folder: "archive", ...item },
+      "traveler",
+      status,
+      "alice",
+      undefined,
+      login,
+    );
   const nextLogin = uuid();
   await consent(sample);
   await consent(sample);
@@ -75,10 +173,15 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   assert.equal(await file("fileCommit", { id, request }, 409), "UPLOAD_EXPIRED");
   request = uuid();
   sample.request = request;
-  const billed = async () => Number((await db.query(
-    "SELECT coalesce(sum(bytes),0) AS bytes FROM billed_size WHERE dream_id=$1 AND traveler_id=(SELECT id FROM traveler WHERE subject='alice')",
-    [dream],
-  )).rows[0].bytes);
+  const billed = async () =>
+    Number(
+      (
+        await db.query(
+          "SELECT coalesce(sum(bytes),0) AS bytes FROM billed_size WHERE dream_id=$1 AND traveler_id=(SELECT id FROM traveler WHERE subject='alice')",
+          [dream],
+        )
+      ).rows[0].bytes,
+    );
   const baselineBytes = await billed();
   const replacement = await file("fileBegin", sample);
   assert.notEqual(replacement.id, id);
@@ -99,24 +202,52 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   assert.notEqual(twin.id, id);
   await file("filePart", { ...part(1), ...twin });
   const different = Buffer.alloc(chunks[1].length);
-  assert.equal(await file("filePart", {
-    ...part(1), ...twin, sha256: hash(different), data: different.toString("base64"),
-  }, 409), "IDEMPOTENCY_CONFLICT");
+  assert.equal(
+    await file(
+      "filePart",
+      {
+        ...part(1),
+        ...twin,
+        sha256: hash(different),
+        data: different.toString("base64"),
+      },
+      409,
+    ),
+    "IDEMPOTENCY_CONFLICT",
+  );
   const uploads = [{ id, request }, twin];
   const saved = await Promise.all(uploads.map((item) => file("filePart", { ...part(0), ...item })));
-  assert.deepEqual(saved.map((result) => result.received), [0, 0]);
+  assert.deepEqual(
+    saved.map((result) => result.received),
+    [0, 0],
+  );
   const commits = await Promise.all(uploads.map((item) => file("fileCommit", item)));
-  assert.deepEqual(commits, uploads.map(({ id }) => ({ id, committed: true })));
+  assert.deepEqual(
+    commits,
+    uploads.map(({ id }) => ({ id, committed: true })),
+  );
   assert.equal((await file("fileCommit", { id, request })).committed, true);
   const refs = await db.query(
     "SELECT part, count(*)::int AS refs, count(DISTINCT object_key)::int AS objects " +
       "FROM attachment_chunk WHERE file_id=ANY($1::uuid[]) GROUP BY part ORDER BY part",
     [[id, twin.id]],
   );
-  assert.deepEqual(refs.rows, [0, 1].map((part) => ({ part, refs: 2, objects: 1 })));
+  assert.deepEqual(
+    refs.rows,
+    [0, 1].map((part) => ({ part, refs: 2, objects: 1 })),
+  );
   assert.equal(await billed(), baselineBytes + 2 * sample.bytes);
   await file("fileRead", { id, part: 0 }, 404, "bob");
-  await file("read", { key: `@file/${id}` }, 400);
+  await rpc(
+    "records",
+    {
+      ...running,
+      resource: "notebook",
+      operation: { kind: "kvGet", key: `@file/${id}` },
+    },
+    "traveler",
+    400,
+  );
   const duplicate = async (v, pieces) => {
     const { id } = await file("fileBegin", v);
     for (const [part, bytes] of pieces.entries())
@@ -148,7 +279,10 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
       assert.equal(hash(Buffer.from(part.data, "base64")), hash(chunks[n]));
     }
   }
-  console.log("PASS concurrent identical uploads, two references, one object per part and exact billing", backend);
+  console.log(
+    "PASS concurrent identical uploads, two references, one object per part and exact billing",
+    backend,
+  );
   const small = await file("fileRead", { id: pic, variant: "thumbnail" });
   assert.equal(small.kind, "image/jpeg");
   assert.equal((await file("fileRead", { id: pic, variant: "preview" })).kind, "image/jpeg");
@@ -163,10 +297,11 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   const summary = await rpc("fileStorage", { dream, traveler: who, includeTables: false }, "admin");
   assert.equal(summary.tables, null);
   assert.equal(summary.logical, report.logical);
-  assert.ok(Number.isSafeInteger(report.metrics.bytes) && report.metrics.bytes >= 0);
+  assert.equal(report.metrics.bytes, report.metrics.trend[0]?.database ?? null);
+  assert.equal(report.metrics.databaseHour, report.metrics.trend[0]?.at ?? null);
   const interactive = await rpc(
     "fileStorage",
-    { dream, traveler: who, includeTables: false, allowPendingDatabaseSize: true },
+    { dream, traveler: who, includeTables: false },
     "admin",
   );
   const latest = interactive.metrics.trend[0];
@@ -222,6 +357,26 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
   const first = await inspect();
   assert(first.protected.some((x) => x.file === pic && x.point === point && x.locked));
   assert.equal(first.estimated, 127);
+  assert.equal(first.staged, 0);
+  assert.equal(first.candidates.length, first.objects + first.shared);
+  assert.equal(
+    first.candidates.reduce((sum, x) => sum + x.estimated, 0),
+    first.estimated,
+  );
+  assert.equal(first.candidates.flatMap((x) => x.references).length, first.references);
+  assert(first.candidates.every((x) => x.traveler === who && x.dream === dream));
+  const held = first.candidates.find((x) => x.references.some((r) => r.file === cancelled.id));
+  assert.equal(held.estimated, 0);
+  assert(held.shared > 0);
+  assert(
+    first.candidates.some(
+      (x) =>
+        x.estimated === other.length &&
+        x.references.some((r) => r.file === orphan.id && r.reason === "unreferenced"),
+    ),
+  );
+  assert(!JSON.stringify(first.candidates).includes(sample.name));
+  assert(!first.candidates.some((x) => x.references.some((r) => r.file === pic)));
   assert.equal(first.shared, 1);
   assert.equal(first.expired, 2); // cancelled by revocation, then by explicit abort
   await db.query("UPDATE attachment SET expires=now()-interval '1 minute' WHERE id=$1", [
@@ -313,6 +468,33 @@ export async function exerciseFiles({ rpc, data, root, instance, db, backend }) 
     backup.checksum,
   ]);
   assert((await verify()).valid);
+  // A document without a profile boundary is incomplete even if both
+  // copies have matching checksums. An independent current point must work.
+  const incomplete = {
+    id: point,
+    boundary: backup.document.boundary,
+    slot: backup.document.slot,
+    captured: backup.document.captured,
+    locked: backup.document.locked,
+    root: backup.document.root,
+  };
+  for (const table of ["checkpoint_seal", "checkpoint_mirror"]) {
+    await db.query(`UPDATE ${table} SET document=$2,checksum=$3 WHERE point=$1`, [
+      point,
+      incomplete,
+      hash(JSON.stringify(incomplete)),
+    ]);
+  }
+  assert.equal((await verify()).problem, "POINT_CORRUPT");
+  await rpc("inspect", { scope: "hotel", point }, "admin", 503);
+  assert.equal((await verify(alternate)).valid, true);
+  await db.query("UPDATE checkpoint_mirror SET document=$2,checksum=$3 WHERE point=$1", [
+    point,
+    backup.document,
+    backup.checksum,
+  ]);
+  assert.equal((await verify()).repairs, 1);
+  assert.equal((await verify()).valid, true);
   const fileBlob = (
     await db.query("SELECT digest FROM journal WHERE k=$1 AND digest IS NOT NULL LIMIT 1", [
       `@file/${id}`,
@@ -387,19 +569,22 @@ export async function verifyHealthyPoint(call, point) {
   async function request(command, data, deadline) {
     const start = performance.now();
     const end = Math.min(deadline, start + 12_000);
-    assert(start < end, command + " exceeded verification budget");
+    assert(start < end, `${command} exceeded verification budget`);
     const controller = new AbortController();
     let timer;
     const expired = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error(command + " timed out"));
-      }, Math.ceil(end - start));
+      timer = setTimeout(
+        () => {
+          controller.abort();
+          reject(new Error(`${command} timed out`));
+        },
+        Math.ceil(end - start),
+      );
     });
     try {
       const result = await Promise.race([call(command, data, controller.signal), expired]);
-      assert(performance.now() <= end, command + " exceeded verification budget");
-      assert(result && !Object.hasOwn(result, "error"), command + " returned an error");
+      assert(performance.now() <= end, `${command} exceeded verification budget`);
+      assert(result && !Object.hasOwn(result, "error"), `${command} returned an error`);
       return result;
     } finally {
       clearTimeout(timer);
@@ -434,6 +619,7 @@ export async function verifyHealthyPoint(call, point) {
 }
 
 export function verifyRecoveryPoint(rpc, point) {
-  const call = (cmd, data, signal) => rpc(cmd, data, "admin", 200, undefined, undefined, undefined, signal);
+  const call = (cmd, data, signal) =>
+    rpc(cmd, data, "admin", 200, undefined, undefined, undefined, signal);
   return verifyHealthyPoint(call, point);
 }

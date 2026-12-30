@@ -16,14 +16,17 @@ export async function verifyDelegation(args) {
     return ctx;
   }
   const start = await load("conductor", ["localCompute"]);
-  const report = await load("report", ["localCompute"]);
+  const report = await load("report", ["localCompute","localState"]);
   const journal = await load("tandem", ["localCompute", "read", "write"]);
   const records = cloudRecords(call, journal, "itinerary");
-  const table = "routes";
+  const table = "memos";
+  const route = (await records.commit([
+    { kind: "create", table: "routes", values: { title: "目的地", steps: 2 } },
+  ])).changes[0];
   const note = randomUUID();
   const { id } = (
     await records.commit([
-      { kind: "create", table, values: { title: "目的地", steps: 2, memo: note } },
+      { kind: "create", table, values: { routeId: route.id, memo: note } },
     ])
   ).changes[0];
   const before = await records.get(table, id);
@@ -41,6 +44,9 @@ export async function verifyDelegation(args) {
   const accepted = await check(probe);
   assert.equal(accepted.result.spec.kind, "route");
   assert.equal((await check({ ...probe, name: "report.inspect" })).result.spec.kind, "invoke");
+  const month=(await check({...probe,name:"report.month"})).result.spec;
+  assert.equal(month.kind,"invoke");
+  assert.deepEqual(month.output,{count:"integer",total:"integer"});
   const denied = async (response, code) => {
     const result = await response;
     assert.deepEqual(result, { error: code });

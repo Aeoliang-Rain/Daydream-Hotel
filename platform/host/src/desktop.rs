@@ -487,11 +487,7 @@ impl Coordinator {
         if let Some(t) = target {
             self.show(Event::Shortcut(t)).await?
         } else {
-            let primary = rows(&book)
-                .iter()
-                .find(|p| p["default"] == true)
-                .and_then(|p| p["id"].as_str())
-                .map(str::to_owned);
+            let primary = initial_profile(&book);
             let mut w = Window::new(&self.dir, &self.product, primary, false).await?;
             w.show(&self.edge, "restore", None).await?;
             self.windows.push(w);
@@ -547,10 +543,9 @@ impl Coordinator {
         let title = self.title.clone();
         tokio::spawn(async move {
             let pref = profiles::desktop_list(&product).await.unwrap_or_default();
-            let should_quit = match pref["exit"].as_str() {
-                Some("stay") => false,
-                Some("quit") => true,
-                _ => {
+            let should_quit = match remembered_exit(&pref) {
+                Some(quit) => quit,
+                None => {
                     let (stay, remember) = tokio::task::spawn_blocking(move || tray::ask(&title))
                         .await
                         .unwrap_or((false, false));
@@ -608,6 +603,24 @@ fn rows(book: &Value) -> &[Value] {
         .map(Vec::as_slice)
         .unwrap_or_default()
 }
+// The profile book resolves first-use order and explicit changes to the default.
+// A window must not infer it from list order, an existing session or a manager.
+fn initial_profile(book: &Value) -> Option<String> {
+    rows(book)
+        .iter()
+        .find(|p| p["default"] == true)
+        .and_then(|p| p["id"].as_str())
+        .map(str::to_owned)
+}
+
+fn remembered_exit(book: &Value) -> Option<bool> {
+    match book["exit"].as_str() {
+        Some("stay") => Some(false),
+        Some("quit") => Some(true),
+        _ => None,
+    }
+}
+
 fn shortcut_account(book: &Value, target: &str) -> Option<String> {
     if !shortcut::valid_target(target) {
         return None;

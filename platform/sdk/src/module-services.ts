@@ -79,9 +79,12 @@ function supported(p: Program, moduleId: string, rule: ModuleService) {
     case "secure.messages.read":
     case "secure.messages.list":
     case "secure.history.status":
+    case "secure.history.requestRecovery":
       return !scope && secureFlags?.includes("read");
     case "secure.messages.send":
+    case "secure.messages.pending":
     case "secure.messages.retry":
+    case "secure.messages.discard":
     case "secure.messages.retract":
       return !scope && secureFlags?.includes("send");
     case "secure.members.self":

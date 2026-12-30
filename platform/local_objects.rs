@@ -2,7 +2,7 @@
 //! a filesystem path, a profile, a permission scope or an executable module.
 use super::*;
 
-pub(super) fn available(m: &Value) -> bool {
+pub(crate) fn available(m: &Value) -> bool {
     m["resources"].as_array().is_some_and(|items| {
         items.iter().any(|r| {
             r["location"] == "local"
@@ -15,6 +15,7 @@ pub(super) fn available(m: &Value) -> bool {
 impl Running {
     fn declared_object(&self, v: &Value) -> Result<&Value> {
         self.identity(v)?;
+        self.object_actor(v)?;
         let id = text(v, "resource")?;
         if self.selected.is_empty()
             || v["channel"] != self.channel
@@ -60,6 +61,10 @@ impl Running {
             "app":rule,"policy":self.vault_policy,"request":canonical_uuid(v,"request")?.to_string()}),
         ))
     }
+    fn disclosure_key(&self,v:&Value)->Result<String>{
+        let (module,hash)=self.object_actor(v)?;
+        Ok(json!([module,hash,text(v,"resource")?]).to_string())
+    }
     pub(super) fn disclosure_for_object(&self, v: &Value) -> Result<Option<Value>> {
         let resource = self.declared_object(v)?;
         let op = &v["operation"];
@@ -73,15 +78,16 @@ impl Running {
         let request = canonical_uuid(v, "request")?;
         if resource["classification"] != "private"
             || !matches!(op["kind"].as_str(), Some("get" | "preview"))
-            || self.choices.contains(text(resource, "id")?)
+            || self.choices.contains(&self.disclosure_key(v)?)
         {
             return Ok(None);
         }
         let ui = &self.package["layers"][&self.selected];
+        let (local,local_digest) = self.object_actor(v)?;
         Ok(Some(json!({
-            "resource":resource,"dream":v["dream"],"epoch":self.epoch,
+            "resource":resource,"dream":v["dream"],"epoch":self.epoch,"digest":self.hash,
             "frontend":self.selected,"interfaceLabel":ui["label"],"frontendDigest":ui["sha256"],
-            "local":"酒店内置存储服务","localDigest":"daydream-owner-objects/1",
+            "local":local,"localDigest":local_digest,
             "channel":self.channel,"session":self.session,"request":request.to_string(),"object":object.to_string()
         })))
     }
@@ -103,7 +109,7 @@ impl Running {
                 return Err(DENIED);
             }
             if running {
-                self.choices.insert(text(v, "resource")?.to_owned());
+                self.choices.insert(self.disclosure_key(v)?);
             }
         }
         let now = Instant::now();
@@ -325,12 +331,23 @@ mod tests {
             Ok(())
         }
     }
+    async fn request(runs:&Sessions,v:&mut Value) {
+        let mut intent=v.clone();
+        intent["method"]=json!("dispatch");
+        intent["request"]=json!(key());
+        let prefix=if v["operation"]["kind"]=="get" {"open"} else {"store"};
+        let item=v["resource"].as_str().unwrap();
+        intent["intent"]=json!({"name":format!("{prefix}.{item}"),"version":1,
+            "input":{"text":v["operation"]["value"],"parent":v["operation"]["parent"]}});
+        v["dreamCall"]=runs.call(intent).await.unwrap()["ticket"].clone();
+        runs.verify_business("local",v).unwrap();
+    }
     #[tokio::test]
     async fn vault_checks_authority_separately_from_privacy_and_binding() {
         let store = Arc::new(Memory::default());
         let runs = Sessions(Default::default(), Some(store.clone()), Default::default());
         let mut program: Value =
-            serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/keepsake/dream.json")).unwrap();
         let r = &mut program["resources"][0];
         r["kind"] = json!("database");
         r["encrypted"] = json!(true);
@@ -348,12 +365,13 @@ mod tests {
         v["method"] = json!("attach");
         v["frontend"] = json!("main");
         v["channel"] = runs.call(v.clone()).await.unwrap()["channel"].clone();
-        let object = key();
+        let object = "48120eef-b50a-429d-b8ff-23822b14fd3b";
         v["method"] = json!("resource");
         v["resource"] = id;
         v["request"] = json!(key());
-        v["operation"] = json!({"kind":"put","object":object,"value":"encrypted"});
+        v["operation"] = json!({"kind":"put","object":object,"parent":null,"value":"encrypted"});
         v["verified"] = json!(true);
+        request(&runs,&mut v).await;
         let check = runs.probe(&v).unwrap().unwrap();
         let proof = |scope, valid| vault_rules::Proof {
             scope,
@@ -382,6 +400,7 @@ mod tests {
             .unwrap();
         v["request"] = json!(key());
         v["operation"] = json!({"kind":"get","object":object});
+        request(&runs,&mut v).await;
         let permit = runs.disclosure(&v).unwrap().map(|scope| (scope, false));
         assert_eq!(
             runs.call_verified(v.clone(), permit.clone(), Some(proof(scope, true)))
@@ -400,11 +419,11 @@ mod tests {
         assert!(runs.vault_scope(&v).is_err());
     }
     #[tokio::test]
-    async fn consent_follows_object_and_frontend_even_without_custom_backend() {
+    async fn consent_follows_actual_issuing_module_object_and_frontend() {
         let store = Arc::new(Memory::default());
         let runs = Sessions(Default::default(), Some(store.clone()), Default::default());
         let program: Value =
-            serde_json::from_slice(include_bytes!("examples/keepsake/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/keepsake/dream.json")).unwrap();
         let mut reply = json!({"result":program,"epoch":1});
         let mut ctx = json!({"dream":key(),"digest":"verified","epoch":1,"hostSdkVersion":"0.5.1"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
@@ -418,16 +437,18 @@ mod tests {
         let mut v = ctx.clone();
         v["channel"] = first["channel"].clone();
         v["method"] = json!("resource");
-        let object = key();
+        let object = "48120eef-b50a-429d-b8ff-23822b14fd3b";
         for item in ["journal", "cycle", "letters", "cards"] {
             v["resource"] = json!(item);
             v["request"] = json!(key());
-            v["operation"] = json!({"kind":"put","object":object,"value":item});
+            v["operation"] = json!({"kind":"put","object":object,"parent":null,"value":item});
+            request(&runs,&mut v).await;
             let p = runs.probe(&v).unwrap().unwrap();
             assert!(p.get("operation").is_none() && p.get("resource").is_none());
             runs.call(v.clone()).await.unwrap();
             assert_eq!(runs.call(v.clone()).await.unwrap_err(), "REPLAY");
             v["request"] = json!(key());
+            request(&runs,&mut v).await;
             assert_eq!(
                 runs.call(v.clone()).await.unwrap_err(),
                 "LOCAL_WRITE_CONFLICT"
@@ -436,7 +457,15 @@ mod tests {
         assert_eq!(store.0.lock().unwrap().len(), 4);
         v["request"] = json!(key());
         v["operation"] = json!({"kind":"get","object":object});
+        request(&runs,&mut v).await;
         let scope = runs.disclosure(&v).unwrap().unwrap();
+        assert_eq!(scope["digest"], ctx["digest"]);
+        let mut substituted = scope.clone();
+        substituted["digest"] = json!("not-the-running-package");
+        assert_eq!(
+            runs.call_approved(v.clone(), Some((substituted, true))).await.unwrap_err(),
+            DENIED
+        );
         v["approved"] = json!(true);
         assert_eq!(
             runs.call(v.clone()).await.unwrap_err(),
@@ -457,10 +486,12 @@ mod tests {
             "cards"
         );
         v["request"] = json!(key());
+        request(&runs,&mut v).await;
         assert_eq!(runs.call(v.clone()).await.unwrap()["value"], "cards");
         for item in ["letters", "cycle", "journal"] {
             v["resource"] = json!(item);
             v["request"] = json!(key());
+            request(&runs,&mut v).await;
             assert_eq!(
                 runs.call(v.clone()).await.unwrap_err(),
                 "LOCAL_PRIVACY_REQUIRED"
@@ -472,6 +503,7 @@ mod tests {
             let next = runs.call(ctx.clone()).await.unwrap();
             assert_eq!(runs.call(v.clone()).await.unwrap_err(), DENIED);
             v["channel"] = next["channel"].clone();
+            request(&runs,&mut v).await;
             assert_eq!(
                 runs.call(v.clone()).await.unwrap_err(),
                 "LOCAL_PRIVACY_REQUIRED"

@@ -1,5 +1,5 @@
 use super::*;
-use crate::privacy::{APPROVAL, GUARD, PROMPT};
+use crate::privacy::{GUARD, PROMPT};
 
 // An internal native WebView has no access to the Edge/Android identity
 // profile. In tunnel mode PUBLIC_ORIGIN is the *outer* API ingress, not a
@@ -8,7 +8,7 @@ use crate::privacy::{APPROVAL, GUARD, PROMPT};
 // bound to this login (identity::matches_scope), then verified by the hotel.
 // Never infer a bound login from the client's privacy transport header.
 fn bound_native_login(enabled: bool, p: &Pending) -> bool {
-    enabled && p.gated && !p.web && p.method == "internal" && p.tunnel.is_some()
+    enabled && !p.web && p.method == "internal" && p.tunnel.is_some()
 }
 
 #[derive(Clone)]
@@ -31,7 +31,6 @@ impl Interactive {
             return Ok(None);
         };
         if !matches!(s.product, "traveler" | "studio" | "admin")
-            || pending.web && pending.method == "internal"
         {
             return Ok(None);
         }
@@ -47,7 +46,9 @@ impl Interactive {
         let operation = visit::operation(s.instance, s.product, &pending.nonce, code);
         let origin = web_url(&s.authorize)?.origin().ascii_serialization();
         if !origin.starts_with("https://")
-            || (origin == s.origin && !bound_native_login(s.tunnel, pending))
+            || (origin == s.origin && !bound_native_login(s.tunnel, pending)
+                && !(pending.web && pending.web_isolation.is_some()
+                    && s.web.isolated() && web::verify_isolation(h,pending.web_isolation.as_deref()).is_ok()))
         {
             return Ok(None);
         }
@@ -61,10 +62,7 @@ impl Interactive {
             r.headers_mut().insert(GUARD, header);
             Some(digest(raw.as_bytes()))
         };
-        let tunnel = pending.method == "internal"
-            && (s.tunnel
-                || h.get("x-hotel-privacy-transport")
-                    .is_some_and(|v| v == "tunnel"));
+        let tunnel = bound_native_login(s.tunnel, pending);
         let envelope = json!({"operation":operation,"proof":proof,"issued":issued,"expires":exp.min(issued+3600),"origin":origin,"web":pending.web,"client":pending.client,
             "transport":if tunnel{"tunnel"}else{"direct"},"mode":pending.method,"revision":pending.policy_revision});
         Ok(Some(Self {
@@ -81,22 +79,14 @@ impl Interactive {
     }
 }
 
-pub(super) async fn activate(
-    State(s): State<Shared>,
-    request: axum::extract::Request,
-) -> Res<Response> {
-    access(s, request, false).await
-}
 pub(super) async fn tunnel(
     State(s): State<Shared>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
 ) -> Res<Response> {
-    access(s, request, true).await
-}
-async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) -> Res<Response> {
+    s.require_native(NativeService::Identity)?;
     let denied = || Fault(403, "PRIVACY_LOGIN_REQUIRED");
     if !matches!(s.product, "traveler" | "studio" | "admin")
-        || tunnel && !channel_server::requested(&request)
+        || !channel_server::requested(&request)
     {
         return Err(denied());
     }
@@ -121,7 +111,7 @@ async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) ->
             .ok_or_else(denied)?;
         if !info.authenticated(h)
             || info.envelope["mode"] != "internal"
-            || info.envelope["transport"] != if tunnel { "tunnel" } else { "direct" }
+            || info.envelope["transport"] != "tunnel"
         {
             return Err(denied());
         }
@@ -131,73 +121,48 @@ async fn access(s: Shared, mut request: axum::extract::Request, tunnel: bool) ->
     if !modes.iter().any(|m| m == "internal") || info.envelope["revision"] != rev {
         return Err(denied());
     }
-    let base = s.identity.as_deref().ok_or_else(denied)?;
-    let outgoing = if tunnel {
-        s.http.get(format!("{base}/private/privacy-tunnel"))
-    } else {
-        s.http.post(format!("{base}/private/privacy-activate"))
-    }
+    let base = &s.identity;
+    let outgoing = s.http.get(format!("{base}/private/privacy-tunnel"))
     .header("x-identity-key", &s.identity_key)
     .header(
         "x-hotel-operation",
         info.envelope["operation"].as_str().ok_or_else(denied)?,
     )
     .header(PROMPT, prompt.to_string());
-    if tunnel {
-        let lease = info
-            .window
-            .acquire(Duration::from_secs(180))
-            .ok_or(Fault(429, "PRIVACY_LIMIT"))?;
-        let reply = outgoing
-            .version(axum::http::Version::HTTP_11)
-            .header(header::CONNECTION, "Upgrade")
-            .header(header::UPGRADE, tls_channel::PROTOCOL)
-            .send()
+    let lease = info
+        .window
+        .acquire(Duration::from_secs(180))
+        .ok_or(Fault(429, "PRIVACY_LIMIT"))?;
+    let reply = outgoing
+        .version(axum::http::Version::HTTP_11)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, tls_channel::PROTOCOL)
+        .send()
+        .await
+        .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
+    if reply.status() == StatusCode::SWITCHING_PROTOCOLS
+        && tls_channel::accepts(reply.headers())
+    {
+        let out = reply
+            .upgrade()
             .await
             .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-        if reply.status() == StatusCode::SWITCHING_PROTOCOLS
-            && tls_channel::accepts(reply.headers())
-        {
-            let out = reply
-                .upgrade()
-                .await
-                .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-            tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
-            return Ok(channel_server::switching());
-        }
-        if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let body = reply.json::<Value>().await.unwrap_or_default();
-            return match body["error"].as_str() {
-                Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") => {
-                    Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))
-                }
-                Some("IDENTITY_TLS_NOT_CONFIGURED") => {
-                    Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))
-                }
-                _ => Err(Fault(503, "GATEWAY_UNAVAILABLE")),
-            };
-        }
-        Err(Fault(502, "GATEWAY_UNAVAILABLE"))
-    } else {
-        let reply = outgoing.send().await?;
-        if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let body = reply.json::<Value>().await.unwrap_or_default();
-            if body["error"].as_str() == Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") {
-                return Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"));
-            }
-            return Err(denied());
-        }
-        if reply.status() != StatusCode::NO_CONTENT {
-            return Err(denied());
-        }
-        let mut token = reply.headers().get(APPROVAL).ok_or_else(denied)?.clone();
-        token.set_sensitive(true);
-        let mut r = StatusCode::NO_CONTENT.into_response();
-        r.headers_mut().insert(APPROVAL, token);
-        r.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        Ok(r)
+        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
+        return Ok(channel_server::switching());
     }
+    if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
+        let body = reply.json::<Value>().await.unwrap_or_default();
+        return match body["error"].as_str() {
+            Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") => {
+                Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))
+            }
+            Some("IDENTITY_TLS_NOT_CONFIGURED") => {
+                Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))
+            }
+            _ => Err(Fault(503, "GATEWAY_UNAVAILABLE")),
+        };
+    }
+    Err(Fault(502, "GATEWAY_UNAVAILABLE"))
 }
 
 #[cfg(test)]
@@ -207,9 +172,11 @@ mod tests {
     #[test]
     fn shared_ingress_is_only_for_gated_internal_native_login() {
         let mut p = Pending {
+            web_route: None,
+            web_isolation: None,
+            web_profile: None,
             legal: Value::Null,
             enrollment: false,
-            tool_bound: false,
             tunnel: Some(tls_channel::Window::new()),
             browser: None,
             web: false,
@@ -219,7 +186,6 @@ mod tests {
             state: String::new(),
             nonce: String::new(),
             verifier: String::new(),
-            gated: true,
             method: "internal".into(),
             policy_revision: 0,
         };
@@ -231,9 +197,6 @@ mod tests {
         p.method = "external".into();
         assert!(!bound_native_login(true, &p));
         p.method = "internal".into();
-        p.gated = false;
-        assert!(!bound_native_login(true, &p));
-        p.gated = true;
         p.tunnel = None;
         assert!(!bound_native_login(true, &p));
         assert!(!bound_native_login(false, &p));

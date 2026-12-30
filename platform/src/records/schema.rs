@@ -30,13 +30,25 @@ impl Mode {
         }
     }
 }
-#[derive(Debug, Deserialize, Default, PartialEq)]
+#[derive(Debug, Copy, Clone, Deserialize, serde::Serialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum Sharing {
+pub(super) enum Permission {
     #[default]
-    Personal,
-    Read,
-    Write,
+    Own,
+    Members,
+    ReadOnly,
+    Admin,
+}
+impl Permission {
+    pub fn all_members(self) -> bool {
+        matches!(self, Self::Members | Self::ReadOnly)
+    }
+    pub fn can_read(self, creator: bool) -> bool {
+        self.all_members() || (creator && self == Self::Own)
+    }
+    pub fn can_write(self, creator: bool) -> bool {
+        creator && matches!(self, Self::Own | Self::Members)
+    }
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -44,7 +56,7 @@ pub(super) struct Table {
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]
-    pub share: Sharing,
+    pub permission: Permission,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
@@ -67,8 +79,6 @@ pub(super) struct Column {
     kind: Kind,
     #[serde(default)]
     required: bool,
-    #[serde(default)]
-    pub owner_only: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,8 +107,6 @@ fn name(name: &str) -> bool {
                 | "owner"
                 | "revision"
                 | "dream"
-                | "readers"
-                | "writers"
                 | "member"
                 | "account"
                 | "instance"
@@ -146,15 +154,15 @@ impl Column {
     }
 }
 impl Table {
-    pub fn validate(&self, values: &Value, owner: bool, complete: bool) -> Res<()> {
+    pub fn description(&self) -> Value {
+        json!({"mode": self.mode.name(), "permission": self.permission})
+    }
+    pub fn validate(&self, values: &Value, complete: bool) -> Res<()> {
         let fields = values.as_object().ok_or(BAD)?;
         require(!fields.is_empty() && bounded(values, 0))?;
         for (key, v) in fields {
             require(name(key))?;
             if let Some(c) = self.columns.get(key) {
-                if !owner && c.owner_only {
-                    return Err(DENY);
-                }
                 require(c.accepts(v))?;
             } else {
                 require(self.mode == Mode::Free)?;
@@ -173,31 +181,20 @@ impl Table {
         let fields = values.as_object().ok_or(BAD)?;
         require(fields.len() <= 6 && bounded(values, 0) && values.to_string().len() <= 2048)?;
         for (k, v) in fields {
-            self.public(k)?;
+            self.scalar(k)?;
             require(self.columns[k].accepts(v))?;
         }
         Ok(())
     }
-    pub(super) fn public(&self, key: &str) -> Res<()> {
-        require(
-            self.columns
-                .get(key)
-                .is_some_and(|c| !c.owner_only && c.kind != Kind::Json),
-        )
-    }
-    pub fn hidden(&self) -> Vec<String> {
-        self.columns
-            .iter()
-            .filter(|(_, c)| c.owner_only)
-            .map(|(k, _)| k.clone())
-            .collect()
+    pub(super) fn scalar(&self, key: &str) -> Res<()> {
+        require(self.columns.get(key).is_some_and(|c| c.kind != Kind::Json))
     }
 }
 impl Schema {
     pub fn table(&self, id: &str) -> Res<&Table> {
         self.tables.get(id).ok_or(DENY)
     }
-    pub fn parse(data: &Value, private: bool) -> Res<Self> {
+    pub fn parse(data: &Value) -> Res<Self> {
         let schema: Self = serde_json::from_value(data.clone()).map_err(|_| BAD)?;
         require(
             schema.version > 0
@@ -206,12 +203,19 @@ impl Schema {
                 && schema.queries.len() <= 32,
         )?;
         for (k, t) in &schema.tables {
+            let descriptor = &data["tables"][k];
             require(
-                name(k) && t.columns.len() <= 48 && (!private || t.share == Sharing::Personal),
+                descriptor.get("mode").is_none_or(Value::is_string)
+                    && descriptor.get("permission").is_none_or(Value::is_string),
             )?;
+            require(name(k) && t.columns.len() <= 48)?;
             require(t.mode == Mode::Free || !t.columns.is_empty())?;
             for (field, c) in &t.columns {
-                require(name(field) && (t.mode != Mode::Strict || c.kind != Kind::Json))?;
+                require(
+                    name(field)
+                        && descriptor["columns"][field]["type"].is_string()
+                        && (t.mode != Mode::Strict || c.kind != Kind::Json),
+                )?;
             }
             if t.mode == Mode::Mixed {
                 require(t.columns.values().any(|c| c.kind == Kind::Json))?;
@@ -238,7 +242,7 @@ impl Query {
         let mut fields = Vec::new();
         if !count && projection != "*" {
             for f in projection.split(',') {
-                t.public(f)?;
+                t.scalar(f)?;
                 fields.push(f.to_string());
             }
             require(
@@ -252,7 +256,7 @@ impl Query {
             schema.table(other)?;
             require(words.next() == Some("ON"))?;
             let (ref_key, foreign) = words.next().and_then(|s| s.split_once('=')).ok_or(BAD)?;
-            t.public(ref_key)?;
+            t.scalar(ref_key)?;
             require(t.columns[ref_key].kind == Kind::Uuid && foreign == format!("{other}.id"))?;
             join = Some((ref_key.to_string(), other.to_string()));
             word = words.next();
@@ -262,7 +266,7 @@ impl Query {
             require(w == "WHERE")?;
             loop {
                 let (field, arg) = words.next().and_then(|w| w.split_once("=:")).ok_or(BAD)?;
-                t.public(field)?;
+                t.scalar(field)?;
                 require(name(arg) && params.len() < 6 && params.values().all(|s| s != field))?;
                 require(params.insert(arg.to_string(), field.to_string()).is_none())?;
                 match words.next() {
@@ -297,57 +301,87 @@ mod tests {
     use super::*;
     fn fixture() -> Value {
         json!({"version":1,"tables":{
-            "jobs":{"columns":{"title":{"type":"text","required":true},"done":{"type":"boolean"},"note":{"type":"text","ownerOnly":true}}},
+            "jobs":{"columns":{"title":{"type":"text","required":true},"done":{"type":"boolean"}}},
             "freeform":{"mode":"free"},
             "labels":{"mode":"mixed","columns":{"extra":{"type":"json"}}}
         }})
     }
     #[test]
     fn schema_boundaries() {
-        let s = Schema::parse(&fixture(), false).unwrap();
+        let s = Schema::parse(&fixture()).unwrap();
         let strict = s.table("jobs").unwrap();
         assert_eq!(strict.mode, Mode::Strict);
-        assert_eq!(strict.share, Sharing::Personal);
+        assert_eq!(strict.permission, Permission::Own);
         assert!(!strict.overwrite);
         assert!(
             strict
-                .validate(&json!({"title":"read","done":false}), true, true)
+                .validate(&json!({"title":"read","done":false}), true)
                 .is_ok()
         );
         assert!(
             strict
-                .validate(&json!({"title":"read","done":0}), true, true)
+                .validate(&json!({"title":"read","done":0}), true)
                 .is_err()
         );
-        assert!(strict.validate(&json!({"done":true}), true, true).is_err());
+        assert!(strict.validate(&json!({"done":true}), true).is_err());
         assert!(
             strict
-                .validate(&json!({"note":"hidden"}), false, false)
+                .validate(&json!({"missing":"unexpected"}), false)
                 .is_err()
         );
         assert!(
             strict
-                .validate(&json!({"title":"read","other":true}), true, true)
+                .validate(&json!({"title":"read","other":true}), true)
                 .is_err()
         );
         let mixed = s.table("labels").unwrap();
         assert!(
             mixed
-                .validate(&json!({"extra":{"other":true}}), true, true)
+                .validate(&json!({"extra":{"other":true}}), true)
                 .is_ok()
         );
-        assert!(mixed.validate(&json!({"other":true}), true, true).is_err());
+        assert!(mixed.validate(&json!({"other":true}), true).is_err());
         let free = s.table("freeform").unwrap();
-        assert!(free.validate(&json!({"other":true}), true, true).is_ok());
-        assert!(free.validate(&json!({"id":"forged"}), true, true).is_err());
+        assert!(free.validate(&json!({"other":true}), true).is_ok());
+        assert!(free.validate(&json!({"id":"forged"}), true).is_err());
         assert!(
-            free.validate(&json!({"data":{"__proto__":"bad"}}), true, true)
+            free.validate(&json!({"data":{"__proto__":"bad"}}), true)
                 .is_err()
         );
+    }
+    #[test]
+    fn permissions_apply_to_every_column_and_never_change_ownership() {
+        for (name, write, read_own, read_other) in [
+            ("own", true, true, false),
+            ("members", true, true, true),
+            ("readOnly", false, true, true),
+            ("admin", false, false, false),
+        ] {
+            let mut v = fixture();
+            v["tables"]["jobs"]["permission"] = json!(name);
+            let schema = Schema::parse(&v).unwrap();
+            let t = schema.table("jobs").unwrap();
+            assert_eq!(t.permission.can_write(true), write);
+            assert!(!t.permission.can_write(false));
+            assert_eq!(t.permission.can_read(true), read_own);
+            assert_eq!(t.permission.can_read(false), read_other);
+            assert_eq!(t.description(), json!({"mode":"strict","permission":name}));
+        }
+        for (key, value) in [
+            ("permission", json!("write")),
+            ("permission", Value::Null),
+            ("permission", json!({"members":null})),
+            ("mode", json!({"free":null})),
+            ("share", json!("read")),
+            ("policy", json!({"row":"custom"})),
+        ] {
+            let mut v = fixture();
+            v["tables"]["jobs"][key] = value;
+            assert!(Schema::parse(&v).is_err());
+        }
         let mut v = fixture();
-        v["tables"]["jobs"]["share"] = json!("read");
-        assert!(Schema::parse(&v, true).is_err());
-        assert!(Schema::parse(&v, false).is_ok());
+        v["tables"]["jobs"]["columns"]["title"]["ownerOnly"] = json!(true);
+        assert!(Schema::parse(&v).is_err());
     }
     #[test]
     fn named_queries_are_not_a_sql_transport() {
@@ -363,12 +397,12 @@ mod tests {
         ] {
             let mut v = fixture();
             v["queries"] = json!({"find":{"version":1,"sql":sql}});
-            assert!(Schema::parse(&v, false).is_err(), "{sql}");
+            assert!(Schema::parse(&v).is_err(), "{sql}");
         }
         let mut v = fixture();
         v["queries"] =
             json!({"find":{"version":1,"sql":"SELECT title FROM jobs WHERE done=:flag"}});
-        let s = Schema::parse(&v, false).unwrap();
+        let s = Schema::parse(&v).unwrap();
         let plan = s.queries["find"].plan(&s).unwrap();
         assert!(plan.bind(&json!({"flag":false,"other":1})).is_err());
         let args = plan.bind(&json!({"flag":true})).unwrap();

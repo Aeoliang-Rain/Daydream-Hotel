@@ -10,6 +10,7 @@ fn text<'a>(v: &'a Value, k: &str, max: usize) -> Res<&'a str> {
         .ok_or(DENIED)
 }
 pub(super) fn live(s: &Site, id: &str) -> Res<Session> {
+    s.require_native(NativeService::Repository)?;
     let mut lock = s.sessions.lock().unwrap();
     let browser = lock.get_mut(id).ok_or(DENIED)?;
     browser.expire();

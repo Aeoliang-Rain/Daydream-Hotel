@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { rustInput } from "./sdk/bin/source.mjs";
 
 const hash = (v) => createHash("sha256").update(v).digest("hex");
-const notes = fileURLToPath(new URL("./examples/notes/", import.meta.url));
+const notes = fileURLToPath(new URL("./fixtures/programs/notes/", import.meta.url));
 const read = (f) => readFileSync(join(notes, f));
 const wasm = JSON.parse(read("dream.json"));
 const rust = JSON.parse(rustInput(notes, "local/notes.wasm", read));
@@ -85,6 +85,7 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
   await task(a, 101, "blocked", "RUST_DISABLED");
   await settings(false, false);
   await task(b, 102, "blocked", "WASM_DISABLED");
+  await task(a, 101, "blocked", "RUST_DISABLED");
   await settings(false, true);
   await task(a, 101, "unavailable", "RUST_NODE");
   console.log(
@@ -108,7 +109,7 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
     ).rows[0];
     assert.equal(m.layers.notebook.kind, "wasm");
     // Execute only the fixed notes fixture after ABI verification.
-    const append = async (pkg) => {
+    const append = async (pkg, name = "notes.append", text = "hello") => {
       const module = await WebAssembly.instantiate(
         Buffer.from(pkg.layers.notebook.body, "base64url"),
         {},
@@ -116,8 +117,8 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
       const { memory, ddh_input, ddh_invoke } = module.instance.exports;
       const data = Buffer.from(
         JSON.stringify({
-          name: "notes.append",
-          input: { text: "hello" },
+          name,
+          input: { text },
           state: { lines: ["first"] },
         }),
       );
@@ -131,6 +132,14 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
     const result = await append(m);
     assert.deepEqual(result.state.lines, ["first", "hello"]);
     assert.deepEqual(result, await append(wasm));
+    for (const [name, text] of [
+      ["not.declared", ""],
+      ["notes.append", ""],
+    ]) {
+      const rejected = await append(m, name, text);
+      assert.deepEqual(rejected, await append(wasm, name, text));
+      assert(!rejected.state && (rejected.error || rejected.value?.notice));
+    }
     console.log(
       "S6.4 identical local and node guest behavior for notes.append and persisted output",
     );
@@ -146,6 +155,7 @@ export async function run({ db, root, start, stop, serve, rpc, a, b, queue, get,
     await settings(true, false);
     await rpc("publish", args, 403);
     const j2 = await task(b, 102, "verified");
+    await rpc("publish", { dream: b, digest: j2.digest, policy: "compatible" }, 403, "second");
     await rpc("publish", { dream: b, digest: j2.digest, policy: "compatible" });
     await settings(true, true);
     serve(101, input({ lib: "bad" }));

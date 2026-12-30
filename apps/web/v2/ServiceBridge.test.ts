@@ -28,7 +28,7 @@ function setup() {
   const execute = vi.fn(async () => ({ privateResult: 3 }));
   const invoke = vi.fn(async (op: string, _data: Record<string, unknown>) => {
     if (op === "compute.step") return { access };
-    if (op === "compute.authorize") return { ticket: "second" };
+    if (op === "compute.authorize") return { ticket: "second", dreamCall: "approved" };
     return { result: { value: { ok: true } } };
   });
   const program = {

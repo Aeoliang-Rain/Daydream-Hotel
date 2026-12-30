@@ -4,7 +4,6 @@ import {
   Portal,
   PortalMountNodeProvider,
   Select,
-  Textarea,
   Title3,
 } from "@fluentui/react-components";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -15,9 +14,8 @@ import type { Dialogs, Prompt } from "./secure-host";
 import type { PrivateFile } from "./secure-media";
 
 const scopes = {
-  view: "在酒店的受保护窗口中展示。梦境仅能看到消息状态。",
   read: "向梦境提供此会话可解密的正文。它可以保存内容，撤权无法收回已交付的副本。",
-  send: "为此会话申请发送权限。每次发送仍需你确认。",
+  send: "允许梦境在这次会话授权有效时发送消息。不会逐条询问。添加附件仍由你选择。",
 };
 const titles = {
   attachment: "确认附件读取权限",
@@ -28,13 +26,13 @@ const titles = {
   authorize: "选择加密会话",
   verify: "核验当前设备",
   recovery: "找回加密历史",
-  show: "受保护的内容",
-  compose: "写下加密内容",
+  managerUnavailable: "此会话无法继续同步成员",
+  membershipChanged: "本机的成员变更尚未确认",
+  deliveryUnknown: "暂时无法核对发送结果",
   invite: "邀请旅者加入会话",
   remove: "移出会话",
-  send: "确认发出内容",
-  retry: "重新提交上次发送",
   retract: "撤回这条内容",
+  discard: "放弃本机重试",
 };
 function PrivatePreview({ file }: { file: PrivateFile }) {
   const [large, zoom] = useState(false);
@@ -94,15 +92,16 @@ function ProtectedPanel({
 }: { p: Prompt; entry: Listing; account: Account; answer: (v: string | null) => void }) {
   const [selected, pick] = useState<File>();
   const [room, choose] = useState("");
-  const [text, edit] = useState("");
   const target = "session" in p ? p.session : null;
   const close = () => answer(null);
   const info =
     (p.kind === "storage" && p.action === "preview") ||
     p.kind === "preview" ||
     p.kind === "verify" ||
-    p.kind === "recovery" ||
-    p.kind === "show";
+    p.kind === "managerUnavailable" ||
+    p.kind === "membershipChanged" ||
+    p.kind === "deliveryUnknown" ||
+    p.kind === "recovery";
   const label =
     p.kind === "attachment"
       ? "更新授权"
@@ -119,16 +118,22 @@ function ProtectedPanel({
                 : "同步到可信设备"
               : p.action === "remove"
                 ? "删除"
-                : "保存文件"
+                : p.action === "upload"
+                  ? "仅本次上传"
+                  : "选择文件"
           : p.kind === "export"
             ? "导出明文"
             : p.kind === "authorize"
               ? "授权五分钟"
-              : p.kind === "retract"
-                ? "确认撤回"
-                : p.kind === "retry"
-                  ? "重试发送"
-                  : "加密并发送";
+              : p.kind === "discard"
+                ? "放弃重试"
+                : p.kind === "retract"
+                  ? "确认撤回"
+                  : p.kind === "invite"
+                    ? "确认邀请"
+                    : p.kind === "remove"
+                      ? "确认移出"
+                      : "加密并发送";
   const modal = useRef<HTMLDialogElement | null>(null);
   const [mountNode, setMountNode] = useState<HTMLDialogElement | undefined>(undefined);
   const attach = useCallback((el: HTMLDialogElement | null) => {
@@ -180,8 +185,24 @@ function ProtectedPanel({
                   </p>
                   {p.action === "pick" && (
                     <Field label="选择要保存的文件" hint="最多 16 MiB，含基础缩略图。">
-                      <input type="file" onChange={(_) => pick(_.currentTarget.files?.[0])} />
+                      {(control) => (
+                        <input
+                          {...control}
+                          type="file"
+                          onChange={(e) => pick(e.currentTarget.files?.[0])}
+                        />
+                      )}
                     </Field>
+                  )}
+                  {p.action === "upload" && (
+                    <>
+                      <p>
+                        允许将 <bdi>{p.name}</bdi>（{p.bytes} 字节）加密后上传到此文件夹吗？
+                      </p>
+                      <p>
+                        仅本次涵盖这份文件和对应版本。长期允许适用于本账号在本梦境中的后续上传，可在权限设置中撤销。
+                      </p>
+                    </>
                   )}
                   {p.action === "preview" && (
                     <>
@@ -252,15 +273,29 @@ function ProtectedPanel({
               )}
               {p.kind === "authorize" && (
                 <>
-                  <p>
-                    {p.direct && p.access === "send"
-                      ? "允许梦境在这次会话授权有效时发送消息。不会逐条询问。添加附件仍由你选择。"
-                      : scopes[p.access]}
-                  </p>
+                  <p>{scopes[p.access]}</p>
+                  {p.remoteBusiness && (
+                    <p>
+                      兼容性 Web 的梦境本地模块在站点服务器运行。
+                      {p.access === "read"
+                        ? "授权后，模块能收到本机解密的消息正文。"
+                        : "站点会处理发信内容及本机待确认的消息编号。"}
+                      请确认你信任这个站点。
+                    </p>
+                  )}
                   <p>
                     梦境声明用途 <bdi>{p.purpose}</bdi>
                   </p>
                   <p>酒店可见会话成员、设备、操作时间和密文大小。内容仅在已授权的设备解密。</p>
+                  <p>
+                    确认后，本设备将申请加入所选会话。新加入或重新加入的设备只能读取加入后的消息。
+                    本次授权到期后，设备仍留在会话中。再次读写需要重新授权。
+                  </p>
+                  {p.access === "send" && (
+                    <p>
+                      房主账号已加入会话的可信设备可以同步已确认的成员名单，并在发送前移除已失去资格的设备。
+                    </p>
+                  )}
                   <Field label="选择本次允许的会话">
                     <Select value={room} onChange={(_, d) => choose(d.value)}>
                       <option value="">请选择</option>
@@ -270,7 +305,7 @@ function ProtectedPanel({
                           {r.session}
                         </option>
                       ))}
-                      <option value="create">新建加密会话</option>
+                      {p.access === "send" && <option value="create">新建加密会话</option>}
                     </Select>
                   </Field>
                 </>
@@ -285,21 +320,29 @@ function ProtectedPanel({
                 </p>
               )}
               {p.kind === "verify" && <Devices account={account} />}
-              {p.kind === "recovery" && (
+              {p.kind === "managerUnavailable" && (
                 <p>
-                  请先保留仍能读取历史的设备。恢复设备信任不能恢复已丢失的密钥。此版本尚不支持导入历史恢复材料。
+                  房主账号已没有能管理此会话的设备，无法再发送消息或增减成员。请在发送授权时选择“新建加密会话”。
+                  仍获授权的设备可以查看已有消息，新会话不会继承旧会话的历史。
                 </p>
               )}
-              {p.kind === "show" &&
-                (p.lines.length ? (
-                  p.lines.map((line) => (
-                    <p key={line.id} style={{ whiteSpace: "pre-wrap" }}>
-                      {line.body}
-                    </p>
-                  ))
-                ) : (
-                  <p>还没有内容。</p>
-                ))}
+              {p.kind === "membershipChanged" && (
+                <p>
+                  成员名单已改变。请联网后重新同步会话。若仍无法继续，请改用房主账号下已加入此会话的其他可信设备管理成员。
+                  也可以新建加密会话，新会话不会继承旧会话的历史。
+                </p>
+              )}
+              {p.kind === "deliveryUnknown" && (
+                <p>
+                  没有收到送达回执。请重新联网后先同步会话，核对消息或附件是否已送达，再决定是否重试。
+                </p>
+              )}
+              {p.kind === "recovery" && (
+                <p>
+                  当前没有恢复任何消息。请保留仍能读取历史的设备。重新核验设备无法找回丢失的密钥，
+                  新加入会话的设备也无法取得更早的消息。此版本尚不支持导入历史恢复材料。
+                </p>
+              )}
               {p.kind === "pick" && (
                 <>
                   <p>
@@ -307,7 +350,13 @@ function ProtectedPanel({
                     MiB。
                   </p>
                   <Field label="选择要加密的附件">
-                    <input type="file" onChange={(e) => pick(e.currentTarget.files?.[0])} />
+                    {(control) => (
+                      <input
+                        {...control}
+                        type="file"
+                        onChange={(e) => pick(e.currentTarget.files?.[0])}
+                      />
+                    )}
                   </Field>
                 </>
               )}
@@ -326,45 +375,40 @@ function ProtectedPanel({
                   )}
                 </>
               )}
-              {p.kind === "compose" && (
-                <Field label="仅在本机输入">
-                  <Textarea
-                    rows={5}
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={text}
-                    maxLength={8000}
-                    onChange={(_, d) => edit(d.value)}
-                  />
-                </Field>
-              )}
-              {p.kind === "send" && (
-                <p style={{ whiteSpace: "pre-wrap" }}>
-                  <bdi>{p.body}</bdi>
-                </p>
-              )}
               {"recipients" in p && (
                 <p>发送范围为当前已核验的 {p.recipients} 台设备。名单变化后须重新确认。</p>
+              )}
+              {p.kind === "discard" && (
+                <p>
+                  只移除本机的重试副本。酒店可能已经收存，放弃重试不会撤回消息。若酒店尚未收存，这份副本将无法找回。消息编号{" "}
+                  {p.id}
+                </p>
               )}
               {p.kind === "retract" && (
                 <p>撤回后，已经看到内容的旅者可能仍有副本。消息编号 {p.id}</p>
               )}
-              {p.kind === "retry" && <p>仅重试本机尚未确认的原始密文。消息编号 {p.id}</p>}
             </div>
             <div className="privateActions">
-              {!info && <Button onClick={close}>取消</Button>}
+              {!info && (
+                <Button onClick={close}>
+                  {p.kind === "storage" && p.action === "upload" ? "拒绝" : "取消"}
+                </Button>
+              )}
+              {p.kind === "storage" && p.action === "upload" && (
+                <Button onClick={() => answer("always")}>长期允许上传</Button>
+              )}
               <Button
                 appearance="primary"
                 disabled={
                   (p.kind === "storage" && p.action === "pick" && !selected) ||
                   (p.kind === "pick" && !selected) ||
-                  (p.kind === "authorize" && !room) ||
-                  (p.kind === "compose" && !text.trim())
+                  (p.kind === "authorize" && !room)
                 }
                 onClick={() => {
+                  if (p.kind === "storage" && p.action === "upload") return answer("once");
                   if (p.kind === "storage" && p.action === "pick" && selected) p.choose(selected);
                   if (p.kind === "pick" && selected) p.select(selected);
-                  answer(p.kind === "authorize" ? room : p.kind === "compose" ? text : "confirmed");
+                  answer(p.kind === "authorize" ? room : "confirmed");
                 }}
               >
                 {label}

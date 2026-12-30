@@ -4,7 +4,7 @@
     "enabled": true
   },
   "files": {
-    "ignore": ["node_modules", "dist", ".turbo", "coverage", "docs/prototypes/**"]
+    "ignore": ["node_modules", "dist", ".turbo", "coverage"]
   },
   "formatter": {
     "enabled": true,

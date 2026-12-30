@@ -76,7 +76,7 @@ it("routes declared WASM modules and leaves task-ID controls with the host", asy
   const run = (name: string, input: Invocation["input"]) =>
     resolveLocalProxyCall(program, "ui", { name, version: 1, input }, []);
   for (const module of ["other", "first", "other"]) {
-    const target = { allowed: true, viaLayer: module };
+    const target = { allowed: true };
     expect(await run("compute.load", { module, mode: "session" })).toMatchObject(target);
     expect(await run("compute.run", { name: `${module}.run`, version: 1 })).toMatchObject(target);
     expect(
@@ -86,12 +86,12 @@ it("routes declared WASM modules and leaves task-ID controls with the host", asy
         mode: "session",
         version: 1,
       }),
-    ).toMatchObject(target);
+    ).toMatchObject({ allowed: false, error: "OPERATION_DENIED" });
     expect(
       await run("capture.process", {
         device: module === "first" ? "camera" : "microphone",
       }),
-    ).toMatchObject(target);
+    ).toMatchObject({ allowed: false, error: "OPERATION_DENIED" });
   }
   const action = {
     layer: "cloud",
@@ -104,17 +104,17 @@ it("routes declared WASM modules and leaves task-ID controls with the host", asy
   program.layers.ui!.allow!.push(action.name);
   const cloudCall = () =>
     resolveLocalProxyCall(program, "ui", { name: action.name, version: 1, input: {} }, [action]);
-  expect(await cloudCall()).toMatchObject({ allowed: true, viaLayer: "other" });
+  expect(await cloudCall()).toMatchObject({ allowed: false });
   program.layers.first = { ...program.layers.first!, requires: { cloud: 4 } };
-  expect(await cloudCall()).toMatchObject({ allowed: true });
+  expect(await cloudCall()).toMatchObject({ allowed: false });
   expect(await run("compute.load", { mode: "session" })).toMatchObject({ allowed: false });
   expect(await run("compute.load", { module: "absent" })).toMatchObject({ allowed: false });
   program.layers.ui!.allow = ["other.run"];
   expect(await run("compute.load", { mode: "session" })).toMatchObject({
     allowed: true,
-    viaLayer: "other",
+    call: { name: "compute.load" },
   });
   expect(await run("compute.load", { module: "first" })).toMatchObject({ allowed: false });
-  expect(await run("compute.pause", { id: "active" })).not.toHaveProperty("viaLayer");
-  expect(await run("capture.stop", { session: "active" })).not.toHaveProperty("viaLayer");
+  expect(await run("compute.pause", { id: "active" })).toMatchObject({ allowed: true });
+  expect(await run("capture.stop", { session: "active" })).toMatchObject({ allowed: false });
 });

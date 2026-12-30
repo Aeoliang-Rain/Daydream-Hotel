@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import sys
 import tarfile
@@ -30,6 +31,8 @@ DOCUMENTS = {
     "transfer.md",
     "studio-data.md",
     "recovery.md",
+    "rauthy-0.38.3.json",
+    "forgejo-15.0.13.json",
     "SPOW-LICENSE.txt",
     "IDENTITY-NOTICE.md",
     "NotoSansSC-OFL.txt",
@@ -37,6 +40,7 @@ DOCUMENTS = {
 WEB_TEXT = {
     "BUILD",
     "index.html",
+    "browser-shell.js",
     "notice.json",
     "NOTICE.txt",
     "LICENSE",
@@ -159,6 +163,8 @@ def extract(path, expected, dest, web):
             "BUILD",
             "index.html",
             "device/worker.js",
+            "browser-shell.js",
+            "device/browser.worker.js",
             "device/device.js",
             "device/device_bg.wasm",
             "device/program.worker.js",
@@ -167,6 +173,8 @@ def extract(path, expected, dest, web):
         if web
         else {"BUILD", "LICENSE", "release.json", *EXECUTABLES}
     )
+    if web and dest.name in ("traveler", "studio"):
+        required.add("device/StudioWorker.js")
     ensure(required <= seen, "incomplete artifact")
     sync(dest)
     return read_build(dest / "BUILD")
@@ -334,6 +342,9 @@ def run(args, lock):
     info = reference(args.root, name)
     release = args.root / "releases" / name
     service = args.service
+    if service == "identity":
+        routes = runpy.run_path(str(Path(__file__).with_name("routes.py")))
+        routes["identity_tls"](os.environ)
     if service in PRODUCTS:
         flag = os.environ.get("ENABLE_WEB", "0")
         ensure(flag in ("0", "1"), "invalid web opt-in")
@@ -343,6 +354,10 @@ def run(args, lock):
         else:
             os.environ.pop("WEB_ROOT", None)
             ensure(os.environ.get("OIDC_NATIVE_CLIENT"), "product listener disabled")
+        if os.environ.get("OIDC_NATIVE_CLIENT"):
+            methods = {m.strip() for m in os.environ.get("AUTH_METHODS", "external").split(",")}
+            ensure("internal" not in methods or os.environ.get("NATIVE_IDENTITY_TRANSPORT") == "tunnel",
+                   "native internal login requires an authenticated TLS tunnel")
     executable = release / "runtime" / service
     os.set_inheritable(lock, True)
     os.execv(executable, [str(executable), *args.arguments])

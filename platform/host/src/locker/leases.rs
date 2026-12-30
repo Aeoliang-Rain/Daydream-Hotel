@@ -137,6 +137,34 @@ mod tests {
         assert!(!s.live("used", RULE, 1, at(t, 540)));
     }
     #[test]
+    fn five_minute_default_starts_at_verification_and_never_survives_context_change() {
+        let rule = Guard::parse(&serde_json::json!({"mode":"timed"})).unwrap();
+        let mut leases = Leases::default();
+        let t = Instant::now();
+        // A protected call finishes later. The first window still starts at
+        // the successful OS verification, not at delivery of its response.
+        leases.used("book".into(), rule, 1, at(t, 12), Some(t));
+        for tick in [60, 180, 299] {
+            assert_eq!(leases.until("book", rule, 1, at(t,tick)), Some(at(t,300)));
+        }
+        assert!(!leases.live("book", rule, 1, at(t,300)));
+        leases.used("book".into(), rule, 1, at(t,301), None);
+        assert!(!leases.live("book", rule, 1, at(t,301)));
+        leases.used("book".into(), rule, 1, at(t,303), Some(at(t,302)));
+        leases.used("book".into(), rule, 1, at(t,500), None);
+        assert_eq!(leases.until("book", rule, 1, at(t,501)), Some(at(t,800)));
+        assert!(!leases.live("book",rule,2,at(t,502)));
+        assert!(!leases.live("book",rule,1,at(t,503)));
+        for epoch in 2..=4 {
+            leases.used("book".into(),rule,epoch,at(t,510),Some(at(t,510)));
+            let challenge = leases.generation();
+            leases.clear();
+            assert_ne!(challenge,leases.generation());
+            assert!(!leases.live("book",rule,epoch,at(t,511)));
+        }
+    }
+
+    #[test]
     fn immediate_lock_each_operation_and_context_boundary() {
         let mut s = Leases::default();
         let t = Instant::now();

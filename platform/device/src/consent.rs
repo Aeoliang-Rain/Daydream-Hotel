@@ -43,7 +43,7 @@ impl Consent {
                 .all(|x| label(x))
                 && s.package.len() == 64
                 && s.package.bytes().all(|b| b.is_ascii_hexdigit())
-                && matches!(s.permission.as_str(), "e2eeView" | "e2eeSend" | "e2eeRead")
+                && matches!(s.permission.as_str(), "e2eeSend" | "e2eeRead")
                 && self.expires >= now
                 && self.expires <= now.saturating_add(125),
             Error::Untrusted,

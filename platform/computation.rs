@@ -78,6 +78,9 @@ impl Tasks {
             work: BTreeMap::new(),
         }
     }
+    pub(super) fn approved_service(&self,id:&str)->bool {
+        self.work.get(id).is_some_and(|task|task.touched.elapsed()<self.limits.idle && task.challenge.as_ref().is_some_and(|c|c.approved))
+    }
     pub(super) fn clear_surface(&mut self) {
         self.work.retain(|_, task| task.hosted);
     }
@@ -279,6 +282,7 @@ impl Running {
         }
         if op == "compute.cancel" || op == "compute.release" {
             self.tasks.work.remove(id).ok_or(UNKNOWN)?;
+            self.business.cancel_task(id);
             return Ok(json!({"closed":true}));
         }
         if self.tasks.work.get(id).ok_or(UNKNOWN)?.processor != processor {
@@ -293,19 +297,26 @@ impl Running {
             c.approved = true;
             c.ticket = key();
             task.touched = Instant::now();
-            return Ok(json!({"ticket":c.ticket}));
+            let module = task.module.clone();
+            let response_ticket = c.ticket.clone();
+            let call = c.call.clone();
+            let dream_call = self.register_service(module,id,call)?;
+            return Ok(json!({"ticket":response_ticket,"dreamCall":dream_call}));
         }
         if op == "compute.reply" {
-            let t = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?;
-            if t.challenge
-                .as_ref()
-                .is_none_or(|c| !c.approved || input["ticket"] != c.ticket)
-            {
+            let challenge = self.tasks.work.get(id).ok_or(UNKNOWN)?.challenge.as_ref().ok_or(DENIED)?;
+            if !challenge.approved || input["ticket"] != challenge.ticket {
                 return Err(DENIED);
             }
-            let pending = t.challenge.take().ok_or(DENIED)?;
-            let answer = input.get("response").ok_or(BAD)?;
-            return self.step(&pending.command, Some(id), Some(answer));
+            // Verify the active business ticket before consuming the challenge.
+            // Failed service replies also end this single-use authorization.
+            let checked = input.get("response").ok_or(BAD).and_then(|answer| {
+                self.check_room_service(id, &challenge.call, answer)?;
+                Ok(answer)
+            });
+            let pending = self.tasks.work.get_mut(id).ok_or(UNKNOWN)?.challenge.take().ok_or(DENIED)?;
+            self.business.cancel_task(id);
+            return self.step(&pending.command, Some(id), Some(checked?));
         }
         if self
             .tasks
@@ -613,7 +624,7 @@ mod tests {
     async fn attach() -> (Sessions, Value) {
         let runs = Sessions::default();
         let mut notes: Value =
-            serde_json::from_slice(include_bytes!("examples/notes/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/notes/dream.json")).unwrap();
         notes["requirements"]
             .as_object_mut()
             .unwrap()
@@ -642,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn registering_during_reaper_exit_preserves_exactly_one_successor() {
         let radio: Value =
-            serde_json::from_slice(include_bytes!("examples/radio/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let create = || {
             let ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
             Arc::new(Mutex::new(
@@ -674,7 +685,7 @@ mod tests {
     async fn signed_service_reply_is_consumed_once_by_the_requesting_module() {
         let r = Sessions::default();
         let program: Value =
-            serde_json::from_slice(include_bytes!("examples/compass/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/compass/dream.json")).unwrap();
         let mut reply = json!({"result":program,"epoch":1,"computeLimits":limits(2)});
         let mut c = json!({"dream":key(),"digest":"signed","epoch":1,"hostSdkVersion":"0.5.1"});
         r.accepted("open", &c, &mut reply).await.unwrap();
@@ -732,9 +743,9 @@ mod tests {
     async fn two_modules_isolate_state_and_bind_shared_quota_to_the_active_package() {
         let runs = Sessions::default();
         let mut notes: Value =
-            serde_json::from_slice(include_bytes!("examples/notes/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/notes/dream.json")).unwrap();
         let pulse: Value =
-            serde_json::from_slice(include_bytes!("examples/pulse/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/pulse/dream.json")).unwrap();
         notes["layers"]["meter"] = pulse["layers"]["meter"].clone();
         notes["layers"]["main"]["requires"]["meter"] = json!(1);
         notes["layers"]["main"]["allow"]
@@ -978,7 +989,7 @@ mod processor_integration {
     async fn processor_packets_require_session_declaration_and_lease() {
         let runs = Sessions::default();
         let program: Value =
-            serde_json::from_slice(include_bytes!("examples/pulse/dream.json")).unwrap();
+            serde_json::from_slice(include_bytes!("fixtures/programs/pulse/dream.json")).unwrap();
         let mut response = json!({"result":program,"epoch":7});
         let mut request =
             json!({"dream":key(),"digest":"pulse-package","epoch":7,"hostSdkVersion":"0.5.1"});

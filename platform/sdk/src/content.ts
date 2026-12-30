@@ -1,7 +1,7 @@
 import type { Invocation } from "./program.js";
 
-/** Only public creator-managed content. The host, not the guest, supplies
- * the verified dream identity and checks the content.read declaration. */
+/** Public creator-managed content. The hotel local backend verifies the
+ * calling module. The package must require content.read at the top level. */
 export interface PublishedRecord {
   id: string;
   data: Record<string, string | number | boolean | null>;
@@ -27,8 +27,9 @@ export type ContentRequest =
   | { type: "list"; offset: number }
   | { type: "part"; asset: string; offset: number; thumbnail?: boolean };
 
-/** Return one of these invocations from Dream.interact and handle the
- * PublishedPage, PublishedPart or { error } in Dream.receive. Continue with
+/** Service payloads for content.request from the dream's local backend.
+ * The frontend sends an intent. Its module requests a page or part and
+ * chooses what to present under the original intent name. Continue with
  * the returned next offset. Each part is base64 with its own SHA-256. */
 export const publishedContent = {
   list(offset = 0): Invocation {

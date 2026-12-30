@@ -65,12 +65,10 @@ export function NoteCloseGuard({
         >
           <DialogSurface mountNode={anchor.current?.ownerDocument.body}>
             <DialogBody>
-              <DialogTitle>
-                {save ? "保存阅读笔记后关闭？" : "关闭并放弃未提交的输入？"}
-              </DialogTitle>
+              <DialogTitle>{save ? "保存更改后关闭？" : "关闭并放弃未提交的输入？"}</DialogTitle>
               <DialogContent>
                 {save
-                  ? "笔记中还有未保存的更改。放弃更改后只会保留上一次保存的内容。"
+                  ? "还有未保存的更改。放弃更改后只会保留上一次保存的内容。"
                   : "如需保存，请先取消关闭，返回梦境使用原有的保存操作。关闭后无法找回这些文字。"}
               </DialogContent>
               <DialogActions>

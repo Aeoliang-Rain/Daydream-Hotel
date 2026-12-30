@@ -1,4 +1,6 @@
-import { context, signedOut, rpc as web } from "../../../platform/sdk/src/client";
+import { acceptWebContext, context, signedOut, rpc as web } from "../../../platform/sdk/src/client";
+import { observeEditions } from "./EditionEvents";
+import { browserBackend, browserRequest, inspectSite, setBrowserRoute } from "./browser/connection";
 // End one generation synchronously, before navigation or another tab's notification.
 export function endWebSession(expected = context()) {
   if (native || !expected || expected !== context()) return;
@@ -40,6 +42,10 @@ const session = secret
       .catch(() => null)
   : undefined;
 let connected: boolean | undefined;
+export function webInfo() {
+  if (native) throw Error("CONNECTION");
+  return inspectSite(connectivity);
+}
 export function hotelReachable() {
   return connected;
 }
@@ -71,6 +77,22 @@ function restart(boot: string) {
 export async function notificationStream(signal: AbortSignal) {
   const expected = native ? nativeContext : context();
   if (!expected) throw Error("ACCOUNT_CHANGED");
+  if (!native && browserBackend()) {
+    const stream = await browserRequest<ReadableStream<Uint8Array<ArrayBuffer>>>(
+      "listen",
+      {},
+      signal,
+      expected,
+    );
+    signal.addEventListener(
+      "abort",
+      () => {
+        void stream.cancel().catch(() => {});
+      },
+      { once: true },
+    );
+    return stream;
+  }
   const headers = new Headers({
     "X-Daydream": "4",
     "Content-Type": "application/json",
@@ -119,6 +141,32 @@ export async function post(
   signal?: AbortSignal,
   expected = native ? nativeContext : context(),
 ) {
+  if (!native && browserBackend()) {
+    try {
+      const result = await browserRequest<unknown>(
+        path,
+        (data ?? {}) as Record<string, unknown>,
+        signal,
+        expected,
+      );
+      if (
+        path === "logout" ||
+        (path === "accounts" &&
+          ["add", "switch", "clear", "reenter", "deselect", "reconfigure"].includes(
+            (data as { action: string }).action,
+          ))
+      )
+        endWebSession(expected);
+      return result;
+    } catch (e) {
+      if (
+        e instanceof Error &&
+        (e.message === "SIGNED_OUT" || (path !== "accounts" && e.message === "ACCOUNT_CHANGED"))
+      )
+        endWebSession(expected);
+      throw e;
+    }
+  }
   const headers = new Headers({ "X-Daydream": "4", "Content-Type": "application/json" });
   if (expected) headers.set("X-Daydream-Context", expected);
   if (session) {
@@ -202,18 +250,30 @@ export async function post(
     !native &&
     (path === "logout" ||
       (path === "accounts" &&
-        ["add", "clear", "switch"].includes((data as { action: string })?.action)))
+        ["add", "clear", "switch", "reenter", "deselect", "reconfigure"].includes(
+          (data as { action: string })?.action,
+        )))
   )
     endWebSession(expected);
   return v;
 }
-export const rpc: typeof web = async <T>(
+const rawRpc: typeof web = async <T>(
   command: string,
   data?: unknown,
   signal?: AbortSignal,
 ): Promise<T> => {
   if (native) return post("rpc", { command, data }, signal);
   const expected = context();
+  if (browserBackend()) {
+    const result = (await post("rpc", { command, data: data ?? {} }, signal, expected)) as T;
+    if (command === "me") {
+      if (expected !== context()) throw Error("ACCOUNT_CHANGED");
+      acceptWebContext((result as { context?: unknown })?.context);
+      await setBrowserRoute(undefined);
+      connectivity(!(result as { disconnected?: boolean }).disconnected);
+    }
+    return result;
+  }
   return web<T>(command, data, signal).then(
     (result) => {
       connectivity(true);
@@ -227,3 +287,5 @@ export const rpc: typeof web = async <T>(
     },
   );
 };
+
+export const rpc: typeof web = observeEditions(rawRpc);

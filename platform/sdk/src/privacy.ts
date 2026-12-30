@@ -28,21 +28,21 @@ export type SyncPulledObject = {
   resource: string;
   kind: "database" | "folder";
   keyVersion: number;
-  localDigest: string;
+  localDigests: string[];
   items: SyncCiphertext[];
 };
+type PausedSyncObject = {
+  resource: string;
+  objectId: string;
+  error: "TABLE_MODE_DISABLED" | "RECORD_DENIED";
+};
 export type SyncPullResult = {
+  digest: string;
   epoch: number;
   dream: string;
   objects: SyncPulledObject[];
+  paused?: PausedSyncObject[];
   nextCursor?: string | null;
-};
-export type SyncKeyGrant = {
-  objectId: string;
-  localDigest: string;
-  mode: "once" | "running" | "remember";
-  version: number;
-  keyB64: string;
 };
 export type CloudDecision<T> = { state: "approved"; value: T } | CloudPrompt;
 export type CloudPreference = {
@@ -82,9 +82,11 @@ export type PrivacyPromptStatus = {
 };
 export type LocalPermissionManageResult = {
   managed?: boolean;
+  url?: string;
+  state?: "pending" | "completed" | "cancelled";
   changed: boolean;
   revoked: string[];
-  clearedLocal: string[];
+  clearedLocal?: string[];
 };
 
 export function pullEncryptedSync(
@@ -92,9 +94,11 @@ export function pullEncryptedSync(
   context: RecordContext,
   resource?: string,
   cursor?: string,
+  pullId = crypto.randomUUID() as string,
 ) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
   return call<SyncPullResult>("syncPull", {
+    pullId,
     dream,
     digest,
     version,
@@ -108,18 +112,172 @@ export function pullEncryptedSync(
   });
 }
 
+/** The local backend commits the staged ciphertext only after the last page.
+ * An interrupted pull cannot report success or replace the last complete copy. */
+export async function pullCompleteEncryptedSync(
+  call: Transport,
+  context: RecordContext,
+  resource?: string,
+  signal?: AbortSignal,
+): Promise<SyncPullResult> {
+  const pullId = crypto.randomUUID();
+  const pages = new SyncPages(context, resource);
+  do {
+    signal?.throwIfAborted();
+    const page = await pullEncryptedSync(call, context, resource, pages.cursor, pullId);
+    signal?.throwIfAborted();
+    const complete = pages.accept(page);
+    if (complete) return complete;
+  } while (pages.cursor);
+  throw Error("SYNC_PULL_INCOMPLETE");
+}
+
+type SyncContext = Pick<RecordContext, "dream" | "digest" | "epoch">;
+const syncLabel = (s: unknown): s is string =>
+  typeof s === "string" &&
+  s.length > 0 &&
+  s.length <= 256 &&
+  Array.from(s).every((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127);
+
+/** A bounded, single-use accumulator shared by the host and browser backend. */
+export class SyncPages {
+  private readonly objects = new Map<string, SyncPulledObject>();
+  private readonly paused = new Map<string, PausedSyncObject>();
+  private readonly items = new Map<string, Set<string>>();
+  private readonly cursors = new Set<string>();
+  private bytes = 0;
+  private principal?: { instanceId: string; userId: string };
+  private finished = false;
+  cursor?: string;
+  constructor(
+    private readonly context: SyncContext,
+    private readonly resource?: string,
+  ) {}
+  accept(page: SyncPullResult): SyncPullResult | undefined {
+    if (this.finished) throw Error("SYNC_PULL_INCOMPLETE");
+    this.finished = true;
+    if (
+      page?.dream !== this.context.dream ||
+      page.digest !== this.context.digest ||
+      page.epoch !== this.context.epoch ||
+      !Array.isArray(page.objects) ||
+      (page.paused !== undefined && !Array.isArray(page.paused)) ||
+      (this.resource !== undefined && (page.objects.length !== 1 || page.paused?.length))
+    )
+      throw Error("PRIVACY_CONTEXT_CHANGED");
+    this.bytes += new TextEncoder().encode(JSON.stringify(page)).length;
+    if (this.bytes > 16 * 1024 * 1024 || this.cursors.size >= 256) throw Error("SYNC_CACHE_LIMIT");
+    for (const item of page.paused ?? []) {
+      if (
+        !syncLabel(item?.resource) ||
+        !syncLabel(item.objectId) ||
+        (item.error !== "TABLE_MODE_DISABLED" && item.error !== "RECORD_DENIED") ||
+        this.objects.has(item.resource) ||
+        this.paused.has(item.resource) ||
+        this.items.has(item.objectId)
+      )
+        throw Error("PRIVACY_CONTEXT_CHANGED");
+      if (this.items.size >= 64) throw Error("SYNC_CACHE_LIMIT");
+      const { resource, objectId, error } = item;
+      this.paused.set(resource, { resource, objectId, error });
+      // Reserve this object id across pages, including under other names.
+      this.items.set(objectId, new Set());
+    }
+    for (const part of page.objects) {
+      if (
+        !syncLabel(part?.resource) ||
+        (this.resource !== undefined && part.resource !== this.resource) ||
+        !syncLabel(part.objectId) ||
+        !Array.isArray(part.localDigests) ||
+        !part.localDigests.length ||
+        part.localDigests.length > 64 ||
+        !part.localDigests.every((d, i, all) => syncLabel(d) && (!i || d > all[i - 1]!)) ||
+        (part.kind !== "database" && part.kind !== "folder") ||
+        !Number.isSafeInteger(part.keyVersion) ||
+        part.keyVersion <= 0 ||
+        !Array.isArray(part.items) ||
+        part.items.length > (part.kind === "folder" ? 64 : 128)
+      )
+        throw Error("SYNC_PULL_INCOMPLETE");
+      let target = this.objects.get(part.resource);
+      if (!target) {
+        if (this.items.size >= 64) throw Error("SYNC_CACHE_LIMIT");
+        if (this.items.has(part.objectId) || this.paused.has(part.resource))
+          throw Error("PRIVACY_CONTEXT_CHANGED");
+        target = { ...part, localDigests: [...part.localDigests], items: [] };
+        this.objects.set(part.resource, target);
+        this.items.set(part.objectId, new Set());
+      }
+      if (
+        target.objectId !== part.objectId ||
+        target.localDigests.length !== part.localDigests.length ||
+        target.localDigests.some((d, i) => part.localDigests[i] !== d) ||
+        target.keyVersion !== part.keyVersion ||
+        target.kind !== part.kind
+      )
+        throw Error("PRIVACY_CONTEXT_CHANGED");
+      const ids = this.items.get(part.objectId)!;
+      for (const packet of part.items) {
+        const scope = packet?.scope;
+        if (
+          packet?.format !== "daydream.autosync/1" ||
+          typeof packet.nonceB64 !== "string" ||
+          packet.nonceB64.length !== 16 ||
+          typeof packet.ciphertextB64 !== "string" ||
+          packet.ciphertextB64.length < 24 ||
+          packet.ciphertextB64.length > Math.ceil((1024 * 1024 + 16) / 3) * 4 ||
+          scope?.dreamId !== page.dream ||
+          !syncLabel(scope.instanceId) ||
+          !syncLabel(scope.userId) ||
+          scope.objectId !== part.objectId ||
+          scope.keyVersion !== part.keyVersion ||
+          !Number.isSafeInteger(scope.revision) ||
+          scope.revision <= 0 ||
+          !syncLabel(scope.itemId) ||
+          ids.has(scope.itemId)
+        )
+          throw Error("SYNC_PULL_INCOMPLETE");
+        this.principal ??= { instanceId: scope.instanceId, userId: scope.userId };
+        if (
+          this.principal.instanceId !== scope.instanceId ||
+          this.principal.userId !== scope.userId
+        )
+          throw Error("PRIVACY_CONTEXT_CHANGED");
+        if (ids.size >= 4096) throw Error("SYNC_CACHE_LIMIT");
+        ids.add(scope.itemId);
+        target.items.push(packet);
+      }
+    }
+    if (page.nextCursor != null) {
+      if (!syncLabel(page.nextCursor) || this.cursors.has(page.nextCursor))
+        throw Error("SYNC_PULL_INCOMPLETE");
+      this.cursors.add(page.nextCursor);
+      this.cursor = page.nextCursor;
+      this.finished = false;
+      return;
+    }
+    return {
+      dream: page.dream,
+      digest: page.digest,
+      epoch: page.epoch,
+      objects: [...this.objects.values()],
+      paused: [...this.paused.values()],
+      nextCursor: null,
+    };
+  }
+}
+
 export function readCachedSync(
   call: Transport,
-  args: {
-    dream: string;
+  args: SyncContext & {
     resource: string;
     localDigest: string;
+    issuingModule: string;
     run?: string;
-    /** @deprecated Host-managed `SyncKeyCache` supplies keys; renderer-supplied keys are never forwarded. */
-    syncKey?: Pick<SyncKeyGrant, "version" | "keyB64">;
+    cacheRequest?: string;
   },
 ) {
-  const { dream, resource, localDigest, run } = args;
+  const { dream, digest, epoch, resource, localDigest, run, cacheRequest } = args;
   return call<{
     objectId: string;
     resource: string;
@@ -127,9 +285,13 @@ export function readCachedSync(
     items: { itemId: string; revision: number; value: unknown }[];
   }>("syncCachedRead", {
     dream,
+    digest,
+    epoch,
     resource,
     localDigest,
+    issuingModule: args.issuingModule,
     ...(run ? { run } : {}),
+    ...(cacheRequest ? { cacheRequest } : {}),
   });
 }
 
@@ -156,11 +318,6 @@ export function cloudPreferences(call: Transport) {
       openCloudManage(call, object ? { kind: "privacy", object } : { kind: "privacy" }),
     checkManage: (prompt: string) => checkManagePrompt(call, prompt),
     checkPrompt: (prompt: string) => checkPrivacyPrompt(call, prompt),
-    /**
-     * @deprecated Direct `forgetPrivacy` RPC is blocked by the server (`403 HIGHER_PRIVILEGE_REQUIRED`).
-     * Use `openCloudManage(call, { kind: "privacy", object })` and `checkManagePrompt(call, prompt)` instead.
-     */
-    forget: (object: string) => call<{ cleared: boolean }>("forgetPrivacy", { object }),
   };
 }
 
@@ -169,13 +326,14 @@ export function cloudPreferences(call: Transport) {
  * the hotel checks the independent identity page on every poll. */
 export async function startCloudSession(
   call: Transport,
-  context: RecordContext,
+  context: RecordContext & { readonly issuingModule: string },
   source: string,
   open: (prompt: CloudPrompt) => Promise<void>,
   signal?: AbortSignal,
 ) {
   const { dream, digest, version, epoch, hostSdkVersion } = context;
   const fixed = {
+    issuingModule: context.issuingModule,
     dream,
     digest,
     version,
@@ -239,9 +397,15 @@ export async function startCloudSession(
   };
   return {
     run,
-    /** @deprecated Sync keys are managed exclusively inside the host `SyncKeyCache` and never retained in the renderer. */
-    takeSyncKey(_resource: string): SyncKeyGrant | undefined {
-      return undefined;
+    async authorizeCacheRead(resource: string) {
+      const id = crypto.randomUUID();
+      const result = await request<{ authorized: boolean }>(
+        resource,
+        { kind: "authorizeCacheRead" },
+        id,
+      );
+      if (result?.authorized !== true) throw Error("SYNC_KEY_REQUIRED");
+      return id;
     },
     records: (resource: string) =>
       cloudRecords(call, context, resource, <T>(operation: unknown) =>
@@ -251,7 +415,7 @@ export async function startCloudSession(
     async close() {
       if (!active) return;
       active = false;
-      await call("endPrivacyRun", { ...fixed, run });
+      await call("endPrivacyRun", { ...fixed, source, run });
     },
   };
 }

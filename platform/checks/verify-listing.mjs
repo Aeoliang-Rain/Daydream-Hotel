@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyCatalog } from "./verify-catalog.mjs";
 
 export async function verifyListing({ rpc, db, dream }) {
   await db.query(
@@ -40,7 +41,7 @@ export async function verifyListing({ rpc, db, dream }) {
   assert.equal(stored.creator, updated.creator);
   assert.equal(stored.images[0].alt, "测试截图");
   assert.match(stored.images[0].src, /^data:image\/jpeg;base64,/);
-  const listing = (await rpc("catalog")).find((x) => x.id === dream);
+  const [listing] = await rpc("catalog", { ids: [dream], limit: 1 });
   assert.equal(listing.group, updated.group);
   assert.equal(listing.detailsAvailable, true);
   assert.match(listing.icon, /^data:image\/png;base64,/);
@@ -80,6 +81,7 @@ export async function verifyListing({ rpc, db, dream }) {
   await rpc("deleteReview", { dream, revision: after.revision });
   assert.equal((await rpc("reviews", { dream })).length, 0);
   await rpc("review", { dream, score: 4, text: "好" });
+  await verifyCatalog({ rpc, db, dream });
   await db.query("UPDATE traveler SET enabled=false WHERE subject='moderation-qa'");
   console.log(
     "Store media, public profile, revision-bound moderation, private appeal and removal OK",

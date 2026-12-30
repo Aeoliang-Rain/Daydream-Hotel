@@ -14,9 +14,9 @@
 
 - 随应用或网页提供字体文件时，保留版权、许可声明与完整许可。保留每套 OFL.txt 以及汇总的 [NOTICE.txt](NOTICE.txt)，在第三方许可入口提供可读副本。网页自托管也要让许可可访问。
 - 字体文件继续采用 OFL。不得单独销售字体，不得把字体并入其他代码许可证，也不能擅自借字体作者名义为修改版背书。
-- 源仓库保留上游完整 TTF 原件，网页与原生客户端静态包通过 WOFF2 子集与压缩产物加载：`NotoSerifSC-subset.woff2`（由 `NotoSerifSC-VF.ttf` 使用 `fontTools pyftsubset` 裁剪，原字体无 Reserved Font Name，完整保留版权与 OFL 1.1 声明）和 `JetBrainsMono-VF.woff2`（由 `JetBrainsMono-VF.ttf` 无损转换为 WOFF2，无 Reserved Font Name）；正文无衬线改用操作系统原生 UI 字体栈（`Segoe UI Variable` / `Microsoft YaHei UI` / `PingFang SC` / `Noto Sans CJK SC` / `system-ui`），不再向静态产物打包 17.7 MB 的 `NotoSansSC-VF.ttf`。
-- 字体授权只涉及字库的使用。未对“星轨云鲸”图形和文字做商标近似检索。
+- 正文使用上游完整可变字体 NotoSansSC-VF.ttf，覆盖旅者、造梦空间和酒店后台的界面及用户输入。标题使用 NotoSerifSC-subset.woff2，代码使用 JetBrainsMono-VF.woff2。两份 WOFF2 均由对应的原始 TTF 生成，保留版权及 OFL 声明。标题子集外的字形回退到随包正文。
+- 字体许可仅涉及字库的使用。
 
 ## 分发与加载
 
-上游完整 TTF 原件合计约 41.1 MiB 仅保留于源码仓供离线重新生成子集与校验；实际随 Web/桌面/Android 静态包分发的字体产物仅包含 `NotoSerifSC-subset.woff2`（约 329 KiB）与 `JetBrainsMono-VF.woff2`（约 66 KiB），合计约 395 KiB。发布更新时把字体与许可一起锁定，重新生成清单。阅读器对 PDF 内部嵌入子集的呈现可能略有差异。
+三款软件从自己的静态资源读取上述三份字体，合计约 17.3 MiB。生成静态包时会校验各字体和许可文件的 SHA-256，并随包提供许可原文。用户可以在「设置 → 声明与隐私 → 字体与许可」阅读。字体文件未包含的字形由系统回退。独立身份验证页有自己的资源和安全边界，不加载酒店登录场景。

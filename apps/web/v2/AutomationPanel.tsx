@@ -69,12 +69,14 @@ function Approval({
   persistent,
   tool,
   items,
+  more,
   done,
   report,
 }: {
   persistent: boolean;
   tool: Tool;
   items: Listing[];
+  more?: () => void;
   done: (approved: boolean) => void;
   report: (msg: string) => void;
 }) {
@@ -126,7 +128,7 @@ function Approval({
     wait(true);
     tell("");
     try {
-      const result = await post("automation", { op: "approve", id: tool.id, ...review });
+      const result = await post("automation", { op: "requestGrant", id: tool.id, ...review });
       if (result?.ok !== true) throw Error("REJECTED");
       done(true);
     } catch (e) {
@@ -191,7 +193,7 @@ function Approval({
             </div>
           ))}
           <p>
-            授权仅适用于当前账号与该版本的梦境。请确认工具可信且不会外传画面或数据。此授权不允许工具代答系统提示。
+            请在独立的「工具授权确认」窗口核对并提交。授权仅适用于当前账号与该版本的梦境。请确认工具可信且不会外传画面或数据。此授权不允许工具代答系统提示。
           </p>
           <Checkbox
             label={`已核对工具的配对编号末八位 ${code}、目标及权限范围`}
@@ -200,7 +202,7 @@ function Approval({
           />
           <div className="row">
             <Button appearance="primary" disabled={!match || busy} onClick={() => void approve()}>
-              确认授权
+              {busy ? "请在独立窗口中核对" : "前往工具授权确认"}
             </Button>
             <Button disabled={busy} onClick={() => patch({})}>
               修改范围
@@ -227,7 +229,12 @@ function Approval({
               ))}
             </Select>
           </Field>
-          <div>
+          <div className="row">
+            {more && (
+              <Button disabled={busy} onClick={more}>
+                加载更多梦境
+              </Button>
+            )}
             <Button disabled={busy || !target} onClick={() => void inspect()}>
               核对版本与声明动作
             </Button>
@@ -238,6 +245,9 @@ function Approval({
                 用于当前包 {scope.target.digest.slice(0, 12)}… 和数据代次 {scope.info.epoch}
                 。先在梦境详情中授权打开。请分别核对启动、声明动作与画面权限。
               </p>
+              {scope.info.actions.some((a) => a.localState) && (
+                <p>带本机账本的声明动作使用当前账号手动操作时的数据，具体动作和参数须单独确认。</p>
+              )}
               <ObjectSelector scope={scope} patch={patch} />
               <fieldset>
                 <legend>声明动作</legend>
@@ -295,10 +305,7 @@ function Approval({
                   只有没有私有资源与额外能力的纯展示梦境可供读取和操作。界面输入经本人确认后只填入草稿，随后停止自动化读取。
                 </p>
                 {(Object.keys(scopeLinks) as View[])
-                  .filter(
-                    (v) =>
-                      v !== "requestMicrophone" || (tool.selectedAtLogin && scope.info.microphone),
-                  )
+                  .filter((v) => v !== "requestMicrophone" || scope.info.microphone)
                   .map((v) => (
                     <div key={v}>
                       <Checkbox
@@ -384,9 +391,12 @@ function Approval({
   );
 }
 export function AutomationPanel({ account }: { account: Account }) {
-  const eligible = account.product === "traveler" && windowsClient && !!account.context;
+  const activeContext =
+    account.product === "traveler" && windowsClient ? account.context : undefined;
   const [state, set] = useState<ListingState>();
   const [items, catalog] = useState<Listing[]>([]);
+  const [offset, page] = useState(0);
+  const [more, hasMore] = useState(false);
   const [selected, choose] = useState("");
   const [msg, report] = useState("");
   const [error, fail] = useState("");
@@ -400,7 +410,7 @@ export function AutomationPanel({ account }: { account: Account }) {
     previous.current = selected;
   }, [selected]);
   useEffect(() => {
-    if (!eligible) return;
+    if (!activeContext) return;
     const control = new AbortController();
     const poller = startVisiblePoll(
       async (signal) => {
@@ -419,9 +429,15 @@ export function AutomationPanel({ account }: { account: Account }) {
     );
     void order;
     if (!account.disconnected)
-      void rpc<Listing[]>("catalog", {}, control.signal)
+      void rpc<Listing[]>("catalog", { limit: 24, offset, protocol: 5 }, control.signal)
         .then((data) => {
-          if (!control.signal.aborted) catalog(data.filter((x) => x.manifest.sdk === 5));
+          if (control.signal.aborted) return;
+          hasMore(data.length === 24);
+          catalog((old) => {
+            const entries = new Map((offset === 0 ? [] : old).map((v) => [v.id, v]));
+            for (const entry of data) if (entry.manifest.sdk === 5) entries.set(entry.id, entry);
+            return [...entries.values()];
+          });
         })
         .catch((e) => {
           if (!control.signal.aborted) report(reason(e));
@@ -430,8 +446,8 @@ export function AutomationPanel({ account }: { account: Account }) {
       poller.stop();
       control.abort();
     };
-  }, [eligible, order, account.disconnected]);
-  if (!eligible) return null;
+  }, [activeContext, order, account.disconnected, offset]);
+  if (!activeContext) return null;
   const active = state?.tools.find((t) => t.id === selected && !t.approval);
   async function apply(tool: Tool, op: Operation) {
     if (busy) return;
@@ -456,7 +472,13 @@ export function AutomationPanel({ account }: { account: Account }) {
         <h2 tabIndex={-1} ref={heading}>
           自动化授权
         </h2>
-        <Button disabled={busy} onClick={() => refresh((v) => v + 1)}>
+        <Button
+          disabled={busy}
+          onClick={() => {
+            page(0);
+            refresh((v) => v + 1);
+          }}
+        >
           刷新请求
         </Button>
       </div>
@@ -495,11 +517,17 @@ export function AutomationPanel({ account }: { account: Account }) {
           key={active.id}
           tool={active}
           persistent={
-            !active.selectedAtLogin &&
-            !!state?.persistent &&
-            state.tools.filter((t) => t.approval?.persistent).length < 2
+            !!state?.persistent && state.tools.filter((t) => t.approval?.persistent).length < 2
           }
           items={items}
+          more={
+            more
+              ? () => {
+                  hasMore(false);
+                  page((n) => n + 24);
+                }
+              : undefined
+          }
           report={report}
           done={(v) => {
             choose("");
@@ -529,7 +557,7 @@ export function AutomationPanel({ account }: { account: Account }) {
                   {g.digest.slice(0, 12)}…
                 </p>
                 {g.object && <ObjectDescription item={g.object} />}
-                {tool.selectedAtLogin && g.object && !g.active && !g.paused && (
+                {g.object && !g.active && !g.paused && (
                   <Button disabled={busy} onClick={() => void apply(tool, "changeObject")}>
                     结束当前授权，重新选择范围
                   </Button>

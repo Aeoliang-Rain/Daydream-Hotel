@@ -98,6 +98,8 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
         'historical',(SELECT coalesce(sum(octet_length(b.payload)),0) FROM record_blob b
            WHERE NOT EXISTS(SELECT 1 FROM live_digests d WHERE d.digest=b.digest)),
         'staged',(SELECT coalesce(sum(c.bytes),0) FROM attachment_chunk c JOIN attachment a ON a.id=c.file_id WHERE a.committed IS NULL),
+        'reservedChunks',(SELECT coalesce(sum(bytes),0) FROM
+           (SELECT object_key,max(bytes) AS bytes FROM chunk_staging GROUP BY object_key) staged),
         'audit',pg_total_relation_size('event_log'),
         'metadata',pg_total_relation_size('checkpoint')+pg_total_relation_size('checkpoint_seal')+
          pg_total_relation_size('checkpoint_mirror')+pg_total_relation_size('checkpoint_health')+
@@ -116,20 +118,10 @@ pub(crate) async fn report(t: &Transaction<'_>, disk: &Volume, v: &Value) -> Res
     // pg_database_size walks the whole database directory. Never repeat
     // that walk on every interactive filter change. The newest hourly
     // reading is already scoped to this volume and sorted newest first.
-    // Older clients expect a number even before the first sample.
     let latest = &metrics["trend"][0];
-    let (bytes, hour) = if let Some(size) = latest["database"].as_i64() {
-        (Some(size), latest["at"].clone())
-    } else if v["allowPendingDatabaseSize"] == true {
-        (None, Value::Null)
-    } else {
-        let live: i64 = t
-            .query_one("SELECT pg_database_size(current_database())", &[])
-            .await?
-            .get(0);
-        (Some(live), Value::Null)
-    };
-    metrics["bytes"] = json!(bytes);
+    let bytes = latest["database"].clone();
+    let hour = latest["at"].clone();
+    metrics["bytes"] = bytes;
     metrics["databaseHour"] = hour;
     out["metrics"] = metrics;
     out["target"] = json!(

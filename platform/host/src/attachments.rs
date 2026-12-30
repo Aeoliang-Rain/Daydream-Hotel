@@ -22,14 +22,12 @@ const LIMITS: Limits = Limits {
 
 struct Paths<'a> {
     owner: &'a str,
-    old_key: &'a str,
-    legacy: std::path::PathBuf,
     scoped: std::path::PathBuf,
 }
 impl<'a> Paths<'a> {
     fn for_key(vault: &Vault, key: &'a str) -> Result<Self> {
-        let (owner, old_key) = key.split_once('-').ok_or(INVALID)?;
-        if [owner, old_key]
+        let (owner, object) = key.split_once('-').ok_or(INVALID)?;
+        if [owner, object]
             .iter()
             .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         {
@@ -37,27 +35,17 @@ impl<'a> Paths<'a> {
         }
         let paths = Self {
             owner,
-            old_key,
-            legacy: vault.file(&format!("attachment-{old_key}"))?,
             scoped: vault.db.dir.join(format!("attachment-{key}")),
         };
-        if paths.scoped.is_symlink() || paths.legacy.is_symlink() {
+        if paths.scoped.is_symlink() {
             return Err(DAMAGED);
         }
         Ok(paths)
     }
-    fn current(&self) -> Result<&std::path::Path> {
-        if self.scoped.try_exists().map_err(|_| STORAGE)? {
-            Ok(&self.scoped)
-        } else {
-            Ok(&self.legacy)
-        }
-    }
 }
 
 // Called under records.lock. Counting directory entries needs no decryptions
-// and no mutable side index. Legacy objects count against the profile until
-// their first replacement identifies the owner. Other profiles are separate.
+// and no mutable side index. Each profile has its own directory.
 struct Remaining {
     quota: u64,
     staging: u64,
@@ -69,7 +57,7 @@ impl Remaining {
         let mut dream = 0u64;
         let mut profile = 0u64;
         let mut old = 0;
-        let current = paths.current()?;
+        let current = paths.scoped.as_path();
         for entry in fs::read_dir(&db.dir).map_err(|_| STORAGE)? {
             let entry = entry.map_err(|_| STORAGE)?;
             let name = entry.file_name();
@@ -142,7 +130,7 @@ fn write_frame(db: &Store, out: &mut File, v: &Value, remaining: &mut Remaining)
 impl Vault {
     pub(super) fn read_folder_file(&self, k: &str) -> Result<(Value, Vec<u8>)> {
         let paths = Paths::for_key(self, k)?;
-        let mut file = File::open(paths.current()?).map_err(|e| {
+        let mut file = File::open(&paths.scoped).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 "NOT_FOUND"
             } else {
@@ -151,7 +139,7 @@ impl Vault {
         })?;
         let mut header = read_frame(&self.db, &mut file)?;
         let size = header["size"].as_u64().ok_or(DAMAGED)?;
-        if (header["key"] != k && header["key"] != paths.old_key)
+        if header["key"] != k
             || header["scope"] != self.db.label
             || header["version"] != 1
             || !(1..=MAX as u64).contains(&size)
@@ -200,7 +188,7 @@ impl Vault {
             _ => return Err("LOCAL_WRITE_CONFLICT"),
         }
         let Some((meta, data)) = next else {
-            return fs::remove_file(paths.current()?).map_err(|_| STORAGE);
+            return fs::remove_file(&paths.scoped).map_err(|_| STORAGE);
         };
         if !(1..=MAX).contains(&data.len()) {
             return Err("OBJECT_LIMIT");
@@ -225,11 +213,6 @@ impl Vault {
             }
             file.sync_all().map_err(|_| STORAGE)?;
             drop(file);
-            // Adopt a legacy file only once the new frames are ready. It
-            // remains readable under its new name even if publication fails.
-            if previous.is_some() && paths.current()? == paths.legacy {
-                fs::rename(&paths.legacy, &paths.scoped).map_err(|_| STORAGE)?;
-            }
             fs::rename(&temp, &paths.scoped).map_err(|_| STORAGE)
         })();
         if result.is_err() {
@@ -397,36 +380,18 @@ mod tests {
     }
 
     #[test]
-    fn existing_unprefixed_attachment_survives_quota_failure_and_moves_on_success() {
+    fn failed_replacement_preserves_original_and_rejects_cross_dream_substitution() {
         let vault = vault();
         let key = id("one", "old object");
         let paths = Paths::for_key(&vault, &key).unwrap();
         let data = b"older bytes";
         let before = json!({"revision": "old", "value": {}});
-        fs::create_dir_all(&vault.db.dir).unwrap();
-        let mut file = File::create_new(&paths.legacy).unwrap();
-        let mut remaining = Remaining {
-            quota: u64::MAX,
-            staging: u64::MAX,
-        };
-        write_frame(
-            &vault.db,
-            &mut file,
-            &json!({
-                "version":1, "scope":vault.db.label, "key":paths.old_key, "meta":before,
-                "size":data.len(), "hash":sha(data),
-            }),
-            &mut remaining,
-        )
-        .unwrap();
-        write_frame(
-            &vault.db,
-            &mut file,
-            &json!(URL_SAFE_NO_PAD.encode(data)),
-            &mut remaining,
-        )
-        .unwrap();
-        drop(file);
+        vault.replace_folder_file(&key, None, Some((&before, data))).unwrap();
+        let other = id("two", "old object");
+        let copy = Paths::for_key(&vault, &other).unwrap();
+        fs::copy(&paths.scoped, &copy.scoped).unwrap();
+        assert_eq!(vault.read_folder_file(&other), Err(DAMAGED));
+        fs::remove_file(copy.scoped).unwrap();
         let after = json!({"revision": "updated", "value": {}});
         let larger = vec![3; 128 * 1024];
         let limited = Limits {
@@ -438,7 +403,7 @@ mod tests {
             vault.replace_with_limits(&key, Some("old"), Some((&after, &larger)), limited),
             Err("LOCAL_QUOTA")
         );
-        assert!(paths.legacy.exists());
+        assert!(paths.scoped.exists());
         assert_eq!(
             vault.read_folder_file(&key).unwrap(),
             (before, data.to_vec())
@@ -446,7 +411,6 @@ mod tests {
         vault
             .replace_folder_file(&key, Some("old"), Some((&after, &larger)))
             .unwrap();
-        assert!(!paths.legacy.exists());
         assert_eq!(vault.read_folder_file(&key).unwrap(), (after, larger));
         vault
             .replace_folder_file(&key, Some("updated"), None)

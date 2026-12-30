@@ -168,12 +168,11 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
     );
 
     await waitFor(() => {
-      expect(
-        screen.getByText("本机权限（16 项）仅适用于 Windows / Android 原生客户端"),
-      ).toBeTruthy();
+      expect(screen.getByLabelText("本机逐项权限状态")).toBeTruthy();
     });
     expect(screen.queryByText("仅本机客户端")).toBeNull();
-    expect(screen.getByText(/网页版只管理云端权限/)).toBeTruthy();
+    expect(screen.getByText(/网页版也可分别管理云端和本机权限/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "管理本机权限" })).toBeTruthy();
     expect(screen.queryByText(/鉴权|业务前端/)).toBeNull();
     expect(screen.queryByLabelText("通知（普通）：仅本机客户端")).toBeNull();
 

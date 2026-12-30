@@ -103,7 +103,7 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     # Keep the standalone packager in sync with the traveler-only Gradle overlay.
     permission_overlay = ET.parse(source.parent / "traveler/AndroidManifest.xml")
     private_permissions = {"android.permission." + name for name in (
-        "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "RECORD_AUDIO", "CAMERA", "USE_BIOMETRIC")}
+        "ACCESS_NETWORK_STATE", "ACCESS_COARSE_LOCATION", "ACCESS_FINE_LOCATION", "RECORD_AUDIO", "CAMERA", "USE_BIOMETRIC")}
     if product == "traveler":
         for entry in permission_overlay.getroot():
             if entry.tag == "uses-feature" and entry.get(ns + "required") == "false":
@@ -191,6 +191,11 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         assert archive.testzip() is None
         assert archive.read("assets/notice.json") == (Path(web) / "notice.json").read_bytes()
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()
+        for name in ("NOTICE.txt", "NotoSansSC-OFL.txt", "NotoSerifSC-OFL.txt", "JetBrainsMono-OFL.txt"):
+            assert archive.read("assets/" + name) == (Path(web) / name).read_bytes(), name
+        for pattern in ("NotoSansSC-VF-*.ttf", "NotoSerifSC-subset-*.woff2", "JetBrainsMono-VF-*.woff2"):
+            (font,) = (Path(web) / "assets").glob(pattern)
+            assert archive.read("assets/assets/" + font.name) == font.read_bytes(), font.name
         for asset in ("device/worker.js", "device/device.js", "device/device_bg.wasm"):
             assert archive.read("assets/" + asset) == (Path(web) / asset).read_bytes()
         for snippet in sorted((Path(web) / "device/snippets").rglob("*")):

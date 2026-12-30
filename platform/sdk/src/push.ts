@@ -12,7 +12,10 @@ export type NotificationCategory = {
 };
 export type NotificationState = Partial<Record<NotificationKind, string>>;
 export type NotificationPreference = {
+  /** Long-term allows. A mode in neither list is eligible for an on-demand prompt. */
   kinds: NotificationKind[];
+  /** An explicit refusal also takes precedence over an interactive login preset. */
+  denied?: NotificationKind[];
   muted: boolean;
   from: number;
   to: number;
@@ -25,6 +28,8 @@ export type NotificationSettings = {
   category: NotificationCategory;
   preference?: NotificationPreference;
   state: NotificationState;
+  /** Present on save. Only these modes of this category were cleared. */
+  cleared?: NotificationKind[];
 };
 export type PushDevice = {
   selected: PushChannel | null;
@@ -66,6 +71,7 @@ export const notifications = {
   send: (category: string, member?: string) =>
     action("send", { category, ...(member ? { member } : {}) }),
   schedule: (category: string, at: number) => action("schedule", { category, at }),
-  cancel: (id: string) => action("cancel", { id }),
-  listScheduled: () => action("listScheduled", {}),
+  cancel: (id: string, category?: string) =>
+    action("cancel", { id, ...(category ? { category } : {}) }),
+  listScheduled: (category?: string) => action("listScheduled", category ? { category } : {}),
 };

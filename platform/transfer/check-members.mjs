@@ -1,18 +1,9 @@
 // Disposable signed publication and synthetic identities from check-recovery only.
 import assert from "node:assert/strict";
-import { createHash, randomBytes, sign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { businessLayer } from "../checks/business.mjs";
+import { currentProgram, stageProgram } from "../checks/program-fixture.mjs";
 import { fixtureSource } from "../checks/verify-source.mjs";
-const canonical = (v) =>
-  Array.isArray(v)
-    ? v.map(canonical)
-    : v && typeof v === "object"
-      ? Object.fromEntries(
-          Object.keys(v)
-            .sort()
-            .map((k) => [k, canonical(v[k])]),
-        )
-      : v;
 
 export async function verifyMembers({
   db,
@@ -40,44 +31,22 @@ export async function verifyMembers({
   };
   const publish = async ({ source, dream }, base) => {
     const version = base ? "2.0.0" : "1.0.0";
-    const manifest = JSON.parse(
-      readFileSync(new URL("../examples/keepsake/dream.json", import.meta.url), "utf8"),
-    );
-    Object.assign(manifest, {
-      version,
-      resources: [],
-      members: [{ layer: "main", directory: true, select: true }],
-    });
+    const manifest = currentProgram({ version, title: "名录" });
+    manifest.resources = [];
+    manifest.members = [{ layer: "main", directory: true, select: true }];
     manifest.requirements.required = ["content.read"];
-    manifest.requirements.localState = undefined;
-    const meta = structuredClone(manifest);
-    for (const layer of Object.values(meta.layers)) layer.body = undefined;
-    const digest = createHash("sha256")
-      .update(JSON.stringify(canonical(meta)))
-      .digest("hex");
-    const revision = randomBytes(20).toString("hex");
-    const signature = sign(
-      null,
-      Buffer.from(["ddh-program-v1", instance, dream, revision, source, digest].join("\n")),
-      builder.privateKey,
+    // A second real frontend lacks a directory declaration. Sharing a local
+    // dependency never gives it the directory rights of the first one.
+    manifest.layers.large = { ...manifest.layers.main, label: "大字名录" };
+    manifest.layers.bridge = businessLayer(manifest, [
+      { intent: "member.me", operation: "members.me", input: {}, display: "all" },
+      { intent: "directory.list", operation: "members.list", input: {}, display: "all" },
+      { intent: "directory.chosen", operation: "members.pick", input: {}, display: "all" },
+    ]);
+    const pkg = await stageProgram(
+      { rpc, db, builder, instance },
+      { dream, source, revision: randomBytes(20).toString("hex"), pkg: manifest },
     );
-    await db.query(
-      "INSERT INTO edition(dream_id,digest,version,revision,sdk,manifest,signature) VALUES($1,$2,$3,$4,5,$5,$6)",
-      [dream, digest, version, revision, manifest, signature],
-    );
-    await db.query(
-      "INSERT INTO build_job(dream_id,digest,revision,status) VALUES($1,$2,$3,'verified')",
-      [dream, digest, revision],
-    );
-    const pkg = {
-      dream,
-      digest,
-      version,
-      sdk: 5,
-      manifestVersion: 1,
-      protocolVersion: 5,
-      hostSdkVersion: "0.5.1",
-    };
     await studio("publish", { ...pkg, base, policy: "compatible" });
     return pkg;
   };
