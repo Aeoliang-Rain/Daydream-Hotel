@@ -286,6 +286,7 @@ async fn same_address_after_link_change_drops_old_bytes_and_needs_a_new_grant() 
         let slot = Slot::bind(
             Gate {
                 cookie: HeaderValue::from_static("example=session"),
+                #[cfg(any(windows, target_os = "android"))]
                 services: profiles::trust::Services::initial("https://example.invalid"),
                 endpoint: format!("http://localhost:{gate}"),
                 http: reqwest::Client::builder().no_proxy().build().unwrap(),
