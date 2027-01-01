@@ -345,9 +345,18 @@ async fn five_preset_profiles_and_offline_notes_survive_process_restart() {
         );
         assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
     }
-    assert_eq!(
-        dir.canonicalize().unwrap(),
-        temp.canonicalize().unwrap().join(dir.file_name().unwrap())
-    );
-    fs::remove_dir_all(dir).unwrap();
+    // Windows can briefly keep a sharing lock after both child processes
+    // have exited. Retry only removal, never a phase or a failed assertion.
+    let expected = temp.canonicalize().unwrap().join(dir.file_name().unwrap());
+    for attempt in 0.. {
+        assert_eq!(dir.canonicalize().unwrap(), expected);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(32) && attempt < 40 => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => panic!("account test directory cleanup: {e}"),
+        }
+    }
+    assert!(!dir.try_exists().unwrap());
 }
