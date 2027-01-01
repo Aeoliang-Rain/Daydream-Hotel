@@ -68,7 +68,7 @@ class CommandLine(unittest.TestCase):
         self.pin = self.invoke("pin", "--manifest", self.manifest).decode().strip()
         self.opts = ("--manifest", self.manifest, "--pin", self.pin, "--store", self.store)
         self.partial = {
-            "schema": 1,
+            "schema": 2,
             "candidate": self.pin,
             "case": "W02",
             "phase": "self",
@@ -102,6 +102,7 @@ class CommandLine(unittest.TestCase):
 
     def test_missing_and_partial_records(self):
         plan = json.loads(self.invoke("plan", "--case", "W02"))
+        self.assertEqual(plan["schema"], 2)
         self.assertEqual(plan["target"]["site"], "universal")
         empty = json.loads(self.invoke("report", *self.opts, "--require-records", code=1))
         self.assertFalse(self.store.exists())
@@ -128,6 +129,67 @@ class CommandLine(unittest.TestCase):
         report = json.loads(self.invoke("report", *self.opts))
         self.assertEqual(report["rows"]["W02"]["self"]["attempts"], [result])
         self.assertIn("未验证", self.invoke("report", *self.opts, "--text").decode())
+
+    def test_obsolete_observations_rejected_on_ingest_and_archive_read(self):
+        old = {**self.partial, "schema": 1}
+        self.collect(old, 2)
+        self.assertFalse(self.store.exists())
+        self.store.mkdir()
+        (self.store / "candidate.sha256").write_bytes(self.pin.encode())
+        raw = json.dumps(old, sort_keys=True, separators=(",", ":"))
+        (self.store / f"{sha(raw)}.json").write_bytes(raw.encode())
+        self.invoke("report", *self.opts, code=2)
+        self.collect(self.partial, 2)
+        self.assertEqual(len(list(self.store.glob("*.json"))), 1)
+
+    def test_native_request_import_is_strict_and_does_not_sign_off(self):
+        plan = json.loads(self.invoke("plan", "--case", "N01"))
+        step = next(item for item in plan["steps"] if item["key"] == "manual.B.native-access")
+        self.assertEqual(step["access"], "start")
+        event = {
+            "step": "manual.B.native-access",
+            "seq": 50,
+            "product": "traveler",
+            "result": "in-app-without-inner-certificate",
+            "changes": 0,
+            "actor": "B",
+            "account": 2,
+            "trace": 3,
+            "hotel": 4,
+            "origin": 5,
+            "route": [6, 7, 8],
+        }
+        run = {
+            **self.partial,
+            "case": "N01",
+            "architecture": "windows",
+            "site": "native",
+            "device": {"kind": "harness", "runtime": "windows"},
+            "artifacts": {"server": sha("synthetic server")},
+            "events": [event],
+        }
+        self.collect(run, 2)
+        request = {
+            "id": 1,
+            "scope": "start",
+            "trace": 3,
+            "account": 2,
+            "route": [6, 7, 8],
+            "generation": 9,
+            "transport": "entry-https-only",
+            "decision": "authorized",
+        }
+        event["requests"] = [{**request, "credential": "private-input"}]
+        self.collect(run, 2)
+        self.assertFalse(self.store.exists())
+        event["requests"] = [request]
+        self.assertEqual(json.loads(self.collect(run))["status"], "unverified")
+        request["transport"] = "nested-tls"
+        result = json.loads(self.collect({**run, "run": sha("other")}))
+        self.assertEqual(result["status"], "failed")
+        report = json.loads(self.invoke("report", *self.opts, "--require-records", code=1))
+        self.assertEqual(report["rows"]["N01"]["self"]["status"], "failed")
+        self.assertEqual(len(report["outstanding"]), 48)
 
     def test_malformed_input_not_echoed_or_stored(self):
         self.invoke("collect", *self.opts, raw=b"private-input", code=2)
@@ -181,6 +243,7 @@ class CommandLine(unittest.TestCase):
         self.invoke(*args, raw=out.replace(b"chromium", b"firefox"), code=2)
         self.assertFalse(self.store.exists())
         row = json.loads(self.invoke(*args, raw=out))
+        self.assertEqual(row["schema"], 2)
         self.assertEqual(row["status"], "support-only")
         report = json.loads(self.invoke("report", *self.opts, "--require-records", code=1))
         self.assertEqual(report["support"], [row])

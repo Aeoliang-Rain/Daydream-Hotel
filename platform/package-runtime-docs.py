@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the offline manual for the flat Linux runtime archive."""
 
+import hashlib
 import os
 from pathlib import Path
 import posixpath
@@ -28,8 +29,20 @@ FILES = {
 LOCAL = {
     **FILES,
     "platform/release.json": "release.json",
-    "platform/native-tunnel.conf": "native-tunnel.conf",
+    "platform/edge.conf": "edge.conf",
     "LICENSE": "LICENSE",
+}
+KIT = {
+    "LICENSE": "LICENSE",
+    **{f"platform/transfer/deploy/{name}": name for name in (
+        "release.py", "routes.py", "entry.py", "entry.example.json", "README.md",
+        "hotel.env.example", "daydream-hotel.service", "routes.disabled.json", "routes.example.json",
+    )},
+    **{f"platform/{name}": name for name in (
+        "builder-role.sql", "builder.md", "forge-site.conf",
+        "daydream-compiler.socket", "daydream-builder.service",
+    )},
+    "platform/daydream-compiler.template.service": "daydream-compiler@.service",
 }
 LINK = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
 
@@ -60,6 +73,20 @@ def source_path(name):
     if path.resolve(strict=True) != path:
         raise ValueError(f"not a plain source path: {name}")
     return path
+
+
+def check_sources(tools, runtime):
+    """Compare the kit and unmodified runtime inputs with this trusted checkout."""
+    if set(tools) != {"BUILD", *KIT.values()}:
+        raise ValueError("deployment kit does not match the source inventory")
+    for source, name in KIT.items():
+        if tools[name] != hashlib.sha256(source_path(source).read_bytes()).hexdigest():
+            raise ValueError(f"deployment source mismatch: {name}")
+    for source, name in LOCAL.items():
+        if name.endswith(".md"):
+            continue  # The offline manual rewrites links when packaging.
+        if runtime[name] != hashlib.sha256(source_path(source).read_bytes()).hexdigest():
+            raise ValueError(f"runtime source mismatch: {name}")
 
 
 def render(source, text, repo):

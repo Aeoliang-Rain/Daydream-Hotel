@@ -1,22 +1,25 @@
 """Validate observations independently of the runner. Never infer a missing step."""
 
-from functools import lru_cache
 from hashlib import sha256
 
 from candidate import REVISION, choice, digest, fields, fingerprint, number, require
 from scenarios import CASES, CREATORS, PRODUCTS, artifacts, steps, target
 
+OBSERVATION_SCHEMA = 2
 PHASES = ("self", "review")
 BROWSERS = ("chromium", "firefox", "webkit", "other-browser")
 NATIVE = ("windows", "android")
 TOOLS = (
     "invite-ui",
-    "native-tunnel",
+    "native-access",
     "web-confirm",
     "web-external",
+    "web-invite-login",
+    "web-invite-container",
     "creator-api",
     "catalog",
     "compose-install",
+    "linux-install",
     "edge",
 )
 COMMON = (
@@ -32,7 +35,12 @@ COMMON = (
     "services",
 )
 METRICS = ("startupMs", "peakRssBytes", "frames", "frameWindowMs", "updateMs")
-RESULTS = {step.result for case in CASES for step in steps(case)}
+PLANS = {
+    case: {step.key: (index, step) for index, step in enumerate(steps(case))} for case in CASES
+}
+ACCESS = {step.access for plan in PLANS.values() for _, step in plan.values() if step.access}
+ACCESS.add("public")
+RESULTS = {step.result for plan in PLANS.values() for _, step in plan.values()}
 RESULTS.update(
     (
         "wrong-account",
@@ -44,11 +52,6 @@ RESULTS.update(
         "replayed",
     )
 )
-
-
-@lru_cache(maxsize=len(CASES))
-def catalog(case):
-    return {step.key: (index, step) for index, step in enumerate(steps(case))}
 
 
 def equipment(data, runtimes):
@@ -71,7 +74,7 @@ def environment(data):
         required = set()
     elif case == "defaults":
         runtimes = ("server",)
-        required = {"hotel", "identity"}
+        required = {"hotel", "identity", "route"}
     else:
         cell = target(case)
         require(
@@ -116,14 +119,48 @@ def environment(data):
     return sorted(limits), sorted(gaps)
 
 
+def validate_route(route):
+    require(type(route) is list and len(route) == 3, "invalid-route")
+    for alias in route:
+        number(alias, 1, 65535)
+
+
+def validate_requests(event, expected, seen, bind, check):
+    """Check each native authorization against the current operation and account."""
+    requests = event["requests"]
+    require(type(requests) is list, "invalid-requests")
+    check(bool(requests), "missing-request")
+    for request in requests:
+        fields(
+            request,
+            ("id", "scope", "trace", "account", "route", "generation", "transport", "decision"),
+        )
+        for name in ("id", "trace", "account", "generation"):
+            number(request[name], 1, 65535)
+        validate_route(request["route"])
+        choice(request["scope"], ACCESS)
+        choice(request["transport"], ("entry-https-only", "nested-tls", "unverified", "plaintext"))
+        choice(request["decision"], ("authorized", "denied", "skipped"))
+        # IDs identify observed authorization decisions, never service credentials.
+        check(request["id"] not in seen, "reused-request")
+        seen.add(request["id"])
+        check(request["scope"] == expected.access, "request-scope")
+        for name in ("trace", "account", "route"):
+            check(request[name] == event[name], f"request-{name}")
+        bind("generation", expected.flow, request["generation"])
+        check(request["transport"] == "entry-https-only", "request-transport")
+        check(request["decision"] == "authorized", "request-authorization")
+
+
 def validate_events(data, manifest):
     case = data["case"]
-    plan = catalog(case)
+    plan = PLANS[case]
     events = data["events"]
     require(type(events) is list and len(events) <= len(plan), "invalid-events")
     previous, sequence = -1, 0
     observed, failures = set(), []
     bindings, inverse = {}, {}
+    requests = set()
     for event in events:
         require(type(event) is dict, "invalid-event")
         key = event.get("step")
@@ -132,6 +169,8 @@ def validate_events(data, manifest):
         names = ["step", "seq", "product", "result", "changes"]
         if expected.flow:
             names += ["actor", "account", "trace", "hotel", "origin", "route"]
+        if expected.access:
+            names += ["requests"]
         if expected.marker:
             names += ["marker", "owner"]
         if expected.release:
@@ -171,10 +210,11 @@ def validate_events(data, manifest):
             bind("account", expected.actor, event["account"], True)
             bind("trace", expected.flow, event["trace"], True)
             route = event["route"]
-            require(type(route) is list and len(route) == 3, "invalid-route")
+            validate_route(route)
             for dimension, alias in zip(("proxy", "header", "cookie"), route, strict=True):
-                number(alias, 1, 65535)
                 bind(f"{expected.product}-{dimension}", expected.actor, alias, True)
+            if expected.access:
+                validate_requests(event, expected, requests, bind, check)
         if expected.marker:
             choice(event["owner"], ("A", "B"))
             check(event["owner"] == expected.actor, "owner")
@@ -232,7 +272,7 @@ def evaluate(data, manifest):
         if case in CREATORS:
             required += ["publisher"]
         fields(data, required + ["artifacts", "events"], ("blocked", "metrics"))
-    number(data["schema"], 1, 1)
+    number(data["schema"], OBSERVATION_SCHEMA, OBSERVATION_SCHEMA)
     require(data["candidate"] == fingerprint(manifest), "wrong-batch")
     choice(data["phase"], PHASES)
     for name in ("operator", "run", "conditions"):

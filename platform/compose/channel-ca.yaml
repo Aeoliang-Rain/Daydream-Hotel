@@ -1,7 +1,7 @@
 # Optional root used by the server-side account connection to the TLS edge.
 # The installer accepts a single public CA certificate, never a private key.
 services:
-  init:
+  init: &channel
     environment:
       DDH_WEB_CA: mounted
     volumes:
@@ -10,3 +10,4 @@ services:
         target: /run/channel/ca.pem
         read_only: true
         bind: { create_host_path: false }
+  startup: *channel

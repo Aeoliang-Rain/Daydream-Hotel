@@ -44,6 +44,14 @@ For a withdrawn edition, an authorized creator can obtain a new source approval 
 
 The local endpoint supports Git smart HTTP with a 16 MiB limit per request or response, four concurrent transfers per hop, and at most 12 explicitly named writable refs per grant. It rejects deletion, signed push envelopes, push options and mixed unauthorized updates. Keep protected branch policies active in Forgejo. Git LFS and SSH are outside this endpoint.
 
+## Native community in Studio for Windows
+
+Set `FORGEJO_UI_ORIGIN` to a dedicated HTTPS origin and use it as Forgejo's canonical `ROOT_URL` with a trailing slash. Keep the private HTTP listener on loopback. Compose accepts `DDH_FORGEJO_UI_DOMAIN` and constructs the origin with the public port. For native use alone the origin identifies the isolated renderer and repository service. It needs neither a public listener nor a separate certificate.
+
+Studio uses the signed-in account's product connection. Its local Rust backend opens one isolated WebView2 window at a time and obtains a short-lived window credential at `/client/forge-ui`. The hotel checks the current Studio session and creator status. The upstream Forgejo UI still requires its own account, MFA and repository permissions. Its cookie jar is private to this window. Requests stay on the chosen community origin. File transfers have a 16 MiB request limit and a 64 MiB response limit in the native renderer. Shared workers cannot access the window credential. Forgejo uses its built-in notification polling in this view, so updates may arrive later than in a browser with shared workers. WebSocket traffic uses the separate authenticated `/client/forge-socket` route. A failed operation must not retry directly against Forgejo.
+
+Test login, forms, CSRF, repository access, redirects, uploads, downloads and realtime channels with an isolated instance. Sign out or withdraw creator access and check both the old window and active streams. A community session supplies neither a Git credential nor permission to publish private code.
+
 ## Optional Studio web community
 
 Leave `ENABLE_FORGEJO_WEB` unset unless this instance supports an independent community origin. The Studio website and Forgejo remain optional. The website uses its own dedicated host at the hotel ingress. Do not expose the underlying repository service or share a community hostname with a product, login page, project, or third-party content server.

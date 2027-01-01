@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Render a private TLS edge for selected products, with explicit browser opt-in."""
+"""Render a filtered product edge, with explicit browser and local HTTP opt-in."""
 
 import argparse
 import html
 import http.client
 import json
 import os
-import ssl
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,7 +16,7 @@ from uuid import UUID
 
 PRODUCTS = ("traveler", "studio", "admin")
 MAX_INFO = 4 * 1024 * 1024
-UPGRADE = "ddh-identity-tls-v1"
+KEY = re.compile(r"[0-9a-f]{64}")
 EXTENSION = "firefox-container"
 DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 ASSET = r"(?:device|assets)/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:js|wasm|ttf|woff2?|css|svg|png|webp|ico|jpg)"
@@ -46,38 +46,19 @@ def listen(origin):
     return hostname, port
 
 
-def identity_tls(env):
-    """Check the selected leaf, key, dates and SAN without a network listener.
-
-    The installed chain is the pin for this local check. The public probe
-    separately verifies the actual tunnel with the operator's trust roots.
-    """
-    chain = env.get("IDENTITY_TLS_CHAIN")
-    key = env.get("IDENTITY_TLS_KEY")
-    if not chain and not key:
-        return False
-    if not all(p and Path(p).is_file() and os.access(p, os.R_OK) for p in (chain, key)):
-        raise SystemExit("both gateway TLS files must be readable")
-    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server.load_cert_chain(chain, key, password="")
-    client = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    client.hostname_checks_common_name = False
-    client.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
-    client.load_verify_locations(cafile=chain)
-    inbound, outbound = ssl.MemoryBIO(), ssl.MemoryBIO()
-    peer = client.wrap_bio(inbound, outbound, server_hostname=env["IDENTITY_ORIGIN"][8:].split(":")[0])
-    identity = server.wrap_bio(outbound, inbound, server_side=True)
-    for _ in range(8):
-        try:
-            peer.do_handshake()
-            identity.do_handshake()
-            return True
-        except ssl.SSLWantReadError:
-            try:
-                identity.do_handshake()
-            except ssl.SSLWantReadError:
-                pass
-    raise SystemExit("gateway TLS handshake incomplete")
+def gateway_key(config):
+    """Read the operator's local gateway credential, never a client setting."""
+    path = Path(config["gateway"]["keyFile"])
+    demand(path.is_absolute() and path.resolve(strict=True) == path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as file:
+        info = os.fstat(file.fileno())
+        demand(stat.S_ISREG(info.st_mode))
+        if os.name == "posix":
+            demand(info.st_uid in (0, os.geteuid()) and stat.S_IMODE(info.st_mode) in (0o400, 0o600))
+        key = file.read(66).decode("ascii").removesuffix("\n")
+        demand(KEY.fullmatch(key))
+        return key
 
 
 def bounded(response, limit):
@@ -151,13 +132,11 @@ def probe(node, policy=None):
             demand(info["modes"] == info["nativeModes"] == expected)
             demand(info["loginRevision"] == policy["loginRevision"])
             demand(expected or node["product"] != "admin")
-            demand(info["nativeIdentityTransport"] == (
-                "tunnel" if "internal" in node["methods"] else "direct"
-            ))
+            demand("nativeIdentityTransport" not in info)
         conn.request("GET", "/")
         response = conn.getresponse()
         if node["runtime"] == "off":
-            demand(response.status == 404)
+            demand(response.status == 404 and "architecture" not in info)
             return info["approvalOrigin"], []
         demand(info["architecture"] == node["runtime"] and info["site"] == node["site"])
         demand(
@@ -175,17 +154,21 @@ def probe(node, policy=None):
         conn.close()
 
 
-def server(origin, body, bind=None, dedicated=False):
+def server(origin, body, bind=None, dedicated=False, *, gateway=False):
     host, port = listen(origin)
     address = bind or f"127.0.0.1:{port}"
+    trust = ('if ($ddh_gateway != 1) { return 403; }' if gateway else
+             f'if ($ssl_server_name != {host}) {{ return 421; }}')
     return f"""server {{
-  listen {address} ssl;
+  listen {address}{'' if gateway else ' ssl'};
   server_name {host};
   access_log off;
   error_log /dev/null crit;
   if ($host != {host}) {{ return 421; }}
-  if ($ssl_server_name != {host}) {{ return 421; }}
+  {trust}
   if ($http_host != {origin[8:]}) {{ return 421; }}
+  if ($http_x_identity_transport != "") {{ return 400; }}
+  if ($http_x_hotel_privacy_transport != "") {{ return 400; }}
   client_max_body_size 1m;
   client_header_timeout 10s;
   client_body_timeout 15s;
@@ -201,12 +184,24 @@ def server(origin, body, bind=None, dedicated=False):
 """
 
 
-def defaults(ports, bind=None):
+def defaults(ports, bind=None, gateway=None):
+    if gateway is not None:
+        # Only Compose passes a container bind. Native installations are
+        # loopback-only, including the optional fixed product listeners.
+        return "".join(
+            f"server {{ listen {local_bind(p, bind)} default_server; server_name _; "
+            "access_log off; error_log /dev/null crit; return 421; }\n"
+            for p in (gateway["port"], *gateway.get("productPorts", {}).values())
+        )
     addresses = [bind] if bind else [f"127.0.0.1:{p}" for p in sorted(ports)]
     return "".join(
-        f"server {{ listen {a} ssl default_server; server_name _; access_log off; ssl_reject_handshake on; return 421; }}\n"
+        f"server {{ listen {a} ssl default_server; server_name _; access_log off; error_log /dev/null crit; ssl_reject_handshake on; return 421; }}\n"
         for a in addresses
     )
+
+
+def local_bind(port, bind):
+    return str(port) if bind is not None else f"127.0.0.1:{port}"
 
 
 def cookie_map(name, variable):
@@ -225,10 +220,11 @@ def cookie_map(name, variable):
 def maps(identity=False):
     text = """server_names_hash_bucket_size 512;
 proxy_headers_hash_bucket_size 128;
+large_client_header_buffers 4 16k;
 limit_req_zone $binary_remote_addr zone=ddh_requests:10m rate=60r/s;
 limit_req_zone $binary_remote_addr zone=ddh_login:10m rate=5r/s;
 limit_conn_zone $binary_remote_addr zone=ddh_connections:10m;
-map $http_upgrade $ddh_connection { default ""; ddh-identity-tls-v1 upgrade; }
+map $http_upgrade $ddh_connection { default ""; websocket upgrade; }
 """
     for product in PRODUCTS:
         jar = ""
@@ -259,9 +255,9 @@ map $http_upgrade $ddh_connection { default ""; ddh-identity-tls-v1 upgrade; }
 COMMON = ("Content-Type", "Origin", "Accept", "Sec-Fetch-Mode", "Sec-Fetch-Site",
           "Sec-Fetch-Dest", "Sec-Fetch-User", "Sec-Daydream-Isolated")
 BROWSER = ("X-Daydream", "X-Daydream-Context", "X-Daydream-Route", "X-Daydream-Worker")
-NATIVE = ("X-Loopback-Port", "X-Identity-Transport", "X-Hotel-Login-Tool",
-          "X-Hotel-Privacy", "X-Hotel-Privacy-Transport", "X-Hotel-Prompt",
-          "X-Hotel-Visit", "X-Hotel-Automation", "X-Daydream-Git")
+NATIVE = ("X-Hotel-Privacy", "X-Hotel-Visit", "X-Hotel-Automation")
+COMMUNITY = ("X-Daydream", "X-Hotel-Community")
+WEBSOCKET = ("Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol")
 IDENTITY = ("Accept-Language", "User-Agent", "X-CSRF", "X-CSRF-Token",
             "X-Hotel-Identity", "X-Hotel-Approval")
 
@@ -272,6 +268,7 @@ def forwarding(upstream, cookie, headers, upgrade=False):
         "proxy_pass_request_headers off;",
         "proxy_http_version 1.1;",
         "proxy_set_header Host $http_host;",
+        "proxy_set_header X-Forwarded-Proto https;",
         "proxy_set_header X-Real-IP $remote_addr;",
         f"proxy_set_header Cookie {cookie};",
         "proxy_set_header Connection " + ("$ddh_connection;" if upgrade else '"";'),
@@ -281,11 +278,35 @@ def forwarding(upstream, cookie, headers, upgrade=False):
         "proxy_cache off;",
         "proxy_buffering off;",
         "proxy_request_buffering off;",
+        "proxy_next_upstream off;",
     ]
     if upgrade:
         lines += ["proxy_set_header Upgrade $http_upgrade;", "proxy_read_timeout 305s;",
                   "proxy_send_timeout 305s;"]
     return "\n    ".join(lines)
+
+
+def channel_location(node, routed=False, guard=None):
+    path = node["path"]
+    product = node["product"]
+    upstream = f"127.0.0.1:{node['port']}"
+    if not guard:
+        guard = (f'if ($ddh_service != "{upstream}") {{ return 403; }}' if routed else
+                 f'if ($http_x_hotel_product !~ "^({product})?$") {{ return 403; }}')
+    # Browser access to a fixed site and the account-specific site-to-hotel
+    # connection are separate requests. Apply product routing to the latter.
+    return f"""  location = {path}client/channel {{
+    limit_req zone=ddh_requests burst=100 nodelay;
+    {guard}
+    if ($request_method != POST) {{ return 405; }}
+    if ($http_upgrade != "") {{ return 400; }}
+    if ($args != "") {{ return 400; }}
+    rewrite ^{path}(.*)$ /$1 break;
+    {forwarding(upstream, '""', BROWSER)}
+    proxy_read_timeout 24s;
+    proxy_send_timeout 24s;
+  }}
+"""
 
 
 def browser_locations(node, scripts, mixed=False, routed=False):
@@ -308,24 +329,7 @@ def browser_locations(node, scripts, mixed=False, routed=False):
     {forwarding(upstream, f'$ddh_{product}_jar', BROWSER)}
   }}
 """
-    if routed:
-        route_guard = f'if ($ddh_service != "{upstream}") {{ return 403; }}'
-    else:
-        route_guard = f'if ($http_x_hotel_product !~ "^({product})?$") {{ return 403; }}'
-    # Browser access to a fixed site and the account-specific site-to-hotel
-    # connection are separate requests. Apply product routing to the latter.
-    body += f"""  location = {path}client/channel {{
-    limit_req zone=ddh_requests burst=100 nodelay;
-    {route_guard}
-    if ($request_method != POST) {{ return 405; }}
-    if ($http_upgrade != "") {{ return 400; }}
-    if ($args != "") {{ return 400; }}
-    rewrite ^{path}(.*)$ /$1 break;
-    {forwarding(upstream, '""', BROWSER)}
-    proxy_read_timeout 24s;
-    proxy_send_timeout 24s;
-  }}
-"""
+    body += channel_location(node, routed)
     if product == "traveler":
         # The Rust listener reserves a slot for this traveler at handshake.
         # The one-use subscription ticket still belongs only in frame one.
@@ -364,7 +368,7 @@ def render(config):
     if mode == "disabled":
         demand(config == {"mode": mode})
         return "# Daydream browser ingress disabled.\n"
-    if mode in ("direct", "tunnel"):
+    if mode in ("direct", "single-origin"):
         nodes = installation(config)
         policy = hotel_policy(config)
         scripts = {p: probe(node, policy)[1] for p, node in nodes.items()}
@@ -430,11 +434,11 @@ def render(config):
 
 def installation(config):
     """Validate an entire native installation before creating any credentials."""
-    demand(set(config) - {"community", "hotelPort"} == {"mode", "hotel", "domain", "publicPort", "identityPort", "routeCookies",
+    demand(set(config) - {"community", "hotelPort", "gateway"} == {"mode", "hotel", "domain", "publicPort", "identityPort", "routeCookies",
                            "extension", "products"})
     demand(UUID(config["hotel"]).int != 0 and str(UUID(config["hotel"])) == config["hotel"])
-    demand(config["mode"] in ("direct", "tunnel"))
-    tunnel = config["mode"] == "tunnel"
+    demand(config["mode"] in ("direct", "single-origin"))
+    shared = config["mode"] == "single-origin"
     domain, port = config["domain"], config["publicPort"]
     demand(type(port) is int and 1 <= port <= 65535)
     demand(len(domain) <= 230 and DNS.fullmatch(domain))
@@ -443,7 +447,7 @@ def installation(config):
     routes = config["routeCookies"]
     demand(isinstance(routes, list) and len(routes) <= 64 and len(set(routes)) == len(routes))
     demand(all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) for value in routes))
-    demand(tunnel or not routes)
+    demand(shared or not routes)
     demand(set(config["products"]) == set(PRODUCTS))
     sites = {}
     identity = config["identityPort"]
@@ -467,53 +471,77 @@ def installation(config):
         demand(site["site"] in ("hotel", "universal") and (web or site["site"] == "hotel"))
         sites[product] = dict(
             **site, hotel=config["hotel"], product=product,
-            path=f"/{product}/" if tunnel and web else "/",
-            origin="https://" + ("" if tunnel else f"{product}.") + root,
-            approval="https://" + ("" if tunnel else "auth.") + root,
+            path=f"/{product}/" if shared and web else "/",
+            origin="https://" + ("" if shared else f"{product}.") + root,
+            approval="https://" + ("" if shared else "auth.") + root,
         )
-    same_origin = tunnel and any(s["runtime"] != "off" for s in sites.values())
+    same_origin = shared and any(s["runtime"] != "off" for s in sites.values())
     demand(config["extension"] == (EXTENSION if same_origin else ""))
     if "community" in config:
         portal = config["community"]
         demand(set(portal) == {"origin", "port"})
         name, public = listen(portal["origin"])
-        demand(not tunnel and sites["studio"]["runtime"] != "off" and public == port)
+        demand(not shared and sites["studio"]["runtime"] != "off" and public == port)
         demand("." in name and not name.endswith(".localhost"))
         demand(name not in {listen(n["origin"])[0] for n in sites.values()})
         demand(name != listen(sites["studio"]["approval"])[0])
         demand(type(portal["port"]) is int and 1024 <= portal["port"] <= 65535
                and portal["port"] not in ports)
         sites["studio"]["community"] = portal["origin"]
+        ports.add(portal["port"])
+    if "gateway" in config:
+        gateway = config["gateway"]
+        demand(isinstance(gateway, dict) and set(gateway) - {"productPorts"} == {"port", "keyFile"})
+        key = gateway["keyFile"]
+        demand(isinstance(key, str) and key.isprintable()
+               and (PurePosixPath(key).is_absolute() or Path(key).is_absolute())
+               and ".." not in Path(key).parts)
+        if "productPorts" in gateway:
+            demand(shared and isinstance(gateway["productPorts"], dict)
+                   and set(gateway["productPorts"]) == set(PRODUCTS))
+        for local in (gateway["port"], *gateway.get("productPorts", {}).values()):
+            demand(type(local) is int and 1024 <= local <= 65535 and local not in ports)
+            ports.add(local)
     return sites
 
 
 def route_maps(nodes, routes):
-    selector = "$http_x_hotel_product"
-    suffix = ""
-    output = ""
-    if routes:
-        selector += ":$ddh_route"
-        suffix = ":(?:" + "|".join(routes) + ")"
-        output += r"""map $http_cookie $ddh_route {
+    # Preserve the difference between a missing label on a gateway-selected
+    # product and a conflicting or repeated label. Match tags case-sensitively.
+    output = r"""map $http_cookie $ddh_route {
   default "";
-  "~(?:^|;[[:blank:]]*)ddh_route=[^;]*;(?:[^;]*;)*[[:blank:]]*ddh_route=" "";
+  "~(?:^|;[[:blank:]]*)ddh_route[[:blank:]]*=[^;]*;(?:[^;]*;)*[[:blank:]]*ddh_route[[:blank:]]*=" "!";
   "~(?:^|;[[:blank:]]*)ddh_route=([a-zA-Z0-9_-]+)(?:;|$)" $1;
+  "~(?:^|;[[:blank:]]*)ddh_route[[:blank:]]*=" "!";
 }
+map $ddh_route $ddh_label {
+  default invalid;
+  "" absent;
 """
-    output += f'map "{selector}" $ddh_service {{\n  default "";\n'
+    for route in routes:
+        output += f'  "~^{route}$" present;\n'
+    output += '}\nmap "$http_x_hotel_product:$ddh_label" $ddh_service {\n  default "";\n'
+    label = "present" if routes else "absent"
     for p, site in nodes.items():
-        output += f'  "~^{p}{suffix}$" 127.0.0.1:{site["port"]};\n'
+        output += f'  "~^{p}:{label}$" 127.0.0.1:{site["port"]};\n'
     output += '}\nmap $ddh_service $ddh_native_jar {\n  default "";\n'
     for p, site in nodes.items():
         output += f'  127.0.0.1:{site["port"]} $ddh_{p}_jar;\n'
-    output += '}\nmap $ddh_service $ddh_tunnel {\n  default 0;\n'
+    output += '}\nmap $ddh_service $ddh_internal {\n  default 0;\n'
     for site in nodes.values():
         if "internal" in site["methods"]:
             output += f'  127.0.0.1:{site["port"]} 1;\n'
     return output + "}\n"
 
 
-def native_locations(nodes, product=None):
+def fixed_guard(product, check_label=False):
+    guard = f'if ($http_x_hotel_product !~ "^({product})?$") {{ return 403; }}'
+    if check_label:
+        guard += '\n    if ($ddh_label = invalid) { return 403; }'
+    return guard
+
+
+def native_locations(nodes, product=None, *, check_label=False):
     shared = product is None
     studio = f"127.0.0.1:{nodes['studio']['port']}"
     if shared:
@@ -522,16 +550,16 @@ def native_locations(nodes, product=None):
     else:
         upstream = f"127.0.0.1:{nodes[product]['port']}"
         jar = f"$ddh_{product}_jar"
-        guard = f'if ($http_x_hotel_product !~ "^({product})?$") {{ return 403; }}'
+        guard = fixed_guard(product, check_label)
     normal = forwarding(upstream, jar, BROWSER + NATIVE)
-    channel = forwarding(upstream, jar, BROWSER + NATIVE, upgrade=True)
     # Native URLs never depend on the optional browser path prefix.
     # The Rust handler enforces each method and validates legal digest lengths.
     text = f"""  location = /client/login {{
     limit_req zone=ddh_login burst=15 nodelay;
     {guard}
+    if ($request_method != POST) {{ return 405; }}
     if ($http_upgrade != "") {{ return 400; }}
-    {normal}
+    {forwarding(upstream, jar, BROWSER + ("X-Loopback-Port", "X-Hotel-Login-Tool", "Sec-Daydream-Native"))}
   }}
   location ~ ^/client/(?:info|callback|logout|accounts|rpc|native-summary|native-confirm|legal/[0-9a-f]+)$ {{
     limit_req zone=ddh_requests burst=100 nodelay;
@@ -542,16 +570,22 @@ def native_locations(nodes, product=None):
 """
     selected = nodes.values() if shared else (nodes[product],)
     if any("internal" in node["methods"] for node in selected):
-        ready = 'if ($ddh_tunnel != 1) { return 403; }' if shared else ""
-        text += f"""  location ~ ^/client/(?:identity-tunnel|privacy-tunnel)$ {{
+        ready = 'if ($ddh_internal != 1) { return 403; }' if shared else ""
+        for operation, mime, size, headers in (
+            ("identity", "application/octet-stream", "1088k", ("X-Hotel-Interaction",)),
+            ("privacy", "application/octet-stream", "2m", ("X-Hotel-Privacy", "X-Hotel-Prompt")),
+            ("native-callback", "application/x-www-form-urlencoded", "8192", ("X-Hotel-Interaction",)),
+        ):
+            text += f"""  location = /client/{operation} {{
     limit_req zone=ddh_requests burst=60 nodelay;
     {guard}
     {ready}
-    if ($request_method != GET) {{ return 405; }}
+    if ($request_method != POST) {{ return 405; }}
     if ($args != "") {{ return 400; }}
-    if ($http_upgrade != {UPGRADE}) {{ return 400; }}
-    if ($http_connection !~* "(^|,)[[:blank:]]*upgrade[[:blank:]]*(,|$)") {{ return 400; }}
-    {channel}
+    if ($http_upgrade != "") {{ return 400; }}
+    if ($http_content_type !~* "^{mime}$") {{ return 415; }}
+    client_max_body_size {size};
+    {forwarding(upstream, jar, ("X-Daydream",) + headers)}
   }}
 """
     if shared or product == "studio":
@@ -562,15 +596,31 @@ def native_locations(nodes, product=None):
     if ($request_method != POST) {{ return 405; }}
     if ($http_upgrade != "") {{ return 400; }}
     client_max_body_size 16m;
-    {normal}
+    {forwarding(upstream, jar, BROWSER + NATIVE + ("X-Daydream-Git",))}
   }}
   location = /client/forge-ui {{
     limit_req zone=ddh_requests burst=60 nodelay;
     {only_studio}
+    if ($request_method !~ "^(GET|POST|DELETE)$") {{ return 405; }}
+    if ($args != "") {{ return 400; }}
+    if ($http_upgrade != "") {{ return 400; }}
+    set $ddh_community_type "$request_method:$http_content_type";
+    if ($ddh_community_type !~* "^((GET|DELETE):.*|POST:application/octet-stream)$") {{ return 415; }}
+    set $ddh_community_body "$request_method:$content_length:$http_transfer_encoding";
+    if ($ddh_community_body !~ "^(POST:.*|(GET|DELETE):0?:)$") {{ return 400; }}
+    client_max_body_size 16448k;
+    {forwarding(upstream, jar, COMMUNITY)}
+  }}
+  location = /client/forge-socket {{
+    limit_req zone=ddh_requests burst=60 nodelay;
+    {only_studio}
     if ($request_method != GET) {{ return 405; }}
     if ($args != "") {{ return 400; }}
-    if ($http_upgrade !~ "^({UPGRADE})?$") {{ return 400; }}
-    {channel}
+    if ($http_upgrade !~* "^websocket$") {{ return 400; }}
+    if ($http_connection !~* "(^|,)[[:blank:]]*upgrade[[:blank:]]*(,|$)") {{ return 400; }}
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+    {forwarding(upstream, jar, COMMUNITY + ("X-Hotel-Window",) + WEBSOCKET, upgrade=True)}
   }}
 """
     return text
@@ -593,37 +643,60 @@ def identity_locations(port):
 """
 
 
-def community_server(portal, bind):
+def community_server(portal, bind, gateway=False):
     # Only the dedicated Studio listener can consume the one-use handoff.
     # The Forgejo provider port is never a target of this reverse proxy.
     upstream = f"127.0.0.1:{portal['port']}"
     extra = ("Accept-Language", "User-Agent", "X-CSRF", "X-CSRF-Token", "X-Requested-With",
              "Range", "If-Range", "If-None-Match", "If-Modified-Since", "Referer",
-             "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol", "Service-Worker")
+             "Service-Worker", *WEBSOCKET)
     controls = cookie_map("__Host-ddh-community", "community_jar")
-    controls += 'map $http_upgrade $ddh_ws { default ""; websocket upgrade; }\n'
     body = f"""  location / {{
     limit_req zone=ddh_requests burst=100 nodelay;
     if ($http_upgrade !~* "^(websocket)?$") {{ return 400; }}
     if ($http_authorization != "") {{ return 403; }}
     if ($http_proxy_authorization != "") {{ return 403; }}
     client_max_body_size 16m;
-    {forwarding(upstream, "$ddh_community_jar", extra, upgrade=True).replace("$ddh_connection", "$ddh_ws")}
-    proxy_set_header X-Forwarded-Proto https;
+    {forwarding(upstream, "$ddh_community_jar", extra, upgrade=True)}
   }}
 """
-    return controls + server(portal["origin"], body, bind, dedicated=True)
+    return controls + server(portal["origin"], body, bind, dedicated=True, gateway=gateway)
 
 
-def render_installation(config, nodes, scripts, bind=None):
+def gateway_access(config, key):
+    if key is None:
+        key = gateway_key(config)
+    demand(KEY.fullmatch(key))
+    return f'map $http_x_daydream_gateway $ddh_gateway {{ default 0; "~^{key}$" 1; }}\n'
+
+
+def render_installation(config, nodes, scripts, bind=None, *, gateway_key=None):
     port = config["publicPort"]
     identity_port = config["identityPort"]
-    demand(bind or (port not in (identity_port, config.get("hotelPort", 4920))
-                    and all(n["port"] != port for n in nodes.values())))
+    # Compose also stores service-only settings on each node. Render the
+    # validated route fields exclusively, rejecting stale service targets.
+    validated = installation(config)
+    demand(set(nodes) == set(validated) and all(
+        nodes[p].get(k) == value for p, node in validated.items() for k, value in node.items()
+    ))
+    nodes = validated
+    gateway = config.get("gateway")
+    local = gateway is not None
+    if local:
+        demand(bind is None or bind == str(gateway["port"]))
+        address = local_bind(gateway["port"], bind)
+        fixed = gateway.get("productPorts", {})
+    else:
+        demand(gateway_key is None)
+        demand(bind or (port not in (identity_port, config.get("hotelPort", 4920))
+                        and all(n["port"] != port for n in nodes.values())))
+        address, fixed = bind, {}
     identity = any("external" in n["methods"] or n["runtime"] != "off" for n in nodes.values())
-    text = defaults({port}, bind) + maps(identity)
+    text = defaults({port}, bind, gateway) + maps(identity)
+    if local:
+        text += gateway_access(config, gateway_key)
     auth = nodes["admin"]["approval"]
-    if config["mode"] == "tunnel":
+    if config["mode"] == "single-origin":
         text += route_maps(nodes, config["routeCookies"])
         body = native_locations(nodes)
         for product, site in nodes.items():
@@ -631,18 +704,23 @@ def render_installation(config, nodes, scripts, bind=None):
                 body += browser_locations(site, scripts[product], routed=True)
         if identity:
             body += identity_locations(identity_port)
-        text += server(auth, body, bind)
+        text += server(auth, body, address, gateway=local)
+        for product, local_port in fixed.items():
+            body = native_locations(nodes, product, check_label=True)
+            if nodes[product]["runtime"] != "off":
+                body += channel_location(nodes[product], guard=fixed_guard(product, True))
+            text += server(auth, body, local_bind(local_port, bind), gateway=True)
     else:
         for product, site in nodes.items():
             body = native_locations(nodes, product)
             if site["runtime"] != "off":
                 body += browser_locations(site, scripts[product], mixed=True)
-            text += server(site["origin"], body, bind)
+            text += server(site["origin"], body, address, gateway=local)
         if identity:
-            text += server(auth, identity_locations(identity_port), bind)
+            text += server(auth, identity_locations(identity_port), address, gateway=local)
         if "community" in config:
-            demand(bind or config["community"]["port"] != port)
-            text += community_server(config["community"], bind)
+            demand(bind or local or config["community"]["port"] != port)
+            text += community_server(config["community"], address, gateway=local)
     return text
 
 
@@ -650,6 +728,13 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("config", type=Path)
     try:
-        sys.stdout.write(render(json.loads(cli.parse_args().config.read_bytes())))
+        config = json.loads(cli.parse_args().config.read_bytes())
+        if "gateway" in config:
+            # The generated configuration contains the gateway credential.
+            output = os.fstat(sys.stdout.fileno())
+            demand(stat.S_ISREG(output.st_mode) and
+                   (os.name != "posix" or (output.st_uid == os.geteuid()
+                                            and stat.S_IMODE(output.st_mode) == 0o600)))
+        sys.stdout.write(render(config))
     except (ValueError, KeyError, AttributeError, TypeError, OSError, http.client.HTTPException):
         sys.exit("invalid edge configuration or inactive/mismatched product service")

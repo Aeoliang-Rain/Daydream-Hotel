@@ -1,0 +1,16 @@
+# Add after gateway.yaml or gateway-volume.yaml for trusted product selection on a single origin.
+# The shared port also serves browser traffic and external authentication.
+services:
+  init: &products
+    environment:
+      DDH_GATEWAY: products
+      DDH_TRAVELER_GATEWAY_PORT: ${DDH_TRAVELER_GATEWAY_PORT:-18081}
+      DDH_STUDIO_GATEWAY_PORT: ${DDH_STUDIO_GATEWAY_PORT:-18082}
+      DDH_ADMIN_GATEWAY_PORT: ${DDH_ADMIN_GATEWAY_PORT:-18083}
+  startup: *products
+  edge:
+    ports: !override
+      - { host_ip: "127.0.0.1", published: "${DDH_GATEWAY_PORT:-18080}", target: 18080, protocol: tcp }
+      - { host_ip: "127.0.0.1", published: "${DDH_TRAVELER_GATEWAY_PORT:-18081}", target: 18081, protocol: tcp }
+      - { host_ip: "127.0.0.1", published: "${DDH_STUDIO_GATEWAY_PORT:-18082}", target: 18082, protocol: tcp }
+      - { host_ip: "127.0.0.1", published: "${DDH_ADMIN_GATEWAY_PORT:-18083}", target: 18083, protocol: tcp }

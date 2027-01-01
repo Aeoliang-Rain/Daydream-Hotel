@@ -1,15 +1,17 @@
 // Integration test of both real Rust services. The hotel and OIDC endpoints
-// are local fixtures. The TLS client trusts only the temporary test credential.
+// are local fixtures. Only the public entry terminates HTTPS.
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { connect } from "node:tls";
+import { callback, operation, unpack } from "./checks/native-interaction.mjs";
 import { nativeRoute, routeCertificate } from "./checks/native-route.mjs";
+import { nativeHotel } from "./checks/native-community.mjs";
 import { identityPeers } from "./checks/native-identity.mjs";
 import { syntheticPolicy, syntheticReceipt } from "./verify-legal.mjs";
 
@@ -24,7 +26,7 @@ const key = secret();
 const { cert, pem } = routeCertificate(work, serverName);
 const peers = identityPeers(origin, instance);
 let ingress;
-let revision = 1;
+const { controls } = peers;
 const fixture = createServer((req, res) => {
   if (req.url === "/ready") {
     res.setHeader("Content-Type", "application/json");
@@ -33,7 +35,7 @@ const fixture = createServer((req, res) => {
         id: instance,
         legal: syntheticPolicy,
         modes: ["internal", "external"],
-        loginRevision: revision,
+        loginRevision: controls.revision,
       }),
     );
   } else if (ingress) {
@@ -41,6 +43,7 @@ const fixture = createServer((req, res) => {
   } else if (req.url === "/auth/v1/oidc/session") {
     assert.equal(req.method, "POST");
     assert.equal(req.headers.cookie, undefined);
+    assert.equal(req.headers["user-agent"], "Daydream-Identity/1");
     res.setHeader("Set-Cookie", "idp=private; Path=/; Secure; HttpOnly");
     res.writeHead(201, { "content-type": "application/json" });
     res.end(JSON.stringify({ csrf_token: "session-private" }));
@@ -81,24 +84,28 @@ async function start(name, extra) {
   });
 }
 const headers = { "x-daydream": "4", origin };
-const protocol = "ddh-identity-tls-v1";
 let endpoint;
 let gate;
-async function begin(mode = "internal", lane) {
+async function begin(mode = "internal", lane, legal = syntheticReceipt, revision = controls.revision) {
   const h = { ...headers, "x-loopback-port": "34978" };
-  if (mode === "internal") h["x-identity-transport"] = "tunnel";
+  if (mode === "internal") h["sec-daydream-native"] = "1";
   const before = Date.now();
   const options = {
     method: "POST",
     headers: h,
-    body: JSON.stringify({ legal: syntheticReceipt }),
+    body: JSON.stringify({ legal }),
   };
   const path = "/client/login?mode=" + mode;
   const r = lane ? await ingress.send(path, options, lane) : await fetch(endpoint + path, options);
   assert.equal(r.status, 200);
   const cookie = r.headers.get("set-cookie").split(";")[0];
   const data = await r.json();
-  assert.equal(data.nativeIdentityTransport, mode === "internal" ? "tunnel" : undefined);
+  assert.equal(data.loginRevision, revision);
+  assert.equal(data.mode, mode);
+  if (mode === "internal") {
+    assert.match(data.nativeProof, /^[A-Za-z0-9_-]{43}$/);
+    assert(data.nativeProof !== data.nativeState && !data.authorize.includes(data.nativeProof));
+  } else assert(!Object.hasOwn(data, "nativeProof"));
   assert(
     typeof data.ticketExpiresAt === "number" &&
       data.ticketExpiresAt - before >= 150_000 &&
@@ -111,67 +118,28 @@ async function begin(mode = "internal", lane) {
       data.loginExpiresAt - before <= 305_000,
     `expected ~300s loginExpiresAt, got ${data.loginExpiresAt}`,
   );
-  return { cookie, path: new URL(data.authorize).pathname, state: data.nativeState, lane };
+  return { cookie, path: new URL(data.authorize).pathname, state: data.nativeState, proof: data.nativeProof, lane };
 }
-function upgrade(account) {
-  if (account.lane) return ingress.send("/client/identity-tunnel", {
-    headers: { ...headers, cookie: account.cookie, connection: "upgrade", upgrade: protocol },
-  }, account.lane).then((r) => r instanceof Response ? r.status : r);
-  return new Promise((resolve, reject) => {
-    const req = request(`${endpoint}/client/identity-tunnel`, {
-      headers: { ...headers, cookie: account.cookie, connection: "upgrade", upgrade: protocol },
-      agent: false,
-    });
-    req.on("error", reject);
-    req.on("response", (r) => {
-      r.resume();
-      resolve(r.statusCode);
-    });
-    req.on("upgrade", (r, socket, head) => {
-      assert.equal(r.headers.upgrade, protocol);
-      assert.equal(head.length, 0);
-      resolve(socket);
-    });
-    req.end();
+async function exchange(account, path, cookie, form, extra = {}) {
+  const credentials = { cookie: account.cookie, ...extra };
+  if (account.proof) credentials["x-hotel-interaction"] = account.proof;
+  const options = operation(origin, credentials, path, {
+    method: form ? "POST" : "GET",
+    headers: {
+      ...(cookie ? { cookie } : {}),
+      ...(form ? {origin, "x-hotel-identity": "1", "content-type": "application/json"} : {}),
+    },
+    body: form ? JSON.stringify(form) : undefined,
   });
+  const url = "/client/identity";
+  return account.lane ? ingress.send(url, options, account.lane) : fetch(endpoint + url, options);
 }
-async function inside(account, path, cookie, form) {
-  const raw = await upgrade(account);
-  assert.equal(typeof raw, "object");
-  const tls = connect({
-    socket: raw,
-    servername: serverName,
-    ca: readFileSync(cert),
-    rejectUnauthorized: true,
-  });
-  await once(tls, "secureConnect");
-  assert(tls.authorized);
-  const body = [];
-  tls.on("data", (chunk) => body.push(chunk));
-  const payload = form ? JSON.stringify(form) : "";
-  tls.write(
-    [
-      (form ? "POST " : "GET ") + path + " HTTP/1.1",
-      `Host: ${serverName}:16090`,
-      "Connection: close",
-      ...(form ? ["Origin: " + origin, "X-Hotel-Identity: 1", "Content-Type: application/json",
-        "Content-Length: " + Buffer.byteLength(payload)] : []),
-      ...(cookie ? [`Cookie: ${cookie}`] : []),
-      "",
-      payload,
-    ].join("\r\n"),
-  );
-  await once(tls, "end");
-  tls.destroy();
-  const response = Buffer.concat(body).toString();
-  return {
-    status: Number(response.split(" ")[1]),
-    text: response,
-    json: () => JSON.parse(response.slice(response.indexOf("\r\n\r\n") + 4)),
-    redirect: response.match(/\r\nlocation: ([^\r]+)/i)?.[1],
-    jar: response.match(/\r\nset-cookie: ([^;\r]+)/i)?.[1],
-  };
+async function inside(...args) {
+  const reply = await unpack(await exchange(...args));
+  const jar = reply.headers.get("set-cookie")?.split(";")[0];
+  return { ...reply, jar, redirect: reply.headers.get("location") };
 }
+
 async function main() {
   fixture.listen(0, ip);
   await once(fixture, "listening");
@@ -181,8 +149,8 @@ async function main() {
     IDENTITY_UPSTREAM: upstream,
     IDENTITY_ORIGIN: origin,
     IDENTITY_KEY_TRAVELER: key,
-    IDENTITY_TLS_CHAIN: cert,
-    IDENTITY_TLS_KEY: pem,
+    HOTEL_ENTRY: upstream,
+    HOTEL_VISIT_KEY: peers.visit,
   });
   endpoint = await start("traveler", {
     PUBLIC_ORIGIN: origin,
@@ -197,13 +165,16 @@ async function main() {
     OIDC_JWKS: `${upstream}/jwks`,
     OIDC_NATIVE_CLIENT: "ddh-native",
     AUTH_METHODS: "internal,external",
-    NATIVE_IDENTITY_TRANSPORT: "tunnel",
   });
   const infoJson = await (await fetch(`${endpoint}/client/info`)).json();
-  assert.equal(infoJson.nativeIdentityTransport, "tunnel");
+  assert.deepEqual(infoJson.nativeModes, ["internal", "external"]);
   assert.equal(infoJson.authenticated, false);
   assert.equal(infoJson.hasAccounts, false);
-  assert.equal((await inside(await begin(), "/private/status")).status, 404);
+  const init = await begin();
+  for (const resource of ["/private/status", "/private/grant", "/auth/v1/session",
+    "https://other.test/", "//example.test/", "/_ddh/start/../private"]) {
+    assert.equal((await exchange(init, resource)).status, 403);
+  }
   assert.equal(
     (
       await fetch(`${endpoint}/client/login?mode=internal`, {
@@ -215,8 +186,13 @@ async function main() {
     403,
   );
   const [a, b, external] = await Promise.all([begin(), begin(), begin("external")]);
-  assert.equal(await upgrade({ cookie: "" }), 401);
-  assert.equal(await upgrade(external), 401);
+  for (const account of [{...a, cookie: ""}, {...a, proof: null},
+    {...a, proof: b.proof}, external, {...external, proof: a.proof}]) {
+    assert.equal((await exchange(account, account.path)).status, 403);
+  }
+  for (const extra of [{"sec-fetch-site": "same-origin"}, {origin: "https://other.test"}]) {
+    assert.equal((await exchange(a, a.path, undefined, undefined, extra)).status, 403);
+  }
   const publicRead = (path) =>
     new Promise((resolve, reject) => {
       const q = request(gate + path, { headers: { host: `${serverName}:16090` } }, (r) => {
@@ -228,7 +204,6 @@ async function main() {
     });
   assert.equal(await publicRead(a.path), 403);
   assert.equal((await inside(b, a.path)).status, 403);
-  assert.equal((await inside(a, "/private/grant")).status, 404);
   assert.equal((await inside(a, external.path)).status, 403);
   const first = await inside(a, a.path);
   assert.equal(first.status, 303);
@@ -245,12 +220,9 @@ async function main() {
   for (const secret of ["idp=private", "provider-private", "session-private"]) {
     assert(!page.text.includes(secret));
   }
-  assert.equal((await inside(a, "/auth/v1/session", first.jar)).status, 403);
-  assert.equal((await inside(a, "/auth/v1/hotel/provider", first.jar, {})).status, 403);
+  assert.equal((await exchange(a, "/auth/v1/session", first.jar)).status, 403);
+  assert.equal((await exchange(a, "/auth/v1/hotel/provider", first.jar, {})).status, 403);
   assert.equal((await inside(a, "/auth/v1/hotel/access.js", first.jar)).status, 200);
-  const live = await upgrade(a);
-  const closed = once(live, "close");
-  live.resume();
   assert.equal(
     (
       await fetch(`${endpoint}/client/logout`, {
@@ -260,16 +232,46 @@ async function main() {
     ).status,
     200,
   );
-  await closed;
-  assert.equal(await upgrade(a), 401);
+  assert.equal((await exchange(a, "/auth/v1/hotel/access.js", first.jar)).status, 403);
   assert.equal((await inside(b, b.path)).status, 303);
-  revision++;
-  assert.equal(await upgrade(b), 403);
+  controls.revision++;
+  assert.equal((await exchange(b, b.path)).status, 403);
   assert.equal(await publicRead(external.path), 303);
   console.log(
-    "Identity TLS: isolated tickets, TLS, cookie jars, no public fallback, cancellation and policy changes passed",
+    "Identity: isolated tickets, cookie jars, no public fallback, cancellation and policy changes passed",
   );
   await exerciseAccounts(upstream);
+  await nativeHotel({
+    instance, start, origin, users: peers.users, visit: peers.visit,
+    async stop() {
+      ingress.close();
+      await Promise.all(children.map(async (child) => {
+        if (child.exitCode === null && child.signalCode === null) {
+          const exited = once(child,"exit");
+          child.kill();
+          await exited;
+        }
+      }));
+    },
+    async connect(name, hotel, client, legal) {
+      ingress.close();
+      const gatewayKey = secret();
+      const gateway=await start("identity", {
+        IDENTITY_UI:"hotel", IDENTITY_UPSTREAM:upstream,
+        IDENTITY_ORIGIN:origin, ["IDENTITY_KEY_"+name.toUpperCase()]:gatewayKey,
+        HOTEL_VISIT_KEY:peers.visit, HOTEL_ENTRY:hotel,
+      });
+      const product=await start(name,{
+        PUBLIC_ORIGIN:origin,HOTEL_ID:instance,HOTEL_ENTRY:hotel,
+        CLIENT_KEY:client,IDENTITY_GATEWAY:gateway,IDENTITY_KEY:gatewayKey,
+        OIDC_ISSUER:origin+"/auth/v1/",OIDC_AUTHORIZE:origin+"/auth/v1/oidc/authorize",
+        OIDC_TOKEN:upstream+"/token",OIDC_JWKS:upstream+"/jwks",
+        OIDC_NATIVE_CLIENT:"ddh-native",AUTH_METHODS:"internal",
+      });
+      ingress=await nativeRoute(origin,product,{pem,cert});
+      return {...clientFlow(name,peers.users,()=>[],legal),ingress};
+    },
+  });
 }
 async function exerciseAccounts(upstream) {
   const gateway = await start("identity", {
@@ -277,8 +279,6 @@ async function exerciseAccounts(upstream) {
     IDENTITY_UPSTREAM: upstream,
     IDENTITY_ORIGIN: origin,
     IDENTITY_KEY_TRAVELER: key,
-    IDENTITY_TLS_CHAIN: cert,
-    IDENTITY_TLS_KEY: pem,
     HOTEL_VISIT_KEY: peers.visit,
     HOTEL_ENTRY: upstream,
   });
@@ -288,83 +288,10 @@ async function exerciseAccounts(upstream) {
     OIDC_ISSUER: origin + "/auth/v1/", OIDC_AUTHORIZE: origin + "/auth/v1/oidc/authorize",
     OIDC_TOKEN: upstream + "/token", OIDC_JWKS: upstream + "/jwks",
     OIDC_NATIVE_CLIENT: "ddh-native", AUTH_METHODS: "internal",
-    NATIVE_IDENTITY_TRANSPORT: "tunnel",
   });
   ingress = await nativeRoute(origin, product, { pem, cert });
-  const post = (lane, path, proof, command) => ingress.send("/client/" + path, {
-    method: "POST",
-    headers: { ...headers, ...proof, "content-type": "application/json" },
-    body: JSON.stringify(command ? { command, data: {} } : {}),
-  }, lane);
-  function cookie(r, phase) {
-    const prefix = "__Host-ddh-traveler-" + phase + "=";
-    const found = r.headers.getSetCookie().find((s) => s.startsWith(prefix));
-    assert(found && found.includes("; Secure"));
-    return found.split(";")[0];
-  }
-  async function authenticate(lane) {
-    const status = await (await ingress.send("/client/info", {}, lane)).json();
-    assert.equal(status.instance, instance);
-    assert.equal(status.publicOrigin, origin);
-    assert.equal(status.approvalOrigin, origin);
-    assert.deepEqual(status.nativeModes, ["internal"]);
-    const login = await begin("internal", lane);
-    const launch = await inside(login, login.path);
-    assert.equal(launch.status, 303);
-    const target = new URL(launch.redirect);
-    assert.equal(target.origin, origin);
-    const page = await inside(login, target.pathname + target.search, launch.jar);
-    assert.equal(page.status, 200);
-    assert(page.text.includes("欢迎回来"));
-    assert(!page.text.includes("__Host-only="));
-    const accepted = await inside(login, target.pathname, launch.jar, {
-      email: lane + "@example.test", password: peers.password,
-      pow: secret(), preset: "temporary", cloudAllowed: peers.cloud(lane),
-    });
-    assert.equal(accepted.status, 202);
-    assert(!accepted.text.includes("x-hotel-cloud-receipt"));
-    assert(!accepted.text.includes(peers.password));
-    const dest = new URL(accepted.json().callback);
-    assert.equal(dest.origin, "http://127.0.0.1:34978");
-    assert.equal(dest.searchParams.get("state"), login.state);
-    assert.equal(dest.pathname, "/client/callback");
-    const path = dest.pathname + dest.search;
-    const options = { headers: { cookie: login.cookie } };
-    assert.equal((await ingress.send(path, options, lane, lane === "a" ? "b" : "a")).status, 403);
-    const result = await ingress.send(path, options, lane);
-    assert.equal(result.status, 303);
-    assert.equal((await ingress.send(path, options, lane)).status, 401);
-    assert.equal(await upgrade(login), 401);
-    const credentials = {
-      cookie: cookie(result, "staged"),
-      "x-hotel-visit": result.headers.get("x-hotel-visit"),
-      "x-hotel-privacy": result.headers.get("x-hotel-privacy"),
-    };
-    for (const name of ["x-hotel-visit", "x-hotel-privacy"]) assert(credentials[name]?.length === 43);
-    assert.equal((await post(lane, "native-summary", { cookie: credentials.cookie })).status, 403);
-    assert.equal((await post(lane, "rpc", credentials, "me")).status, 401);
-    return credentials;
-  }
-  async function review(lane, credentials) {
-    const reply = await post(lane, "native-summary", credentials);
-    assert.equal(reply.status, 200);
-    assert.equal((await post(lane, "native-summary", credentials)).status, 401);
-    const summary = await reply.json();
-    assert.deepEqual(Object.keys(summary).sort(), ["id", "instance", "loginChoices", "name", "product"]);
-    assert.equal(summary.id, peers.users[lane]);
-    assert.deepEqual(summary.loginChoices.cloudAllowed, peers.cloud(lane));
-    const waiting = { ...credentials, cookie: cookie(reply, "confirm") };
-    assert.equal((await post(lane, "rpc", waiting, "catalog")).status, 401);
-    return waiting;
-  }
-  async function confirm(lane, waiting) {
-    const reply = await post(lane, "native-confirm", waiting);
-    assert.equal(reply.status, 204);
-    assert.equal((await post(lane, "native-confirm", waiting)).status, 401);
-    const auth = { ...waiting, cookie: cookie(reply, "session") };
-    assert.equal((await post(lane, "rpc", auth, "catalog")).status, 401);
-    return auth;
-  }
+  await ingress.rejectInvalidRoutes();
+  const { post, authenticate, review, confirm } = clientFlow("traveler", peers.users, peers.cloud);
   const [a, b] = await Promise.all([authenticate("a"), authenticate("b")]);
   assert.equal((await post("b", "native-summary", { ...b, cookie: a.cookie })).status, 403);
   const [ra, rb] = await Promise.all([review("a", a), review("b", b)]);
@@ -386,8 +313,13 @@ async function exerciseAccounts(upstream) {
   for (const which of ["local", "delivery", "policy"]) {
     const waiting = await review("a", await authenticate("a"));
     if (which === "policy") {
-      revision++;
+      controls.revision++;
       assert.equal((await post("a", "native-confirm", waiting)).status, 403);
+      // A fresh login must first observe the new advertised revision.
+      for (let i=0;i<35;i++) {
+        if ((await (await ingress.send("/client/info")).json()).loginRevision === controls.revision) break;
+        await delay(100);
+      }
     }
     const cancel = which === "delivery" ? await confirm("a", waiting) : waiting;
     assert.equal((await post("a", "logout", cancel)).status, 200);
@@ -397,20 +329,138 @@ async function exerciseAccounts(upstream) {
     assert.equal(peers.staged.size, 0);
     await read("b", bb);
   }
+  // Every stage can be cancelled. Late product responses cannot activate
+  // another account or revive a retired login.
+  const late = await confirm("a", await review("a", await authenticate("a")));
+  const inflight = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  controls.activate = async () => { inflight.resolve(); await resume.promise; };
+  const waking = post("a", "rpc", late, "me");
+  await inflight.promise;
+  const closing = post("a", "logout", late);
+  try {
+    assert.equal((await closing).status, 200);
+  } finally {
+    controls.activate = null;
+    resume.resolve();
+  }
+  assert([401, 409].includes((await waking).status));
+  assert.equal((await post("a", "rpc", late, "me")).status, 401);
+  await read("b", bb);
+  assert.equal(peers.active.size, 2);
+  assert.equal((await post("a", "rpc", aa, "endCloudLogin")).status, 403);
+  controls.rejectCleanup = 1;
   for (const [lane, proof] of [["a", aa], ["b", bb]]) {
-    assert.equal((await post(lane, "logout", proof)).status, 200);
+    const quit = await post(lane, "logout", proof);
+    assert.equal(quit.status, lane === "a" ? 202 : 200);
+    assert.deepEqual(await quit.json(), { signedOut: true, revoked: lane !== "a" });
+    if (lane === "a") {
+      assert.equal((await post(lane, "rpc", proof, "me")).status, 401);
+      await read("b", bb);
+      for (let i = 0; i < 50 && peers.active.size > 1; ++i) await delay(100);
+      assert.equal(peers.active.size, 1);
+      assert.equal((await post(lane, "logout", proof)).status, 200);
+    }
     assert.equal((await post(lane, "rpc", proof, "me")).status, 401);
-    for (const path of ["info", "login", "identity-tunnel", "callback", "native-summary",
+    for (const path of ["info", "login", "identity", "native-callback", "callback", "native-summary",
       "native-confirm", "rpc", "logout"]) assert(ingress.paths[lane].includes("/client/" + path));
   }
   assert.equal(peers.active.size, 0);
-  console.log("Two HTTPS account routes: isolated TLS, cloud choices, callback, local confirmation, business, cancellation and re-entry passed");
+  console.log("Two HTTPS account routes: outer HTTPS, cloud choices, callback, local confirmation, business, cancellation and re-entry passed");
+}
+
+function clientFlow(product, users, grants, legal = syntheticReceipt) {
+  const post = (lane, path, proof, command) => ingress.send("/client/" + path, {
+    method: "POST",
+    headers: { ...headers, ...proof, "content-type": "application/json" },
+    body: JSON.stringify(command ? { command, data: {} } : {}),
+  }, lane);
+  function cookie(r, phase) {
+    const prefix = "__Host-ddh-" + product + "-" + phase + "=";
+    const found = r.headers.getSetCookie().find((s) => s.startsWith(prefix));
+    assert(found && found.includes("; Secure"));
+    return found.split(";")[0];
+  }
+  async function authenticate(lane, rejected = false) {
+    const status = await (await ingress.send("/client/info", {}, lane)).json();
+    assert.equal(status.instance, instance);
+    assert.equal(status.publicOrigin, origin);
+    assert.equal(status.product, product);
+    assert.equal(status.approvalOrigin, origin);
+    assert.deepEqual(status.nativeModes, ["internal"]);
+    const login = await begin("internal", lane, legal, status.loginRevision);
+    const launch = await inside(login, login.path);
+    assert.equal(launch.status, 303);
+    const target = new URL(launch.redirect);
+    assert.equal(target.origin, origin);
+    const page = await inside(login, target.pathname + target.search, launch.jar);
+    assert.equal(page.status, 200);
+    assert(page.text.includes("欢迎回来"));
+    assert(!page.text.includes("__Host-only="));
+    const accepted = await inside(login, target.pathname, launch.jar, {
+      email: lane + "@example.test", password: peers.password,
+      pow: secret(), preset: "temporary", cloudAllowed: grants(lane),
+    });
+    assert.equal(accepted.status, 202);
+    assert(!accepted.text.includes("x-hotel-cloud-receipt"));
+    assert(!accepted.text.includes(peers.password));
+    const dest = new URL(accepted.json().callback);
+    assert.equal(dest.origin, "http://127.0.0.1:34978");
+    assert.equal(dest.searchParams.get("state"), login.state);
+    assert.equal(dest.pathname, "/client/callback");
+    const path = dest.pathname + dest.search;
+    const options = callback(origin, login.cookie, login.proof, dest.searchParams);
+    const targetPath = "/client/native-callback";
+    assert.equal((await ingress.send(path, {headers: {cookie: login.cookie}}, lane)).status, 403);
+    assert.equal((await ingress.send(targetPath,
+      callback(origin, login.cookie, secret(), dest.searchParams), lane)).status, 403);
+    assert.equal((await ingress.send(targetPath, options, lane, lane === "a" ? "b" : "a")).status, 403);
+    const result = await ingress.send(targetPath, options, lane);
+    if (rejected) {
+      assert.equal(result.status,403);
+      assert(!result.headers.has("x-hotel-visit") && !result.headers.has("x-hotel-privacy"));
+      return;
+    }
+    assert.equal(result.status, 303);
+    assert.equal((await ingress.send(targetPath, options, lane)).status, 403);
+    assert.equal((await exchange(login, login.path)).status, 403);
+    const credentials = {
+      cookie: cookie(result, "staged"),
+      "x-hotel-visit": result.headers.get("x-hotel-visit"),
+      "x-hotel-privacy": result.headers.get("x-hotel-privacy"),
+    };
+    for (const name of ["x-hotel-visit", "x-hotel-privacy"]) assert(credentials[name]?.length === 43);
+    assert.equal((await post(lane, "native-summary", { cookie: credentials.cookie })).status, 403);
+    assert.equal((await post(lane, "rpc", credentials, "me")).status, 401);
+    return credentials;
+  }
+  async function review(lane, credentials) {
+    const reply = await post(lane, "native-summary", credentials);
+    assert.equal(reply.status, 200);
+    assert.equal((await post(lane, "native-summary", credentials)).status, 401);
+    const summary = await reply.json();
+    assert.deepEqual(Object.keys(summary).sort(), ["id", "instance", "loginChoices", "name", "product"]);
+    assert.equal(summary.id, users[lane]);
+    assert.deepEqual(summary.loginChoices.cloudAllowed, grants(lane));
+    const waiting = { ...credentials, cookie: cookie(reply, "confirm") };
+    assert.equal((await post(lane, "rpc", waiting, "catalog")).status, 401);
+    return waiting;
+  }
+  async function confirm(lane, waiting) {
+    const reply = await post(lane, "native-confirm", waiting);
+    assert.equal(reply.status, 204);
+    assert.equal((await post(lane, "native-confirm", waiting)).status, 401);
+    const auth = { ...waiting, cookie: cookie(reply, "session") };
+    assert.equal((await post(lane, "rpc", auth, "catalog")).status, 401);
+    return auth;
+  }
+  return { post, authenticate, review, confirm };
 }
 
 const watchdog = setTimeout(() => {
   for (const p of children) p.kill();
   throw Error("identity checks timed out");
-}, 80000);
+}, 150000);
 try {
   await main();
 } finally {

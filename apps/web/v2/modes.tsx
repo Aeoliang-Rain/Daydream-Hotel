@@ -26,20 +26,13 @@ function parseDeadline(value: unknown, nowMs: number): number | undefined {
 
 function loginErrorText(e: unknown): string {
   const code = e instanceof Error ? e.message : "";
-  if (
-    [
-      "GATEWAY_UNAVAILABLE",
-      "GATEWAY_TRANSPORT",
-      "TUNNEL_DISABLED",
-      "UPSTREAM_UNAVAILABLE",
-    ].includes(code)
-  )
-    return "认证通道暂时不可用或隧道已中断，请确认酒店连接正常后重试。";
+  if (["GATEWAY_UNAVAILABLE", "UPSTREAM_UNAVAILABLE"].includes(code))
+    return "暂时无法连接认证服务，请检查酒店连接后重试。";
   if (code === "WEB_CONTAINER_UNAVAILABLE")
     return "无法打开隔离认证容器。请使用 Firefox，确认已安装并启用酒店独立认证扩展。";
   if (code === "CONNECTION_EXPIRED") return "这次连接设置已经过期，请重新核对连接与邀请。";
-  if (["IDENTITY_TRANSPORT_UNAVAILABLE", "ISOLATED_LOGIN_REQUIRED"].includes(code))
-    return "无法启动独立认证通道，请检查客户端版本或系统 WebView 后重试。";
+  if (code === "ISOLATED_LOGIN_REQUIRED")
+    return "无法打开应用内认证窗口，请检查客户端和系统 WebView 版本后重试。";
   if (code === "CONNECTION_REVIEW_REQUIRED") return "连接目标已变化，请在本机核对后重试。";
   if (code === "SERVICE_EXPIRED") return "连接配置已过期，请检查网络后重试。";
   if (code === "SERVICE_REVOKED") return "酒店已撤销此服务，请联系酒店管理员。";
@@ -48,7 +41,7 @@ function loginErrorText(e: unknown): string {
     return "认证票据已过期或请求超时，请点击下方按钮重新发起登录。";
   if (code === "LEGAL_REVIEW_STALE") return "酒店条款已更新，请重新核对最新条款后再登录。";
   if (code === "AUTH_METHOD_DISABLED") return "当前酒店已关闭此认证方式，请刷新后选择其他方式。";
-  return "认证未能启动，请检查酒店连接、隧道状态和允许的认证方式后重试。";
+  return "认证未能启动，请检查酒店连接和允许的认证方式后重试。";
 }
 
 export function methods(v: unknown): Method[] {
@@ -455,7 +448,7 @@ export function LoginMethods({
         {ticketExpired && (
           <div className="stack panel" role="alert">
             <p>
-              初始认证票据已过期。若认证窗口未打开或提示隧道连接失败，
+              初始认证票据已过期。若认证窗口未打开或连接中断，
               {recheck ? "请取消登录并重新核对连接。" : "请重新发起登录。"}
             </p>
             <div>

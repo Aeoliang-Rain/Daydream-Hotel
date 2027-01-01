@@ -12,7 +12,7 @@
 
 三款产品均可按需开放 [Web 版](platform/web-container/README.md)。通用部署默认不开网站。梦境可以只支持部分平台，打开前请查看详情中的设备和窗口要求。
 
-本仓库的[构建版本](platform/release.json)为 `0.3.2`、`0.3.2-preview`。候选包仅供隔离测试。实际发布情况见[发布页](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases)。下载前按[发布说明](docs/releases.md)核对产品、通道、签名和文件摘要。
+本仓库的[构建版本](platform/release.json)为 `0.3.3`、`0.3.3-preview`。候选包仅供隔离测试。实际发布情况见[发布页](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases)。下载前按[发布说明](docs/releases.md)核对产品、通道、签名和文件摘要。
 
 ## 连接酒店
 
@@ -27,7 +27,7 @@
 
 梦境前端负责交互和展示。梦境本地后端发起业务请求，决定向前端交付的展示内容。宿主属于酒店前端。酒店本地后端查验实际执行的梦境模块，酒店云后端另行核对云端权限和额度。详见[业务请求与身份核验](platform/sdk/business.md)。
 
-当前 SDK 为 `0.6.0`，基础模板为 `0.1.0`，通信协议为 `5`，清单格式为 `daydream.dream/1`。各自的用途见[版本规则](platform/versions.md)。
+当前 SDK 为 `0.7.0`，基础模板为 `0.1.1`，通信协议为 `5`，清单格式为 `daydream.dream/1`。各自的用途见[版本规则](platform/versions.md)。
 
 ## 自建测试酒店
 
@@ -39,7 +39,7 @@
 python -I -B platform/compose/prepare.py --source ./incoming --pin "$PIN" --channel development --candidate
 ```
 
-在项目私有环境文件中设置命令输出的 `DDH_IMAGE`。默认只开放原生客户端和外置登录。如需网站，给准备命令追加对应产品参数，例如 `--web admin`，并在初始化前[选择网站的运行方式和准入范围](platform/compose/README.md#按产品开放-web)。如需单域名分流与内置登录，请先配置[入口和登录](platform/compose/README.md#入口和登录)。
+在项目私有环境文件中设置命令输出的 `DDH_IMAGE`。默认只开放原生客户端和外置登录。如需网站，给准备命令追加对应产品参数，例如 `--web admin`，并在初始化前[选择网站的运行方式和准入范围](platform/compose/README.md#按产品开放-web)。按需选择[公开入口和登录方式](platform/compose/README.md#常规入口与登录)。单域名分流与同机网关回源均为独立选项。
 
 仅在首次创建全新空卷时运行第一行。
 

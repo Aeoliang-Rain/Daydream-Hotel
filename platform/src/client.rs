@@ -21,24 +21,26 @@ use uuid::Uuid;
 #[path = "../native_services.rs"]
 mod native_services;
 use native_services::{Policy as NativePolicy, Service as NativeService};
-#[path = "client_native.rs"]
-mod native;
-#[path = "web.rs"]
-mod web;
+#[path = "browser_proof.rs"]
+mod browser_proof;
 #[path = "privacy/client.rs"]
 mod cloud_consent;
-#[path="browser_proof.rs"]
-mod browser_proof;
-#[path="client_editions.rs"]
-mod editions;
-#[path="push/listen.rs"]
-mod listen;
-#[path="git_relay.rs"]
-mod git;
-#[path="community.rs"]
+#[path = "community.rs"]
 mod community;
-#[path="portal.rs"]
+#[path = "client_editions.rs"]
+mod editions;
+#[path = "git_relay.rs"]
+mod git;
+#[path = "push/listen.rs"]
+mod listen;
+#[path = "client_native.rs"]
+mod native;
+#[path = "portal.rs"]
 mod portal;
+#[path = "client_retirement.rs"]
+mod retirement;
+#[path = "web.rs"]
+mod web;
 #[derive(Clone)]
 struct Session {
     // Set only on the temporary clone used to finish local confirmation.
@@ -48,8 +50,8 @@ struct Session {
     web_route: Option<Arc<web::Route>>,
     web_access: Option<web::Access>,
     // Issued only by the verified hotel during the interactive identity callback.
-    legal_sequence:i64,
-    community: Arc<tls_channel::Window>,
+    legal_sequence: i64,
+    community: Arc<community::Windows>,
     push: Uuid,
     push_wake: Arc<tokio::sync::watch::Sender<u64>>,
     listeners: Arc<tokio::sync::Semaphore>,
@@ -145,15 +147,16 @@ impl Browser {
         let prior = current.auth.clone();
         let (done, signal) = tokio::sync::watch::channel(());
         let previous = self.retiring.replace(signal);
-        let site = s.clone();
+        let receipt = retirement::visit(s, prior, &[]);
         tokio::spawn(async move {
-            retire_visit(site, prior).await;
+            receipt.confirmed().await;
             wait_for_retirement(previous).await;
             drop(done);
         });
-        if let Some(access) = current.auth.web_access.as_mut() { access.suspend(); }
-        current.auth.operation = None;
-        current.auth.interaction = None;
+        if let Some(access) = current.auth.web_access.as_mut() {
+            access.suspend();
+        }
+        suspend_visit(&mut current.auth);
         if !keep {
             self.active = None;
         } else if !auto {
@@ -184,34 +187,53 @@ impl Browser {
         let profile = self.profiles.iter().find(|p| p.id == target)?;
         // A custom login may keep its session without retaining local data.
         // Its route lives only as long as that particular login.
-        let route = self.others.iter().find(|a| a.id == target)
+        let route = self
+            .others
+            .iter()
+            .find(|a| a.id == target)
             .and_then(|a| a.auth.web_route.clone())
             .or_else(|| profile.route.clone());
         Some((target, route))
     }
     fn can_reconfigure(&self, target: Uuid) -> bool {
-        self.active.as_ref().is_some_and(|a| a.id == target
-            && a.auth.web_access.as_ref().is_some_and(web::Access::remember))
-            && self.profiles.iter().any(|p| p.id == target)
+        self.active.as_ref().is_some_and(|a| {
+            a.id == target
+                && a.auth
+                    .web_access
+                    .as_ref()
+                    .is_some_and(web::Access::remember)
+        }) && self.profiles.iter().any(|p| p.id == target)
     }
     fn describe(&self) -> Value {
-        let accounts: Vec<_> = self.others.iter()
-            .filter(|a| !self.active.as_ref().is_some_and(|current| current.id == a.id))
+        let accounts: Vec<_> = self
+            .others
+            .iter()
+            .filter(|a| {
+                !self
+                    .active
+                    .as_ref()
+                    .is_some_and(|current| current.id == a.id)
+            })
             .map(|a| json!({"id":a.id,"name":a.name,"hasRoute":a.auth.web_route.is_some()}))
-            .chain(self.remembered().map(|a| json!({"id":a.id,"name":a.name,
-                "requiresLogin":true,"hasRoute":a.route.is_some()})))
+            .chain(self.remembered().map(|a| {
+                json!({"id":a.id,"name":a.name,
+                "requiresLogin":true,"hasRoute":a.route.is_some()})
+            }))
             .collect();
         json!({"context":self.context,"current":self.active.as_ref().map(|a|a.id),
             "selected":self.selected, "others":accounts,
             "canReconfigure":self.active.as_ref().is_some_and(|a|self.can_reconfigure(a.id))})
     }
     fn park(&mut self) {
-        let Some(mut old) = self.active.take() else { return };
-        old.auth.operation = None;
-        old.auth.interaction = None;
+        let Some(mut old) = self.active.take() else {
+            return;
+        };
+        suspend_visit(&mut old.auth);
         if let Some(access) = old.auth.web_access.as_mut() {
             access.suspend();
-            if access.keep() { self.others.push(old); }
+            if access.keep() {
+                self.others.push(old);
+            }
         }
     }
     fn install(mut self, s: &Shared, lock: &mut HashMap<String, Browser>, r: &mut Response) {
@@ -255,14 +277,14 @@ async fn wait_for_retirement(signal: Option<tokio::sync::watch::Receiver<()>>) {
     }
 }
 
-async fn retire_visit(site: Shared, prior: Session) {
-    prior.push_wake.send_modify(|n| *n = n.wrapping_add(1));
-    if site.product == "traveler" {
-        let _ = site.rpc(&prior, "pushDevice", json!({"op":"forget"})).await;
-    }
-    if site.product == "traveler" || prior.interaction.is_some() || prior.operation.is_some() {
-        let _ = site.rpc(&prior, "endCloudLogin", Value::Null).await;
-    }
+fn suspend_visit(auth: &mut Session) {
+    auth.community = Arc::new(community::Windows::default());
+    auth.operation = None;
+    auth.interaction = None;
+    // A parked account may be selected again while retirement is retrying.
+    // Its next device binding must never be confused with the previous one.
+    auth.push = Uuid::new_v4();
+    auth.push_wake = Arc::new(tokio::sync::watch::channel(0u64).0);
 }
 
 async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -> Res<Response> {
@@ -360,11 +382,38 @@ async fn accounts(State(s): State<Shared>, h: HeaderMap, Json(v): Json<Value>) -
         s.set(&mut r, "visit", "", 0);
         (r, prior, retiring)
     };
+    let receipt = prior.map(|auth| retirement::visit(&s, auth, &[id]));
     wait_for_retirement(retiring).await;
-    if let Some(prior) = prior {
-        let _ = tokio::spawn(retire_visit(s, prior)).await;
+    if let Some(receipt) = receipt {
+        receipt.confirmed().await;
     }
     Ok(r)
+}
+
+struct NativeInteraction {
+    proof_hash: String,
+    window: interaction::Window,
+}
+
+impl NativeInteraction {
+    fn new(proof: &str) -> Self {
+        Self {
+            proof_hash: digest(proof.as_bytes()),
+            window: interaction::Window::new(),
+        }
+    }
+
+    fn verify(&self, h: &HeaderMap) -> Res<()> {
+        let key = "x-hotel-interaction";
+        if h.get_all(key).iter().count() == 1
+            && h.get(key).is_some_and(|v| {
+                v.len() == 43 && ct_eq_str(&self.proof_hash, &digest(v.as_bytes()))
+            })
+        {
+            return Ok(());
+        }
+        Err(INTERACTION_DENIED)
+    }
 }
 
 struct Pending {
@@ -373,7 +422,7 @@ struct Pending {
     web_profile: Option<Uuid>,
     legal: Value,
     enrollment: bool,
-    tunnel: Option<tls_channel::Window>,
+    native: Option<NativeInteraction>,
     browser: Option<String>,
     web: bool,
     client: String,
@@ -388,10 +437,10 @@ struct Pending {
 struct Site {
     native_policy: NativePolicy,
     native_waiting: Mutex<HashMap<String, native::Waiting>>,
+    retirements: retirement::Registry,
     web: web::Gateway,
     portal: Option<portal::Portal>,
     web_prefix: String,
-    tunnel: bool,
     product: &'static str,
     modes: Vec<String>,
     identity: String,
@@ -412,6 +461,7 @@ struct Site {
     sessions: Mutex<HashMap<String, Browser>>,
     budgets: Mutex<HashMap<String, (Arc<device_runtime::Budget>, u64)>>,
     login_rate: RateLimiter,
+    interaction_rate: RateLimiter,
     jwks_cache: tokio::sync::Mutex<Option<(JwkSet, Instant)>>,
     info_cache: tokio::sync::Mutex<Option<(Value, Instant)>>,
 }
@@ -447,9 +497,14 @@ fn cookie(headers: &HeaderMap, name: &str) -> Res<String> {
         .flat_map(|s| s.split(';'))
         .map(str::trim)
         .filter_map(|s| s.split_once('='))
-        .filter(|(n, v)| *n == name && v.len() == 43);
+        .filter(|(n, _)| *n == name);
     let value = values.next().ok_or(Fault(401, "SIGNED_OUT"))?.1.to_string();
-    if values.next().is_some() {
+    if values.next().is_some()
+        || value.len() != 43
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
         return Err(Fault(401, "AMBIGUOUS_SESSION"));
     }
     Ok(value)
@@ -533,15 +588,20 @@ impl Site {
             ""
         };
         let same = if kind == "pending" { "Lax" } else { "Strict" };
-        r.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_str(&format!(
-                "{name}={value}; HttpOnly; SameSite={same}; Path=/; Max-Age={age}{flags}"
-            ))
-            .unwrap(),
-        );
+        let mut value = HeaderValue::from_str(&format!(
+            "{name}={value}; HttpOnly; SameSite={same}; Path=/; Max-Age={age}{flags}"
+        ))
+        .unwrap();
+        value.set_sensitive(true);
+        r.headers_mut().append(header::SET_COOKIE, value);
     }
     fn source(&self, h: &HeaderMap) -> Res<()> {
+        if ["origin", "x-daydream"]
+            .iter()
+            .any(|name| h.get_all(*name).iter().count() != 1)
+        {
+            return Err(Fault(403, "DENIED"));
+        }
         check(h, "origin", &self.origin)?;
         check(h, "x-daydream", "4")
     }
@@ -649,51 +709,54 @@ pub async fn start(product: &'static str) {
             && (modes.len() == 1 || modes[0] != modes[1]),
         "invalid AUTH_METHODS"
     );
-    let tunnel = match env::var("NATIVE_IDENTITY_TRANSPORT").as_deref() {
-        Ok("direct") | Err(env::VarError::NotPresent) => false,
-        Ok("tunnel") => true,
-        _ => panic!("invalid NATIVE_IDENTITY_TRANSPORT"),
-    };
     assert!(
-        !tunnel
-            || (native.is_some()
-                && modes.iter().any(|m| m == "internal")
-                && origin.starts_with("https://")),
-        "identity tunnel requires a native HTTPS product with internal sign-in"
+        native.is_none()
+            || !modes.iter().any(|m| m == "internal")
+            || origin.starts_with("https://"),
+        "native internal sign-in requires a public HTTPS origin"
     );
     // Both login methods begin with the hotel's one-use ticket. Neither
     // the browser nor a native shell receives the provider's raw URL.
     let identity = required("IDENTITY_GATEWAY");
     let identity_key = required("IDENTITY_KEY");
-    assert!(identity_key.len() >= 32 && identity_key != key, "set a separate IDENTITY_KEY");
-    assert_eq!(web_url(&identity).unwrap().origin().ascii_serialization(), identity);
+    assert!(
+        identity_key.len() >= 32 && identity_key != key,
+        "set a separate IDENTITY_KEY"
+    );
+    assert_eq!(
+        web_url(&identity).unwrap().origin().ascii_serialization(),
+        identity
+    );
     assert_eq!(authorize, format!("{auth_origin}/auth/v1/oidc/authorize"));
     assert_eq!(issuer, format!("{auth_origin}/auth/v1/"));
     assert!(auth_origin.starts_with("https://"));
     let instance = required("HOTEL_ID").parse().unwrap();
-    let web_gateway = web::Gateway::configure(
-        web, product, &origin, &web_prefix, &auth_origin, instance,
-    );
+    let web_gateway =
+        web::Gateway::configure(web, product, &origin, &web_prefix, &auth_origin, instance);
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .no_proxy()
         .timeout(Duration::from_secs(12))
         .build()
         .unwrap();
-    let portal=portal::configure(web,product,&origin,&auth_origin);
+    let portal = portal::configure(web, product, &origin, &auth_origin);
     let native_policy: NativePolicy = match env::var("NATIVE_SERVICE_POLICY") {
         Ok(value) => serde_json::from_str(&value).expect("invalid NATIVE_SERVICE_POLICY"),
         Err(env::VarError::NotPresent) => NativePolicy::default(),
         Err(_) => panic!("invalid NATIVE_SERVICE_POLICY"),
     };
-    assert!(native_policy.valid(), "invalid native service lifetime or trust revision");
+    assert!(
+        native_policy.valid(),
+        "invalid native service lifetime or trust revision"
+    );
     let state = Arc::new(Site {
         native_policy,
         native_waiting: Mutex::default(),
+        retirements: retirement::Registry::default(),
         web: web_gateway,
         portal,
         web_prefix,
-        tunnel,
         product,
         modes,
         identity,
@@ -718,6 +781,7 @@ pub async fn start(product: &'static str) {
         sessions: Mutex::default(),
         budgets: Mutex::default(),
         login_rate: RateLimiter::new(120, Duration::from_secs(60)),
+        interaction_rate: RateLimiter::new(240, Duration::from_secs(60)),
         jwks_cache: tokio::sync::Mutex::new(None),
         info_cache: tokio::sync::Mutex::new(None),
     });
@@ -743,26 +807,37 @@ pub async fn start(product: &'static str) {
                 .unwrap()
                 .retain(|_, (_, seen)| t.saturating_sub(*seen) < 3600);
             reaper.login_rate.prune();
+            reaper.interaction_rate.prune();
         }
     });
     let probe_state = state.clone();
     tokio::spawn(async move {
         probe_identity_readiness(&probe_state).await;
     });
-    let _community=portal::start(&state).await;
+    let _community = portal::start(&state).await;
     let app = Router::new()
         .route("/client/info", get(info))
-        .route("/index.html-runtime/browser-worker.js", get(browser_proof::bootstrap))
-        .route("/client/legal/{digest}",get(snapshot))
+        .route(
+            "/index.html-runtime/browser-worker.js",
+            get(browser_proof::bootstrap),
+        )
+        .route("/client/legal/{digest}", get(snapshot))
         .route("/client/versions", get(editions::upgrade))
         .route("/client/community", post(portal::control))
         .route("/client/community-open", get(portal::open))
-        .route("/client/forge-ui", get(community::route))
+        .route(
+            "/client/forge-ui",
+            get(community::route)
+                .post(community::interact)
+                .delete(community::disconnect),
+        )
+        .route("/client/forge-socket", get(community::socket))
         .route("/client/git", post(git::route))
         .route("/client/native-summary", post(native::summary))
         .route("/client/native-confirm", post(native::confirm))
-        .route("/client/identity-tunnel", get(identity_tunnel))
-        .route("/client/privacy-tunnel", get(cloud_consent::tunnel))
+        .route("/client/identity", post(identity_interaction))
+        .route("/client/privacy", post(cloud_consent::interact))
+        .route("/client/native-callback", post(native_callback))
         .route("/client/login", post(login))
         .route("/client/callback", get(callback))
         .route("/client/logout", post(logout))
@@ -826,6 +901,7 @@ fn policy_from_ready(s: &Site, value: Value) -> Res<(Vec<String>, i64, Option<ho
         .ok_or(Fault(503, "POLICY_UNAVAILABLE"))?;
     let rev = value["loginRevision"]
         .as_i64()
+        .filter(|revision| *revision >= 0)
         .ok_or(Fault(503, "POLICY_UNAVAILABLE"))?;
     Ok((
         s.modes
@@ -839,21 +915,22 @@ fn policy_from_ready(s: &Site, value: Value) -> Res<(Vec<String>, i64, Option<ho
     ))
 }
 /// Report only sign-in modes supported by the gateway that is actually
-/// serving this product. Issuance, callback and every tunnel operation still
+/// serving this product. Issuance, callback and every native interaction still
 /// check the live policy; an explicit attempt gets the underlying error.
 async fn advertised_login_policy(
     s: &Site,
 ) -> Res<(Vec<String>, i64, Option<hotel::enrollment::Policy>, Value)> {
     let mut policy = login_policy(s).await?;
-    if s.tunnel && policy.0.iter().any(|mode| mode == "internal")
-        && !identity_transport_ready(s).await
+    if s.native.is_some()
+        && policy.0.iter().any(|mode| mode == "internal")
+        && !identity_ready(s).await
     {
         policy.0.retain(|mode| mode != "internal");
     }
     Ok(policy)
 }
 
-async fn identity_transport_ready(s: &Site) -> bool {
+async fn identity_ready(s: &Site) -> bool {
     let base = &s.identity;
     let Ok(response) = s.http.get(format!("{base}/private/status"))
         .header("x-identity-key", &s.identity_key)
@@ -869,85 +946,152 @@ async fn identity_transport_ready(s: &Site) -> bool {
         return false;
     };
     status["product"] == s.product
-        && status["origin"].as_str().is_some_and(|origin| {
-            s.authorize == format!("{origin}/auth/v1/oidc/authorize")
-        })
-        && (!s.tunnel || status["tls"] == true)
-        && (status["visitKeyConfigured"] != true || status["privacyEntryConfigured"] == true)
+        && status["origin"]
+            .as_str()
+            .is_some_and(|origin| s.authorize == format!("{origin}/auth/v1/oidc/authorize"))
+        && status["visitKeyConfigured"] == true
+        && status["privacyEntryConfigured"] == true
 }
 
-/// This route carries a second TLS connection. Never derive its destination
-/// from browser input. The product only knows its configured private gateway.
-async fn identity_tunnel(
-    State(s): State<Shared>,
-    mut request: axum::extract::Request,
-) -> Res<Response> {
-    s.require_native(NativeService::Identity)?;
-    if !s.tunnel || !channel_server::requested(&request) {
-        return Err(Fault(403, "TUNNEL_DISABLED"));
+const INTERACTION_DENIED: Fault = Fault(403, "INTERACTION_DENIED");
+
+// The Sec- marker keeps page scripts from using the native initiation path.
+// It is not a credential. Only the attempt's independent proof and cookie can
+// continue the interaction, and neither one can redeem a browser callback.
+fn native_request(h: &HeaderMap) -> Res<()> {
+    if [
+        "sec-fetch-site",
+        "sec-fetch-dest",
+        "sec-fetch-user",
+        "sec-daydream-isolated",
+        "upgrade",
+        "content-encoding",
+    ]
+    .iter()
+    .any(|name| h.contains_key(*name))
+        || h.get_all(header::CONNECTION).iter().any(|v| {
+            v.to_str().is_err()
+                || v.to_str().is_ok_and(|v| {
+                    v.split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                })
+        })
+    {
+        return Err(INTERACTION_DENIED);
     }
-    let h = request.headers();
-    s.source(h)?;
-    let handle = cookie(h, &s.name("pending"))?;
-    let (lease, revision) = {
-        let pending = s.pending.lock().unwrap();
-        let p = pending
-            .get(&digest(handle.as_bytes()))
-            .filter(|p| !p.web && p.method == "internal" && p.expires > now())
-            .ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-        let lease = p
-            .tunnel
-            .as_ref()
-            .ok_or(Fault(403, "TUNNEL_DISABLED"))?
-            .acquire(Duration::from_secs(p.expires.saturating_sub(now())))
-            .ok_or(Fault(429, "LOGIN_LIMIT"))?;
-        (lease, p.policy_revision)
-    };
-    let (allowed, rev) = active_methods(&s).await?;
-    if rev != revision || !allowed.iter().any(|v| v == "internal") {
-        return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
-    }
-    let base = &s.identity;
-    let reply = s
-        .http
-        .get(format!("{base}/private/tunnel"))
-        .header("x-identity-key", &s.identity_key)
-        .header("x-identity-handle", handle)
-        .version(axum::http::Version::HTTP_11)
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, tls_channel::PROTOCOL)
-        .send()
-        .await
-        .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-    if reply.status() == StatusCode::SWITCHING_PROTOCOLS && tls_channel::accepts(reply.headers()) {
-        let out = reply
-            .upgrade()
-            .await
-            .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
-        return Ok(channel_server::switching());
-    }
-    if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
-        let body = reply.json::<Value>().await.unwrap_or_default();
-        if body["error"].as_str() == Some("IDENTITY_TLS_NOT_CONFIGURED") {
-            return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
+    Ok(())
+}
+
+fn native_start(h: &HeaderMap, web: bool, mode: &str) -> Res<bool> {
+    let builtin = !web && mode == "internal";
+    let marker = "sec-daydream-native";
+    if !web {
+        native_request(h)?;
+        if h.get_all("x-loopback-port").iter().count() != 1 {
+            return Err(INTERACTION_DENIED);
         }
     }
-    Err(Fault(502, "GATEWAY_UNAVAILABLE"))
+    if builtin {
+        if h.get_all(marker).iter().count() != 1 || check(h, marker, "1").is_err() {
+            return Err(INTERACTION_DENIED);
+        }
+    } else if h.contains_key(marker) {
+        return Err(INTERACTION_DENIED);
+    }
+    if h.contains_key("x-hotel-interaction") {
+        return Err(INTERACTION_DENIED);
+    }
+    Ok(builtin)
 }
 
-fn identity_config_warnings(product: &str, tunnel: bool, status: &Value) -> Vec<Value> {
-    let mut warnings = Vec::new();
-    if tunnel && status["tls"] != true {
-        warnings.push(json!({
-            "event": "client_config_warning",
-            "code": "IDENTITY_TLS_MISMATCH",
-            "product": product,
-            "nativeIdentityTransport": "tunnel",
-            "identityTlsConfigured": false,
-            "message": "NATIVE_IDENTITY_TRANSPORT=tunnel is enabled, but identity gateway does not have IDENTITY_TLS_CHAIN/IDENTITY_TLS_KEY configured; internal native login and privacy tunnel will return 503 IDENTITY_TLS_NOT_CONFIGURED"
-        }));
+impl Pending {
+    fn native_interaction(&self, h: &HeaderMap) -> Res<&NativeInteraction> {
+        let auth = self.native.as_ref().ok_or(INTERACTION_DENIED)?;
+        if self.web
+            || self.web_route.is_some()
+            || self.web_isolation.is_some()
+            || self.method != "internal"
+            || now() >= self.expires
+        {
+            return Err(INTERACTION_DENIED);
+        }
+        auth.verify(h)?;
+        Ok(auth)
     }
+
+    fn check_callback(&self, h: &HeaderMap, builtin: bool) -> Res<()> {
+        if builtin {
+            self.native_interaction(h)?;
+        } else if self.native.is_some()
+            || (!self.web && self.method == "internal")
+            || h.contains_key("x-hotel-interaction")
+        {
+            return Err(INTERACTION_DENIED);
+        }
+        web::verify_isolation(h, self.web_isolation.as_deref())
+    }
+}
+
+async fn identity_interaction(
+    State(s): State<Shared>,
+    request: axum::extract::Request,
+) -> Res<Response> {
+    let h = request.headers();
+    s.source(h)?;
+    s.require_native(NativeService::Identity)?;
+    native_request(h)?;
+    if request.uri().query().is_some() {
+        return Err(INTERACTION_DENIED);
+    }
+    let handle = cookie(h, &s.name("pending")).map_err(|_| INTERACTION_DENIED)?;
+    let key = digest(handle.as_bytes());
+    let (lease, revision, issue) = {
+        let pending = s.pending.lock().unwrap();
+        let p = pending.get(&key).ok_or(INTERACTION_DENIED)?;
+        let auth = p.native_interaction(h)?;
+        if !s.interaction_rate.allow_owner(&key) {
+            return Err(Fault(429, "LOGIN_LIMIT"));
+        }
+        let lease = auth
+            .window
+            .acquire(Duration::from_secs(p.expires.saturating_sub(now())))
+            .ok_or(Fault(429, "LOGIN_LIMIT"))?;
+        (lease, p.policy_revision, p.legal["issue"].clone())
+    };
+    identity::interaction_headers(h)?;
+    // Cancelling the attempt drops its Window. The lease covers policy checks,
+    // body reads and both sides of the private request, including late replies.
+    lease
+        .run(async {
+            let (modes, rev, _, snapshot) = login_policy(&s).await?;
+            if rev != revision || !modes.iter().any(|v| v == "internal") {
+                return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
+            }
+            if snapshot["digest"] != issue {
+                return Err(Fault(409, "LEGAL_REVIEW_STALE"));
+            }
+            let body = identity::read_interaction(request.into_body()).await?;
+            let origin = web_url(&s.authorize)?.origin().ascii_serialization();
+            identity::login_request(&origin, body.clone())?;
+            let mut key = HeaderValue::from_str(&s.identity_key).map_err(|_| INTERACTION_DENIED)?;
+            let mut handle = HeaderValue::from_str(&handle).map_err(|_| INTERACTION_DENIED)?;
+            key.set_sensitive(true);
+            handle.set_sensitive(true);
+            identity::post_private(
+                s.http
+                    .post(format!("{}/private/identity", s.identity))
+                    .header("x-identity-key", key)
+                    .header("x-identity-handle", handle),
+                body,
+            )
+            .await
+        })
+        .await
+        .ok_or(INTERACTION_DENIED)?
+}
+
+fn identity_config_warnings(product: &str, status: &Value) -> Vec<Value> {
+    let mut warnings = Vec::new();
     if status["visitKeyConfigured"] == true && status["privacyEntryConfigured"] != true {
         warnings.push(json!({
             "event": "client_config_warning",
@@ -973,22 +1117,21 @@ async fn probe_identity_readiness(s: &Site) {
         {
             Ok(resp) if resp.status().is_success() => {
                 if let Ok(status) = resp.json::<Value>().await {
-                    for warning in identity_config_warnings(s.product, s.tunnel, &status) {
+                    for warning in identity_config_warnings(s.product, &status) {
                         eprintln!("{warning}");
                     }
                 }
                 return;
             }
             Ok(resp) => {
-                if s.tunnel && resp.status() == StatusCode::NOT_FOUND {
+                if resp.status() == StatusCode::NOT_FOUND {
                     eprintln!(
                         "{}",
                         json!({
                             "event": "client_config_warning",
                             "code": "IDENTITY_STATUS_UNAVAILABLE",
                             "product": s.product,
-                            "nativeIdentityTransport": "tunnel",
-                            "message": "identity gateway did not respond to /private/status; verify identity TLS readiness (IDENTITY_TLS_CHAIN/IDENTITY_TLS_KEY)"
+                            "message": "identity gateway did not respond to /private/status"
                         })
                     );
                 }
@@ -998,14 +1141,13 @@ async fn probe_identity_readiness(s: &Site) {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(_) => {
-                if s.tunnel {
+                if s.modes.iter().any(|mode| mode == "internal") {
                     eprintln!(
                         "{}",
                         json!({
                             "event": "client_config_warning",
                             "code": "IDENTITY_GATEWAY_UNREACHABLE",
                             "product": s.product,
-                            "nativeIdentityTransport": "tunnel",
                             "message": "could not reach identity gateway /private/status during startup readiness check"
                         })
                     );
@@ -1053,7 +1195,7 @@ async fn info(State(s): State<Shared>, h: HeaderMap) -> Res<Json<Value>> {
             cached.clone()
         } else {
             let (modes, rev, _, legal) = advertised_login_policy(&s).await?;
-            let fresh = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"nativeIdentityTransport":if s.tunnel {"tunnel"}else{"direct"},"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
+            let fresh = json!({"instance":s.instance,"product":s.product,"legal":legal,"publicOrigin":s.origin,"publicPath":s.web_prefix,"native":s.native.is_some(),"modes":modes,"loginRevision":rev,"approvalOrigin":web_url(&s.authorize)?.origin().ascii_serialization(),"version":VERSION,"channel":CHANNEL});
             *cache = Some((fresh.clone(), Instant::now()));
             fresh
         }
@@ -1062,23 +1204,29 @@ async fn info(State(s): State<Shared>, h: HeaderMap) -> Res<Json<Value>> {
         payload["nativeServices"] = json!(s.native_policy);
         payload["nativeClient"] = json!(client);
         payload["nativeIssuer"] = json!(s.issuer);
-        let available: Vec<_> = payload["modes"].as_array().into_iter().flatten()
-            .filter(|m| s.require_native(NativeService::Identity).is_ok()
-                && (*m != "internal" || s.tunnel))
-            .cloned().collect();
+        let available: Vec<_> = payload["modes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|_| s.require_native(NativeService::Identity).is_ok())
+            .cloned()
+            .collect();
         payload["nativeModes"] = json!(available);
     }
     let (authenticated, has_accounts) = session_auth_flags(&s, &h);
     payload["authenticated"] = json!(authenticated);
     payload["hasAccounts"] = json!(has_accounts);
     payload["communityOrigin"] = json!(s.portal.as_ref().map(|p| p.origin.as_str()));
-    if !s.client.is_empty() { s.web.describe(&mut payload); }
+    if !s.client.is_empty() {
+        s.web.describe(&mut payload);
+    }
     Ok(Json(payload))
 }
 fn id_check(v: &Value) -> Option<Uuid> {
     v["id"].as_str()?.parse().ok()
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Mode {
     mode: Option<String>,
 }
@@ -1102,7 +1250,10 @@ async fn login(
     }
     let mode = q.mode.as_deref().unwrap_or("external");
     let web = !h.contains_key("x-loopback-port");
-    let input = if body.is_empty() { Value::Null } else {
+    let builtin = native_start(&h, web, mode)?;
+    let input = if body.is_empty() {
+        Value::Null
+    } else {
         serde_json::from_slice::<Value>(&body).map_err(|_| Fault(400, "INVALID_ISSUE"))?
     };
     let mut browser = None;
@@ -1184,15 +1335,10 @@ async fn login(
     if !web {
         s.require_native(NativeService::Identity)?;
     }
-    if !web && mode == "internal" && !s.tunnel {
-        return Err(Fault(403, "IDENTITY_TRANSPORT_UNAVAILABLE"));
+    if builtin && !identity_ready(&s).await {
+        return Err(Fault(503, "GATEWAY_UNAVAILABLE"));
     }
-    let tunnel = s.tunnel && !web && mode == "internal";
-    if tunnel {
-        check(&h, "x-identity-transport", "tunnel")?
-    } else if h.contains_key("x-identity-transport") {
-        return Err(Fault(409, "TRANSPORT_CHANGED"));
-    }
+    let native_proof = builtin.then(|| zeroize::Zeroizing::new(secret()));
     // Check pending capacity BEFORE calling /private/grant so full pending maps never leak orphan tickets.
     let inflight = InflightGuard(&s.pending_inflight);
     let current_inflight = s.pending_inflight.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1209,7 +1355,9 @@ async fn login(
         web_profile: profile.map(|p| p.0),
         legal,
         enrollment: policy.is_some_and(|p| p.allows(s.product, &s.issuer, &client)),
-        tunnel: tunnel.then(tls_channel::Window::new),
+        native: native_proof
+            .as_ref()
+            .map(|proof| NativeInteraction::new(proof)),
         web,
         browser,
         client,
@@ -1239,19 +1387,12 @@ async fn login(
         let base = &s.identity;
         let request = s.http.post(format!("{base}/private/grant"))
             .header("x-identity-key", &s.identity_key)
-            .json(&json!({"handle":handle,"authorize":u.as_str(),"tunnel":tunnel,"instance":s.instance,"mode":p.method,"web":web,"tool":tool,"isolation":p.web_isolation}));
+            .json(&json!({"handle":handle,"authorize":u.as_str(),"policyRevision":p.policy_revision,"instance":s.instance,"mode":p.method,"web":web,"tool":tool,"isolation":p.web_isolation}));
         let resp = web::execute(&s, web_route.as_ref(), request).await?;
         if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let err_body = resp.json::<Value>().await.unwrap_or_default();
-            if err_body["error"].as_str() == Some("IDENTITY_TLS_NOT_CONFIGURED") {
-                return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
-            }
             return Err(Fault(503, "GATEWAY_UNAVAILABLE"));
         }
         let v: Value = resp.error_for_status()?.json().await?;
-        if tunnel && v["tunnel"] != true {
-            return Err(Fault(502, "GATEWAY_TRANSPORT"));
-        }
         let id = v["ticket"]
             .as_str()
             .filter(|v| {
@@ -1271,6 +1412,7 @@ async fn login(
     let mut value = json!({
         "authorize": gate,
         "mode": mode,
+        "loginRevision": p.policy_revision,
         "loginExpiresAt": login_expires_at,
     });
     if let Some(ticket_exp) = ticket_expires_at {
@@ -1278,22 +1420,32 @@ async fn login(
     }
     if h.contains_key("x-loopback-port") {
         value["nativeState"] = json!(p.state);
-        if tunnel {
-            value["nativeIdentityTransport"] = json!("tunnel");
-        }
     }
     if web {
         if let Ok(previous) = cookie(&h, &s.name("pending")) {
             let key = digest(previous.as_bytes());
             s.web.discard(&key);
-            let old = s.pending.lock().unwrap().remove(&key);
-            if let Some(old) = old && old.web {
-                let _ = s.retire_on(&previous, old.web_route.as_ref()).await;
+            let old = {
+                let mut all = s.pending.lock().unwrap();
+                if all.get(&key).is_some_and(|p| p.web) {
+                    all.remove(&key)
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = old {
+                retirement::ticket(&s, previous, old.web_route, old.expires)
+                    .confirmed()
+                    .await;
             }
         }
         s.web.begin(&handle)?;
         value["loginAttempt"] = json!(digest(handle.as_bytes()));
-        value["webIsolation"] = json!(if isolation.is_some() { "firefox-container" } else { "separate-origin" });
+        value["webIsolation"] = json!(if isolation.is_some() {
+            "firefox-container"
+        } else {
+            "separate-origin"
+        });
     }
     let inserted = {
         let mut pending = s.pending.lock().unwrap();
@@ -1308,10 +1460,13 @@ async fn login(
     drop(inflight);
     if !inserted {
         s.web.discard(&digest(handle.as_bytes()));
-        let _ = s.retire_on(&handle, web_route.as_ref()).await;
+        retirement::ticket(&s, handle, web_route, now() + 300);
         return Err(Fault(429, "BUSY"));
     }
-    let mut r = Json(value).into_response();
+    if let Some(proof) = native_proof {
+        value["nativeProof"] = json!(proof.as_str());
+    }
+    let mut r = identity::protected_json(value)?;
     s.set(&mut r, "pending", &handle, 300);
     if let Some(isolation) = isolation {
         s.set(&mut r, "isolation", &isolation, 300);
@@ -1357,18 +1512,105 @@ async fn callback(
     h: HeaderMap,
     Query(q): Query<Callback>,
 ) -> Res<Response> {
-    let handle = cookie(&h, &s.name("pending"))?;
-    let pending = {
+    complete_callback(s, h, q, false).await
+}
+
+fn native_result(raw: &[u8]) -> Res<Callback> {
+    if raw.len() > 8192 {
+        return Err(Fault(413, "INTERACTION_SIZE"));
+    }
+    let invalid = || Fault(400, "INVALID_CALLBACK");
+    let mut values = HashMap::new();
+    for (key, value) in url::form_urlencoded::parse(raw) {
+        if !matches!(
+            key.as_ref(),
+            "state"
+                | "code"
+                | "iss"
+                | "session_state"
+                | "error"
+                | "error_description"
+                | "error_uri"
+        ) || value.is_empty()
+            || value.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+            || values.insert(key, value).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    if values.contains_key("code") && values.keys().any(|k| k.starts_with("error")) {
+        return Err(invalid());
+    }
+    Ok(Callback {
+        state: values.remove("state").ok_or_else(invalid)?.into_owned(),
+        code: values.remove("code").map(|v| v.into_owned()),
+        iss: values.remove("iss").map(|v| v.into_owned()),
+    })
+}
+
+async fn native_callback(
+    State(s): State<Shared>,
+    request: axum::extract::Request,
+) -> Res<Response> {
+    let (parts, body) = request.into_parts();
+    let h = parts.headers;
+    s.source(&h)?;
+    native_request(&h)?;
+    s.require_native(NativeService::Identity)?;
+    if parts.uri.query().is_some() {
+        return Err(INTERACTION_DENIED);
+    }
+    if h.get_all(header::CONTENT_TYPE).iter().count() != 1
+        || check(&h, "content-type", "application/x-www-form-urlencoded").is_err()
+    {
+        return Err(Fault(415, "INTERACTION_TYPE"));
+    }
+    let raw = tokio::time::timeout(Duration::from_secs(10), axum::body::to_bytes(body, 8192))
+        .await
+        .map_err(|_| Fault(408, "INTERACTION_TIMEOUT"))?
+        .map_err(|_| Fault(413, "INTERACTION_SIZE"))?;
+    let raw = zeroize::Zeroizing::new(Vec::from(raw));
+    let q = native_result(&raw)?;
+    drop(raw);
+    let mut r = complete_callback(s, h, q, true).await?;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+async fn complete_callback(s: Shared, h: HeaderMap, q: Callback, builtin: bool) -> Res<Response> {
+    let expired = || {
+        if builtin {
+            INTERACTION_DENIED
+        } else {
+            Fault(401, "LOGIN_EXPIRED")
+        }
+    };
+    let handle = cookie(&h, &s.name("pending")).map_err(|_| expired())?;
+    let (pending, mut callback) = {
         let key = digest(handle.as_bytes());
         let mut map = s.pending.lock().unwrap();
-        let current = map.get(&key).ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-        web::verify_isolation(&h, current.web_isolation.as_deref())?;
+        let current = map.get(&key).ok_or_else(expired)?;
+        current.check_callback(&h, builtin)?;
         // An old tab must not consume a newer pending login on a state mismatch.
-        if !ct_eq_str(&q.state, &current.state) { return Err(Fault(401, "INVALID_LOGIN")); }
-        map.remove(&key).ok_or(Fault(401, "LOGIN_EXPIRED"))?
+        if !ct_eq_str(&q.state, &current.state) {
+            return Err(Fault(401, "INVALID_LOGIN"));
+        }
+        if let Some(auth) = &current.native {
+            auth.window.close();
+        }
+        let callback = retirement::Callback::start(&s, &handle, current)?;
+        (
+            map.remove(&key).ok_or(Fault(401, "LOGIN_EXPIRED"))?,
+            callback,
+        )
     };
-    let (proof, interaction) = s.retire_on(&handle, pending.web_route.as_ref()).await
+    let (proof, interaction) = s
+        .retire_on(&handle, pending.web_route.as_ref())
+        .await
         .ok_or(Fault(503, "GATEWAY_UNAVAILABLE"))?;
+    callback.finished();
+    callback.check()?;
     if !pending.web {
         s.require_native(NativeService::Identity)?;
     }
@@ -1386,22 +1628,25 @@ async fn callback(
     let home = if pending.web { &*s.web_prefix } else { "/" };
     let Some(code) = q.code else {
         let mut r = Redirect::to(&format!("{home}?cancelled")).into_response();
+        s.set(&mut r, "pending", "", 0);
         if pending.web {
             s.web.discard(&digest(handle.as_bytes()));
-            s.set(&mut r, "pending", "", 0);
             s.set(&mut r, "isolation", "", 0);
         }
         return Ok(r);
     };
-    let request = s.http.post(&s.token)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", &code),
-            ("redirect_uri", &pending.redirect),
-            ("client_id", &pending.client),
-            ("code_verifier", &pending.verifier),
-        ]);
-    let reply: Value = web::execute(&s, pending.web_route.as_ref(), request).await?
+    if builtin && (proof.is_none() || interaction.is_none()) {
+        return Err(INTERACTION_DENIED);
+    }
+    let request = s.http.post(&s.token).form(&[
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("redirect_uri", &pending.redirect),
+        ("client_id", &pending.client),
+        ("code_verifier", &pending.verifier),
+    ]);
+    let reply: Value = web::execute(&s, pending.web_route.as_ref(), request)
+        .await?
         .error_for_status()?
         .json()
         .await?;
@@ -1466,11 +1711,11 @@ async fn callback(
     let mut r = Redirect::to(home).into_response();
     let mut session = Session {
         confirming: false,
-        browser_verified:false,
+        browser_verified: false,
         web_route: pending.web_route.clone(),
         web_access: None,
-        legal_sequence:0,
-        community: Arc::new(tls_channel::Window::new()),
+        legal_sequence: 0,
+        community: Arc::new(community::Windows::default()),
         push: Uuid::new_v4(),
         push_wake: Arc::new(tokio::sync::watch::channel(0u64).0),
         listeners: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -1494,13 +1739,21 @@ async fn callback(
         expires: exp.min(now() + 3600),
         auth_time: claims["auth_time"].as_u64().unwrap_or(0),
     };
-    admission["legal"]=pending.legal.clone();
+    if builtin && session.interaction.is_none() {
+        return Err(INTERACTION_DENIED);
+    }
+    admission["legal"] = pending.legal.clone();
     // Verify admission and redeem the login choices now. The cloud privacy
     // session is established only by confirmed_login, never by this callback.
     let mut preview = session.clone();
     preview.interaction = None;
+    callback.check()?;
+    let cleanup = retirement::Guard::new(&s, &session, &handle);
     let check = s.send(&preview, "me", admission, proof, true).await?;
     if !check.status().is_success() {
+        if check.status().is_client_error() {
+            cleanup.disarm();
+        }
         if pending.web
             && check.status() == axum::http::StatusCode::FORBIDDEN
             && h.get(header::ACCEPT)
@@ -1524,6 +1777,9 @@ async fn callback(
     let id = hotel::id(&me, "id")?;
     let name = me["name"].as_str().ok_or_else(bad)?.to_owned();
     let visit_active = session.operation.is_some() && me["visitActive"] == true;
+    if builtin && (!visit_active || me["visitConfigured"] != true) {
+        return Err(INTERACTION_DENIED);
+    }
     // Only the private hotel response can attest to the interactive login.
     // A tool selection and the preset label have no effect on this check.
     session.visit_verified = me["visitConfigured"] != true || visit_active;
@@ -1537,18 +1793,47 @@ async fn callback(
     }
     if !pending.web {
         return native::stage(
-            &s, Account { id, name, auth: session }, &me, pending.method, pending.policy_revision, r,
+            &s,
+            &callback,
+            cleanup,
+            Account {
+                id,
+                name,
+                auth: session,
+            },
+            &me,
+            pending.method,
+            pending.policy_revision,
+            r,
         );
     }
-    web::stage(&s, &handle, pending, session, id, name, me)
-    }
+    web::stage(&s, &handle, pending, session, id, name, me, cleanup)
+}
 async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
     s.source(&h)?;
-    native::cancel(&s, &h).await;
-    let mut r = Json(json!({"signedOut":true})).into_response();
-    let mut prior = None;
-    if let Ok(sid) = cookie(&h, &s.name("session")) {
+    let read = |kind| match cookie(&h, &s.name(kind)) {
+        Ok(value) => Ok(Some(value)),
+        Err(Fault(401, "SIGNED_OUT")) => Ok(None),
+        Err(error) => Err(error),
+    };
+    let session = read("session")?;
+    let staged = read("staged")?;
+    let confirm = read("confirm")?;
+    let pending = read("pending")?;
+    if [session.is_some(), staged.is_some(), confirm.is_some()]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+        > 1
+        || (pending.is_some() && (staged.is_some() || confirm.is_some()))
+    {
+        return Err(Fault(401, "AMBIGUOUS_SESSION"));
+    }
+    let mut r = Json(json!({"signedOut":true,"revoked":true})).into_response();
+    let mut receipt = None;
+    if let Some(sid) = session {
         let id = digest(sid.as_bytes());
+        receipt = native::cancel(&s, &id).or_else(|| s.retirements.status(&id));
         let mut lock = s.sessions.lock().unwrap();
         if let Some(b) = lock.get_mut(&id)
             && b.expire()
@@ -1558,22 +1843,46 @@ async fn logout(State(s): State<Shared>, h: HeaderMap) -> Res<Response> {
             let mut b = lock.remove(&id).unwrap();
             // Signing out ends this login only. Saved accounts, including a
             // matching one beneath a private login, require explicit removal.
-            prior = b.active.take().map(|a| a.auth);
+            receipt = b
+                .active
+                .take()
+                .map(|a| retirement::visit(&s, a.auth, &[id]));
             b.install(&s, &mut lock, &mut r);
+        } else if !lock.contains_key(&id) {
+            s.set(&mut r, "session", "", 0);
+            receipt = receipt.or_else(|| s.retirements.status(&id));
         }
     }
-    if let Some(prior) = prior {
-        let _ = tokio::spawn(retire_visit(s.clone(), prior)).await;
+    if let Some(raw) = staged.or(confirm) {
+        let id = digest(raw.as_bytes());
+        receipt = native::cancel(&s, &id).or_else(|| s.retirements.status(&id));
     }
-    if let Ok(id) = cookie(&h, &s.name("pending")) {
-        let attempt = digest(id.as_bytes());
+    if let Some(raw) = pending
+        && receipt.is_none()
+    {
+        let attempt = digest(raw.as_bytes());
         s.web.discard(&attempt);
         let pending = s.pending.lock().unwrap().remove(&attempt);
-        if let Some(p) = pending {
-            if let Some(route) = &p.web_route { s.web.retire_candidate(route); }
-            s.retire_on(&id, p.web_route.as_ref()).await;
-        }
+        receipt = if let Some(p) = pending {
+            if let Some(route) = &p.web_route {
+                s.web.retire_candidate(route);
+            }
+            Some(retirement::ticket(&s, raw, p.web_route, p.expires))
+        } else {
+            native::cancel(&s, &attempt).or_else(|| s.retirements.status(&attempt))
+        };
     }
+    // Invalidate all local handles before waiting for the original route.
+    if let Some(receipt) = receipt
+        && !receipt.confirmed().await
+    {
+        *r.status_mut() = StatusCode::ACCEPTED;
+        *r.body_mut() = Json(json!({"signedOut":true,"revoked":false}))
+            .into_response()
+            .into_body();
+    }
+    s.set(&mut r, "staged", "", 0);
+    s.set(&mut r, "confirm", "", 0);
     s.set(&mut r, "pending", "", 0);
     if cookie(&h, &s.name("route")).is_ok() {
         s.set(&mut r, "route", "", 0);
@@ -1670,22 +1979,32 @@ async fn call(State(s): State<Shared>, h: HeaderMap, body: axum::body::Bytes) ->
     {
         return Err(Fault(409, "ADMIN_LOCKOUT"));
     }
-    if cmd == "setLoginPolicy" && s.product == "admin"
-        && v["data"]["modes"].as_array().is_some_and(|a| a.iter().any(|m| m == "internal"))
+    if cmd == "setLoginPolicy"
+        && s.product == "admin"
+        && v["data"]["modes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m == "internal"))
         && s.modes.iter().any(|m| m == "internal")
-        && !identity_transport_ready(&s).await
+        && !identity_ready(&s).await
     {
-        return Err(Fault(503, "IDENTITY_TRANSPORT_UNAVAILABLE"));
+        return Err(Fault(503, "GATEWAY_UNAVAILABLE"));
     }
     if context.is_some() {
-        if actor.web_route.is_none() { return Err(Fault(401, "SIGNED_OUT")); }
+        if actor.web_route.is_none() {
+            return Err(Fault(401, "SIGNED_OUT"));
+        }
         web::check_access(&s, &actor, &h, cmd, &v["data"])?;
         if cmd == "manageLocalPermissions" {
             let mut sessions = s.sessions.lock().unwrap();
-            let b = sessions.get_mut(&id).filter(|b| b.context == generation)
-                .ok_or(Fault(409,"ACCOUNT_CHANGED"))?;
-            let access = b.active.as_mut().and_then(|a| a.auth.web_access.as_mut())
-                .ok_or(Fault(401,"SIGNED_OUT"))?;
+            let b = sessions
+                .get_mut(&id)
+                .filter(|b| b.context == generation)
+                .ok_or(Fault(409, "ACCOUNT_CHANGED"))?;
+            let access = b
+                .active
+                .as_mut()
+                .and_then(|a| a.auth.web_access.as_mut())
+                .ok_or(Fault(401, "SIGNED_OUT"))?;
             return access.management(&v["data"]);
         }
     }
@@ -1955,28 +2274,15 @@ mod visit_tests {
     }
 
     #[test]
-    fn startup_identity_diagnostics_detect_tls_and_privacy_entry_mismatches() {
-        let ok = json!({"tls": true, "visitKeyConfigured": true, "privacyEntryConfigured": true});
-        assert!(identity_config_warnings("traveler", true, &ok).is_empty());
-        assert!(identity_config_warnings("traveler", false, &ok).is_empty());
-
-        let no_tls =
-            json!({"tls": false, "visitKeyConfigured": true, "privacyEntryConfigured": true});
-        let tls_warns = identity_config_warnings("traveler", true, &no_tls);
-        assert_eq!(tls_warns.len(), 1);
-        assert_eq!(tls_warns[0]["code"], "IDENTITY_TLS_MISMATCH");
-        assert!(identity_config_warnings("traveler", false, &no_tls).is_empty());
-
-        let no_privacy_entry =
-            json!({"tls": true, "visitKeyConfigured": true, "privacyEntryConfigured": false});
-        let entry_warns = identity_config_warnings("studio", true, &no_privacy_entry);
-        assert_eq!(entry_warns.len(), 1);
-        assert_eq!(entry_warns[0]["code"], "IDENTITY_PRIVACY_ENTRY_MISSING");
-
-        let both_missing =
-            json!({"tls": false, "visitKeyConfigured": true, "privacyEntryConfigured": false});
-        let both_warns = identity_config_warnings("admin", true, &both_missing);
-        assert_eq!(both_warns.len(), 2);
+    fn startup_identity_diagnostics_check_privacy_entry() {
+        let mut status = json!({"visitKeyConfigured":true, "privacyEntryConfigured":true});
+        assert!(identity_config_warnings("traveler", &status).is_empty());
+        status["privacyEntryConfigured"] = json!(false);
+        let warnings = identity_config_warnings("studio", &status);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["code"], "IDENTITY_PRIVACY_ENTRY_MISSING");
+        status["visitKeyConfigured"] = json!(false);
+        assert!(identity_config_warnings("admin", &status).is_empty());
     }
 
     #[test]
@@ -1990,7 +2296,7 @@ mod visit_tests {
                 web_route: None,
                 web_access: None,
                 legal_sequence: 1,
-                community: Arc::new(tls_channel::Window::new()),
+                community: Arc::new(community::Windows::default()),
                 push: Uuid::new_v4(),
                 push_wake: Arc::new(tokio::sync::watch::channel(0u64).0),
                 listeners: Arc::new(tokio::sync::Semaphore::new(1)),

@@ -1,4 +1,5 @@
-//! Only the trusted TLS edge can contact this listener. Never route /private to the edge.
+//! The HTTPS edge may forward only public routes. The private routes require
+//! authenticated product services and cannot be selected by the renderer.
 //! The browser gets a short, host-only gate cookie. Rauthy cookies stay in a
 //! separate jar per login. They are never reused across accounts or returned to the app.
 use super::*;
@@ -50,7 +51,8 @@ struct Login {
     web: bool,
     admin_client: bool,
     screen: tokio::sync::Mutex<independent_ui::Screen>,
-    tunnel: Option<tls_channel::Window>,
+    native: Option<interaction::Window>,
+    policy_revision: i64,
     account_key: String,
     ticket_expires: u64,
     expires: u64,
@@ -64,7 +66,6 @@ struct Gateway {
     web_callbacks: HashMap<&'static str, String>,
     visit_key: Option<ring::hmac::Key>,
     admin_key: Option<String>,
-    tls: Option<tokio_rustls::TlsAcceptor>,
     origin: String,
     private: String,
     http: reqwest::Client,
@@ -77,12 +78,13 @@ struct Gateway {
 }
 type Shared = Arc<Gateway>;
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Permit {
     isolation: Option<String>,
     tool: Option<visit::LoginTool>,
     instance: Option<uuid::Uuid>,
-    #[serde(default)]
-    tunnel: bool,
+    #[serde(rename = "policyRevision")]
+    policy_revision: Option<i64>,
     handle: String,
     authorize: Option<String>,
     mode: Option<String>,
@@ -109,7 +111,7 @@ fn allowed_url(g: &Gateway, s: &str) -> Res<url::Url> {
     Ok(u)
 }
 fn key(g: &Gateway, h: &HeaderMap, handle: &str) -> Res<String> {
-    if !opaque(handle) {
+    if !opaque(handle) || h.get_all("x-identity-key").iter().count() != 1 {
         return Err(deny());
     }
     let k = g
@@ -120,12 +122,13 @@ fn key(g: &Gateway, h: &HeaderMap, handle: &str) -> Res<String> {
     Ok(digest(format!("{k}.{handle}").as_bytes()))
 }
 pub(super) fn caller_product(h: &HeaderMap) -> Option<&'static str> {
-    ["traveler", "studio", "admin"]
-        .into_iter()
-        .find(|product| {
-            env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
-                .is_ok_and(|value| check(h, "x-identity-key", &value).is_ok())
-        })
+    if h.get_all("x-identity-key").iter().count() != 1 {
+        return None;
+    }
+    ["traveler", "studio", "admin"].into_iter().find(|product| {
+        env::var(format!("IDENTITY_KEY_{}", product.to_ascii_uppercase()))
+            .is_ok_and(|value| check(h, "x-identity-key", &value).is_ok())
+    })
 }
 fn container_required() -> bool {
     env::var("WEB_ISOLATED_EXTENSION").as_deref() == Ok("firefox-container")
@@ -151,14 +154,24 @@ async fn grant(
     Json(p): Json<Permit>,
 ) -> Res<Json<serde_json::Value>> {
     let account_key = key(&g, &h, &p.handle)?;
-    if p.tunnel && g.tls.is_none() {
-        return Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"));
-    }
     let mode = p.mode.as_deref().unwrap_or("external");
-    if !matches!(mode, "internal" | "external")
-        || p.tunnel != (mode == "internal" && p.web == Some(false))
-    {
+    let policy_revision = p
+        .policy_revision
+        .filter(|revision| *revision >= 0)
+        .ok_or_else(deny)?;
+    let native = mode == "internal" && p.web == Some(false);
+    if !matches!(mode, "internal" | "external") {
         return Err(deny());
+    }
+    if native
+        && (p.instance.is_none_or(|id| id.is_nil())
+            || g.visit_key.is_none()
+            || !matches!(
+                current_privacy_entry_status(&g.origin, true),
+                PrivacyEntryStatus::Configured
+            ))
+    {
+        return Err(Fault(503, "GATEWAY_UNAVAILABLE"));
     }
     let authorize = p.authorize.ok_or_else(deny)?;
     let url = allowed_url(&g, &authorize)?;
@@ -210,6 +223,15 @@ async fn grant(
     let mut t = g.tickets.lock().unwrap();
     let ts = now();
     t.retain(|_, v| v.ticket_expires > ts);
+    if t.values().any(|l| l.account_key == account_key)
+        || g.active
+            .lock()
+            .unwrap()
+            .values()
+            .any(|l| l.expires > ts && l.account_key == account_key)
+    {
+        return Err(deny());
+    }
     let product_count = t.values().filter(|v| v.product == product).count();
     if t.len() >= 1024 || product_count >= product_slot_cap(product) {
         return Err(Fault(429, "LOGIN_LIMIT"));
@@ -236,7 +258,8 @@ async fn grant(
                 .as_ref()
                 .is_some_and(|k| check(&h, "x-identity-key", k).is_ok()),
             screen: Default::default(),
-            tunnel: p.tunnel.then(tls_channel::Window::new),
+            native: native.then(interaction::Window::new),
+            policy_revision,
             account_key,
             ticket_expires,
             expires,
@@ -247,7 +270,6 @@ async fn grant(
     );
     Ok(Json(json!({
         "ticket": token,
-        "tunnel": p.tunnel,
         "ticketExpiresAt": ticket_expires.saturating_mul(1000),
         "loginExpiresAt": expires.saturating_mul(1000),
     })))
@@ -270,11 +292,24 @@ async fn finish(State(g): State<Shared>, h: HeaderMap, Json(p): Json<Permit>) ->
         response.headers_mut().insert(visit::HEADER, visit);
         response.headers_mut().insert(privacy::ATTEST, interaction);
     }
+    // A handler may still hold the Login while processing a delayed response.
+    for l in t
+        .values()
+        .chain(a.values())
+        .filter(|l| l.account_key == account)
+    {
+        if let Some(window) = &l.native {
+            window.close();
+        }
+    }
     t.retain(|_, v| v.account_key != account && v.ticket_expires > ts);
     a.retain(|_, v| v.account_key != account && v.expires > ts);
     Ok(response)
 }
 fn check_host(g: &Gateway, h: &HeaderMap) -> Res<()> {
+    if h.get_all("host").iter().count() != 1 || h.get_all("origin").iter().count() > 1 {
+        return Err(deny());
+    }
     check(
         h,
         "host",
@@ -322,13 +357,12 @@ async fn launch(
     }
     let token = secret();
     let mut r = Redirect::to(&l.authorize).into_response();
-    r.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_str(&format!(
-            "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ACTIVE_TTL_SECS}"
-        ))
-        .unwrap(),
-    );
+    let mut value = HeaderValue::from_str(&format!(
+        "{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ACTIVE_TTL_SECS}"
+    ))
+    .map_err(|_| deny())?;
+    value.set_sensitive(true);
+    r.headers_mut().insert(header::SET_COOKIE, value);
     a.insert(digest(token.as_bytes()), l);
     Ok(r)
 }
@@ -351,7 +385,7 @@ async fn forward(
     method: Method,
     OriginalUri(uri): OriginalUri,
     h: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Res<Response> {
     check_host(&g, &h)?;
     if !target(uri.path()) || !matches!(method, Method::GET | Method::POST) {
@@ -388,45 +422,28 @@ async fn forward(
     if method == Method::GET && uri.path() == AUTH && public.as_str() != l.authorize {
         return Err(deny());
     }
+    let body = access::read_bounded(body, 16 * 1024).await?;
     independent_ui::handle(&g, &l, &method, &public, &h, &body)
         .await?
         .ok_or_else(deny)
 }
 
-// This rustls endpoint lives only inside an authenticated protocol upgrade.
-// Its router exposes neither the product API nor the gateway control plane.
+// A browser cookie and an authenticated product operation have distinct scopes.
+mod access;
+pub(super) use access::{
+    approval_request, interaction_headers, login_request, post_private, protected_json,
+    read_interaction,
+};
+use access::{dispatch, interact};
+
 #[derive(Clone)]
 struct Bound(String);
 fn matches_scope(l: &Login, scope: Option<&axum::Extension<Bound>>) -> bool {
-    match (&l.tunnel, scope) {
+    match (&l.native, scope) {
         (None, None) => true,
         (Some(_), Some(axum::Extension(Bound(k)))) => l.account_key == *k,
         _ => false,
     }
-}
-fn tls_settings() -> Option<tokio_rustls::TlsAcceptor> {
-    use tokio_rustls::rustls::{
-        self,
-        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    };
-    if env::var_os("IDENTITY_TLS_CHAIN").is_none() && env::var_os("IDENTITY_TLS_KEY").is_none() {
-        return None;
-    }
-    let cert = CertificateDer::pem_file_iter(required("IDENTITY_TLS_CHAIN"))
-        .expect("read identity chain")
-        .collect::<Result<Vec<_>, _>>()
-        .expect("identity certificate");
-    let key = PrivateKeyDer::from_pem_file(required("IDENTITY_TLS_KEY")).expect("identity TLS key");
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS versions")
-    .with_no_client_auth()
-    .with_single_cert(cert, key)
-    .expect("identity certificate/key mismatch");
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrivacyEntryStatus {
@@ -479,7 +496,6 @@ async fn status(State(g): State<Shared>, h: HeaderMap) -> Res<Json<serde_json::V
         PrivacyEntryStatus::Configured
     );
     Ok(Json(json!({
-        "tls": g.tls.is_some(),
         "origin": g.origin,
         "product": product,
         "webCallback": g.web_callbacks.get(product),
@@ -488,62 +504,6 @@ async fn status(State(g): State<Shared>, h: HeaderMap) -> Res<Json<serde_json::V
     })))
 }
 
-async fn tunnel(State(g): State<Shared>, mut request: axum::extract::Request) -> Res<Response> {
-    if !channel_server::requested(&request) {
-        return Err(deny());
-    }
-    let tls = g
-        .tls
-        .clone()
-        .ok_or(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))?;
-    let h = request.headers();
-    let handle = h
-        .get("x-identity-handle")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(deny)?;
-    let account_key = key(&g, h, handle)?;
-    // A single grant can span several browser connections, even across the
-    // atomic switch from one-use ticket to authenticated window cookie.
-    let lease = {
-        let t = g.tickets.lock().unwrap();
-        let a = g.active.lock().unwrap();
-        let login = t
-            .values()
-            .filter(|l| l.ticket_expires > now())
-            .chain(a.values().filter(|l| l.expires > now()))
-            .find(|l| l.account_key == account_key)
-            .ok_or_else(deny)?;
-        login
-            .tunnel
-            .as_ref()
-            .ok_or_else(deny)?
-            .acquire(Duration::from_secs(login.expires.saturating_sub(now())))
-            .ok_or(Fault(429, "LOGIN_LIMIT"))?
-    };
-    let up = hyper::upgrade::on(&mut request);
-    tokio::spawn(lease.run(async move {
-        use hyper_util::{
-            rt::{TokioIo, TokioTimer},
-            service::TowerToHyperService,
-        };
-        let Ok(raw) = up.await else { return };
-        let Ok(Ok(tls)) =
-            tokio::time::timeout(Duration::from_secs(12), tls.accept(TokioIo::new(raw))).await
-        else {
-            return;
-        };
-        let app = public_routes()
-            .layer(axum::Extension(Bound(account_key)))
-            .with_state::<()>(g);
-        let _ = hyper::server::conn::http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(Duration::from_secs(10))
-            .max_buf_size(65536)
-            .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
-            .await;
-    }));
-    Ok(channel_server::switching())
-}
 fn public_routes() -> Router<Shared> {
     use tower_http::set_header::SetResponseHeaderLayer;
     Router::new()
@@ -641,8 +601,12 @@ pub async fn start() {
         );
     }
     let http = reqwest::Client::builder()
+        // The protected operation never accepts a renderer-selected user
+        // agent. Rauthy needs a nonempty value for session and login requests.
+        .user_agent("Daydream-Identity/1")
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(16))
         .default_headers(routing)
         .build()
@@ -651,6 +615,7 @@ pub async fn start() {
     let hotel_http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(6))
         .build()
         .unwrap();
@@ -687,7 +652,6 @@ pub async fn start() {
         web_callbacks,
         visit_key,
         admin_key: env::var("IDENTITY_KEY_ADMIN").ok(),
-        tls: tls_settings(),
         origin,
         private,
         http,
@@ -721,10 +685,10 @@ pub async fn start() {
     let app = public_routes()
         .merge(approval::routes())
         .route("/private/status", get(status))
-        .route("/private/privacy-tunnel", get(approval::tunnel))
+        .route("/private/privacy", post(approval::interact))
         .route("/private/grant", post(grant))
         .route("/private/finish", post(finish))
-        .route("/private/tunnel", get(tunnel))
+        .route("/private/identity", post(interact))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .with_state(g);
     serve(app, "127.0.0.1:4935").await
@@ -813,7 +777,6 @@ mod tests {
             web_callbacks: HashMap::new(),
             visit_key: Some(visit_key),
             admin_key: None,
-            tls: None,
             origin: "https://auth.example.test".into(),
             private: "http://127.0.0.1:8080".into(),
             http: reqwest::Client::new(),
@@ -837,7 +800,8 @@ mod tests {
             web,
             admin_client: false,
             screen: Default::default(),
-            tunnel: None,
+            native: (mode == "internal" && !web).then(interaction::Window::new),
+            policy_revision: 0,
             account_key: "acct".into(),
             ticket_expires: now() + 180,
             expires: now() + 300,

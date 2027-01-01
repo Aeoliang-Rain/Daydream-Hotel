@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import sys
 import tarfile
@@ -120,25 +121,38 @@ def build_info(data):
 
 
 def verify_channel(files, server, software, preview, *, rust_node, sdk):
+    # Use only the checkout's verifier. Candidate scripts and binaries are data.
+    inspect = runpy.run_path(str(CONFIG.parent / "transfer/deploy/release.py"))["inspect_archive"]
+    check_sources = runpy.run_path(str(CONFIG.parent / "package-runtime-docs.py"))["check_sources"]
     backend, deploy, *web = server
-    runtime = build_info(files[backend])
+    runtime, runtime_files = inspect(io.BytesIO(files[backend]), "runtime")
+    kit, kit_files = inspect(io.BytesIO(files[deploy]), "tools")
     commit = runtime.get("commit", "")
     check(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit), "invalid commit")
     base = dict(commit=commit, version=software, status="candidate")
-    check(runtime == dict(base, channel="development") and build_info(files[deploy]) == base,
+    check(runtime == dict(base, channel="development") and kit == base,
           "wrong backend or deployment identity")
+    check_sources(kit_files, runtime_files)
     check(build_info(files[rust_node]) == dict(base, version=sdk), "wrong Rust node identity")
     for product, name in zip(PRODUCTS, web, strict=True):
         expected = dict(revision=commit, product=product, version=preview, status="candidate")
-        check(build_info(files[name]) == expected, f"wrong {product} web identity")
+        identity, _ = inspect(io.BytesIO(files[name]), product)
+        check(identity == expected, f"wrong {product} web identity")
 
 
 def server_guide(software, preview, server):
     return f"""# 白日梦酒店服务器 {preview}
 
 本包供 Linux x86_64 隔离测试使用。需要 Python 3.11 或更高版本。
-先从独立可信渠道确认服务器内层清单的 SHA-256，设为 PIN。核对本包的 `SHA256SUMS` 后，
-在解压目录运行 `sha256sum -c SHA256SUMS`。将解压目录的绝对路径设为 A。
+先从独立可信渠道确认服务器内层清单的 SHA-256，设为 PIN。在解压目录运行下列命令。
+两项均通过后再使用包内文件。保持部署工具压缩包、开发通道后端、网站和清单同处此目录。
+
+```sh
+A="$(pwd -P)"
+printf '%s  SHA256SUMS\\n' "$PIN" | sha256sum -c - && sha256sum -c SHA256SUMS
+```
+
+常规部署为旅者、造梦空间、后台和认证分别配置 HTTPS 来源。默认外置登录，网站关闭。
 
 ## Docker Compose（默认）
 
@@ -151,8 +165,9 @@ python3 -I -B platform/compose/prepare.py --source "$A" --pin "$PIN" --channel d
 
 ## Linux 原生部署
 
-此方式需要 PostgreSQL。
-把 `{server[1]}` 解到单独的工具目录，阅读其中的 `README.md`。
+此方式需要 PostgreSQL。将已核验的 `{server[1]}` 解到单独的只读工具目录。
+按其中的 `README.md` 将 `entry.example.json` 复制到工具目录外作为 `entry.json`，
+填写实例、域名和端口。后端包的 `edge.conf` 是入口模板。
 将私有部署根目录的绝对路径设为 R（权限 0700），在工具目录暂存开发通道候选版。
 
 ```sh
@@ -162,7 +177,7 @@ python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel development --versi
 暂存本身不会切换正在运行的服务。
 
 两种方式均可按需追加 `--web traveler`、`--web studio` 或 `--web admin`。
-网站默认关闭。按相应部署指南启用所需产品，选择独立 HTTPS 入口或单域名分流。
+按相应部署指南启用所需产品。单域名分流属于可选高级配置，内置登录需实例另行允许。
 
 许可见 `LICENSE` 和 `THIRD-PARTY-NOTICES.txt`。
 """.encode()

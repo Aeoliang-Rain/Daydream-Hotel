@@ -33,7 +33,7 @@ const account: Account = {
   product: "traveler",
   revision: 1,
   favorites: [],
-  version: "0.3.2",
+  version: "0.3.3",
   channel: "stable",
 };
 

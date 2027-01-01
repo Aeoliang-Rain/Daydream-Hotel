@@ -162,6 +162,8 @@ export async function admissionMatrix({
       if (shared) {
         await start(product, { ...config, WEB_ISOLATED_EXTENSION: "" }, false);
         await start(product, { ...config, WEB_HOTELS: JSON.stringify([other]) }, false);
+        await start(product, { ...config, WEB_CHANNEL_PUBLIC: "1", WEB_CHANNEL_LOOPBACK_PORT: "8443" }, false);
+        await start(product, { ...config, WEB_CHANNEL_PUBLIC: "invalid" }, false);
       }
       for (const architecture of ["browser", "compatibility"]) {
         const endpoint = await start(product, { ...config, WEB_RUNTIME: architecture });
@@ -192,10 +194,21 @@ export async function admissionMatrix({
         assert.equal((await conflict.json()).error, "CONNECTION_ENTRY");
         const denied = await post("login?mode=external", { legal: syntheticReceipt });
         assert.equal(denied.status, 403);
+        for (const marker of [
+          { "sec-daydream-native": "1" },
+          { "x-hotel-interaction": id() },
+          { "x-loopback-port": "43210", "sec-daydream-native": "1", "sec-fetch-site": "same-origin" },
+        ]) {
+          const blocked = await post("login?mode=internal", { legal: syntheticReceipt }, marker);
+          assert.equal(blocked.status, 403);
+          assert.equal(blocked.headers.get("set-cookie"), null);
+        }
         for (const decision of ["cancel", "allow"]) {
           const login = await post("login?mode=internal", { legal: syntheticReceipt });
           assert.equal(login.status, 200);
           const body = await login.json();
+          assert.equal(body.loginRevision, before.loginRevision);
+          assert(!Object.hasOwn(body, "nativeProof") && !Object.hasOwn(body, "nativeState"));
           const startUrl = new URL(body.authorize);
           assert.equal(startUrl.origin, auth);
           assert.match(startUrl.pathname, /^\/_ddh\/start\/[A-Za-z0-9_-]{43}$/);

@@ -1,7 +1,7 @@
 {
-  "softwareVersion": "0.3.2",
-  "previewVersion": "0.3.2-preview",
-  "sdkVersion": "0.6.0",
+  "softwareVersion": "0.3.3",
+  "previewVersion": "0.3.3-preview",
+  "sdkVersion": "0.7.0",
   "protocolVersion": 5,
   "defaultProtocols": [5],
   "formats": {

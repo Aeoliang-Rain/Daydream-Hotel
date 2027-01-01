@@ -25,11 +25,12 @@ from candidate import (
     validate,
 )
 from scenarios import CASES, PRODUCTS, artifacts, steps, target
-from trials import PHASES, evaluate
+from trials import OBSERVATION_SCHEMA, PHASES, evaluate
 
 
 def plan(case):
     return {
+        "schema": OBSERVATION_SCHEMA,
         "case": case,
         "artifacts": artifacts(case),
         "target": None if case == "defaults" else asdict(target(case)),
@@ -131,7 +132,7 @@ def invite_ui(args, raw):
     ]
     require(raw.splitlines() == expected, "incomplete-invite-ui-summary")
     return {
-        "schema": 1,
+        "schema": OBSERVATION_SCHEMA,
         "candidate": args.pin,
         "case": "support",
         "tool": "invite-ui",

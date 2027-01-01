@@ -193,7 +193,7 @@ pub fn notification_target(value: &str) -> Option<String> {
     Some(target(scope["account"].as_str()?, token))
 }
 pub(super) async fn redeem_parts(
-    http: reqwest::Client,
+    http: crate::AccountHttp,
     entry: String,
     routing: String,
     cookie: String,
@@ -223,7 +223,7 @@ pub(super) async fn verify(c: &Connection, cookie: &str, scope: Value) -> Outcom
     verify_parts(&c.http, &c.entry, &c.routing, cookie, scope).await
 }
 pub(super) async fn verify_parts(
-    http: &reqwest::Client,
+    http: &crate::AccountHttp,
     entry: &str,
     routing: &str,
     cookie: &str,

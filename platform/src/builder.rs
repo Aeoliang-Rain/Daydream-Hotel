@@ -162,25 +162,16 @@ const FORBIDDEN_ENV: &[&str] = &[
     "HOTEL_BIND",
     "FORGEJO_GIT_USERS",
     "FORGEJO_UI_KEY",
-    "IDENTITY_KEY",
-    "IDENTITY_KEY_TRAVELER",
-    "IDENTITY_KEY_STUDIO",
-    "IDENTITY_KEY_ADMIN",
-    "IDENTITY_TLS_KEY",
-    "IDENTITY_ROUTE_VALUE",
-    "FILE_S3_ACCESS_KEY",
-    "FILE_S3_SECRET_KEY",
-    "FILE_S3_ENDPOINT",
-    "FILE_S3_BUCKET",
-    "FILE_S3_REGION",
-    "FILE_S3_PREFIX",
     "PUSH_SYSTEM_KEY",
     "PUSH_HOSTED_KEY",
 ];
 fn forbidden_env_name(name: &str) -> bool {
+    let normalized = name.to_ascii_uppercase();
+    let name = normalized.as_str();
     FORBIDDEN_ENV.contains(&name)
         || name.starts_with("FILE_S3_")
-        || name.starts_with("IDENTITY_KEY")
+        || name.starts_with("IDENTITY_")
+        || name.starts_with("DDH_GATEWAY")
 }
 pub async fn start() {
     for (k, _) in env::vars() {
@@ -465,7 +456,11 @@ mod tests {
             "FILE_S3_SECRET_KEY",
             "FILE_S3_ACCESS_KEY",
             "IDENTITY_KEY_TRAVELER",
-            "IDENTITY_TLS_KEY",
+            "IDENTITY_ROUTE_VALUE",
+            "DDH_GATEWAY_KEY",
+            "ddh_gateway_key",
+            "identity_route_value",
+            "DDH_GATEWAY_KEY_FILE",
             "CLIENT_KEY",
         ] {
             assert!(forbidden_env_name(key), "missing forbidden env: {key}");

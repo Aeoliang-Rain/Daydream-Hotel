@@ -368,9 +368,9 @@ public final class NativeAppSecurityAndUiTest {
         assertEquals("初次见面，造梦者", NoticeGate.greetingForProduct("studio"), "studio greeting");
         assertEquals("初次见面，管理员", NoticeGate.greetingForProduct("admin"), "admin greeting");
 
-        assertTrue(NoticeGate.isPreviewVersion("0.3.2-preview"), "preview version detected");
-        assertTrue(NoticeGate.isPreviewVersion("0.3.2-Preview"), "preview case-insensitive");
-        assertFalse(NoticeGate.isPreviewVersion("0.3.2"), "stable version has no preview badge");
+        assertTrue(NoticeGate.isPreviewVersion("0.3.3-preview"), "preview version detected");
+        assertTrue(NoticeGate.isPreviewVersion("0.3.3-Preview"), "preview case-insensitive");
+        assertFalse(NoticeGate.isPreviewVersion("0.3.3"), "stable version has no preview badge");
         assertFalse(NoticeGate.isPreviewVersion(null), "null version safe");
 
         assertEquals("正在打开白日梦酒店…", DaydreamUi.splashSubtitle("traveler"), "traveler splash");
@@ -447,26 +447,18 @@ public final class NativeAppSecurityAndUiTest {
                 LoginActivity.isCallbackParts(
                         "http", "127.0.0.1:5459", "/client/callback", "code=abc&state=xyz", null, 5459),
                 "allow /client/callback with query");
-        assertTrue(
-                LoginActivity.isCallbackDoneParts(
-                        "http", "127.0.0.1:5459", "/client/callback/done", null, null, 5459),
-                "allow /client/callback/done with null query and null fragment");
-        assertFalse(
-                LoginActivity.isCallbackDoneParts(
-                        "http", "127.0.0.1:5459", "/client/callback/done", "code=abc", null, 5459),
-                "reject /client/callback/done with query");
-        assertFalse(
-                LoginActivity.isCallbackDoneParts(
-                        "http", "127.0.0.1:5459", "/client/callback/done", null, "frag", 5459),
-                "reject /client/callback/done with fragment");
-        assertFalse(
-                LoginActivity.isCallbackDoneParts(
-                        "https", "127.0.0.1:5459", "/client/callback/done", null, null, 5459),
-                "reject https scheme for loopback callback/done");
-        assertFalse(
-                LoginActivity.isCallbackDoneParts(
-                        "http", "127.0.0.1:9999", "/client/callback/done", null, null, 5459),
-                "reject mismatched port for callback/done");
+        for (String[] item : new String[][] {
+            {"http","127.0.0.1:5459","/client/callback/done",null,null},
+            {"http","127.0.0.1:5459","/client/callback","",null},
+            {"http","127.0.0.1:5459","/client/callback","code=X","frag"},
+            {"https","127.0.0.1:5459","/client/callback","code=X",null},
+            {"http","127.0.0.1:9999","/client/callback","code=X",null},
+            {"http","127.0.0.1:5459","/client/callback/done","code=X",null},
+            {"http","localhost:5459","/client/callback","code=X",null},
+        }) {
+            assertFalse(LoginActivity.isCallbackParts(item[0],item[1],item[2],item[3],item[4],5459),
+                "only the exact private operation may finish login");
+        }
 
         assertEquals(
                 "https://id.example.test:8443",

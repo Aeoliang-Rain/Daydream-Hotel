@@ -251,37 +251,31 @@ public final class HotelActivity extends Activity {
         return 0x7000 | ((int) attempt & 0xfff);
     }
 
-    private static boolean openLogin(String url,int callback,boolean tunnel,long attempt) {
-        HotelActivity activity=owner;
-        if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
-            url==null||!tunnel||!LoginActivity.valid(Uri.parse(url))||callback<1024||callback>65535)return false;
-        try{
-            activity.loginAttempt = attempt;
-            activity.startActivityForResult(new Intent(activity, LoginActivity.class)
-                .putExtra("target",url).putExtra("callback",callback)
-                .putExtra("tunnel",callback), loginRequest(attempt));
+    private static boolean openProtected(String operation, boolean login, long attempt) {
+        HotelActivity activity = owner;
+        if (activity == null || !activity.foreground || activity.isFinishing() || activity.isDestroyed()
+                || operation == null || login != (attempt != 0)) return false;
+        try {
+            Intent target = new Intent(activity, login ? LoginActivity.class : ApprovalActivity.class);
+            ProtectedChannel.attach(target, operation, login);
+            if (login) activity.loginAttempt = attempt;
+            activity.startActivityForResult(target, login ? loginRequest(attempt) : 0x444B);
             return true;
         } catch (RuntimeException unavailable) {
-            if (activity.loginAttempt == attempt) activity.loginAttempt = 0;
+            if (login && activity.loginAttempt == attempt) activity.loginAttempt = 0;
             return false;
         }
     }
-    private static boolean openApproval(String url,int tunnel) {
-        HotelActivity activity=owner;
-        if(activity==null||!activity.foreground||activity.isFinishing()||activity.isDestroyed()||
-            url==null||!ApprovalActivity.valid(Uri.parse(url)))return false;
+
+    private static boolean openExternalApproval(String url) {
+        HotelActivity activity = owner;
+        if (activity == null || !activity.foreground || activity.isFinishing() || activity.isDestroyed()
+                || url == null || !ApprovalActivity.valid(Uri.parse(url))) return false;
         try {
-            Intent target;
-            if(tunnel==0){
-                target=new Intent(Intent.ACTION_VIEW,Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE);
-            } else {
-                if(tunnel<1024||tunnel>65535)return false;
-                target=new Intent(activity,ApprovalActivity.class)
-                    .putExtra("target",url).putExtra("tunnel",tunnel);
-            }
-            activity.startActivity(target);
+            activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                    .addCategory(Intent.CATEGORY_BROWSABLE));
             return true;
-        } catch (RuntimeException rejected){ return false; }
+        } catch (RuntimeException rejected) { return false; }
     }
     private static final int LOCAL_CONSENT_REQUEST = 0x4448;
     private static final int LOCAL_PASSWORD_REQUEST = 0x4449;
@@ -594,7 +588,7 @@ public final class HotelActivity extends Activity {
             loginAttempt = 0;
             if (resultCode != RESULT_OK && browser != null && !isFinishing() && !isDestroyed()) {
                 // Only a generation number crosses into the app. The authorization
-                // URL and all credential material stay inside the login process.
+                // URL and credentials stay inside the protected login flow.
                 browser.evaluateJavascript("window.dispatchEvent(new CustomEvent('hotel-login-ended',"
                     + "{detail:'" + Long.toUnsignedString(attempt) + "'}))", null);
             }

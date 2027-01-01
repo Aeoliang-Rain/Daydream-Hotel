@@ -11,6 +11,7 @@ import {
 import type { Program } from "../../../platform/sdk/src/program";
 import type { RecordContext } from "../../../platform/sdk/src/records";
 import { confirmAttachment } from "./AttachmentAccess";
+import { presentApproval } from "./PersonalConfirmation";
 import { encryptedAction } from "./StorageFiles";
 import { VaultPolicyPanel } from "./VaultPolicyPanel";
 import { PendingManage, useCloudManagement } from "./VisitPanel";
@@ -305,30 +306,12 @@ export function resourceAccess(
   }
   async function open(prompt: CloudPrompt) {
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
-    if (!native) {
-      const r = await fetch("./client/info", {
-        redirect: "error",
-        credentials: "same-origin",
-        cache: "no-store",
-        signal: abort.signal,
-      });
-      if (!r.ok) throw Error("PRIVACY_LOGIN_REQUIRED");
-      const info = await r.json();
-      const target = new URL(prompt.url);
-      if (
-        (prompt.mode !== "external" && prompt.mode !== "internal") ||
-        prompt.transport !== "direct" ||
-        target.protocol !== "https:" ||
-        (target.origin === location.origin && info.webIsolation !== "firefox-container") ||
-        info.approvalOrigin !== target.origin ||
-        !/^[0-9a-f-]{36}$/.test(prompt.id) ||
-        target.href !== `${target.origin}/_ddh/privacy/${prompt.id}`
-      )
-        throw Error("PRIVACY_LOGIN_REQUIRED");
-    }
+    const current = abort;
+    const task = await presentApproval("privacy", prompt, current.signal);
+    if (current !== abort) throw Error("PRIVACY_CONTEXT_CHANGED");
     if (closed || abort.signal.aborted) throw Error("PRIVACY_CONTEXT_CHANGED");
     publish({
-      url: !native || prompt.mode === "external" ? prompt.url : undefined,
+      url: task.url,
       promptId: prompt.id,
       expires: prompt.expires,
       cancel: closeRequest,

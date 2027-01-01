@@ -532,6 +532,7 @@ try {
       "POST",
       {
         handle,
+        policyRevision: 1,
         instance: "72616469-6f00-4000-8000-000000000001",
         authorize: `${origin + auth}?${q}`,
       },
@@ -705,6 +706,7 @@ try {
     const tool = { pair: randomUUID(), name: "Studio Test", commitment: id() };
     const grant = {
       handle: id(),
+      policyRevision: 1,
       instance: "72616469-6f00-4000-8000-000000000001",
       tool,
       authorize: `${origin + auth}?${q}`,
@@ -747,7 +749,7 @@ try {
       await call(
         "/private/grant",
         "POST",
-        { handle: id(), authorize: `${origin + auth}?${q}` },
+        { handle: id(), policyRevision: 1, authorize: `${origin + auth}?${q}` },
         admin ? { "x-identity-key": operatorKey } : privateHeaders,
       )
     ).json().ticket;
@@ -782,7 +784,7 @@ try {
     redirect = travelerCallback;
     q.set("redirect_uri", redirect);
     const start = await call("/private/grant", "POST",
-      { handle: owner, authorize: origin + auth + "?" + q }, privateHeaders);
+      { handle: owner, policyRevision: 1, authorize: origin + auth + "?" + q }, privateHeaders);
     const portal = await call("/_ddh/start/" + start.json().ticket);
     const headers = { ...h, cookie: portal.headers["set-cookie"][0].split(";")[0] };
     assert.equal((await call(auth + "?" + q, "GET", undefined, headers)).status, 200);
@@ -944,7 +946,7 @@ try {
     await call(
       "/private/grant",
       "POST",
-      { handle: id(), authorize: `${origin + auth}?${q}` },
+      { handle: id(), policyRevision: 1, authorize: `${origin + auth}?${q}` },
       { "x-identity-key": operatorKey },
     )
   ).json().ticket;

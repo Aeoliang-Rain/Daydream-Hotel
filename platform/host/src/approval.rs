@@ -9,10 +9,33 @@ pub(crate) const GUARD: &str = "x-hotel-privacy";
 const TASK: &str = "x-hotel-prompt";
 const TERMINAL_CHANNEL_GRACE: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
 pub(super) struct Login {
     pub(super) internal: bool,
-    pub(super) tunnel: bool,
+    pub(super) revision: u64,
     pub(super) origin: String,
+}
+impl Login {
+    pub(super) fn valid(&self, c: &Connection) -> bool {
+        #[cfg(any(windows, target_os = "android"))]
+        if !c
+            .binding
+            .services
+            .authority()
+            .is_ok_and(|origin| origin == self.origin)
+        {
+            return false;
+        }
+        !c.disconnected
+            && c.login_revision == self.revision
+            && c.modes.iter().any(|m| {
+                m == if self.internal {
+                    "internal"
+                } else {
+                    "external"
+                }
+            })
+    }
 }
 pub(super) struct Session {
     pub(super) guard: HeaderValue,
@@ -24,15 +47,12 @@ struct Task {
     id: Uuid,
     is_manage: bool,
     until: Instant,
-    channel: Option<Arc<BrowserChannel>>,
-    #[cfg(windows)]
-    browser: Option<Arc<SpawnedBrowser>>,
+    channel: Option<Arc<protected::Window>>,
 }
 impl Task {
     fn close(self) {
-        #[cfg(windows)]
-        if let Some(browser) = self.browser {
-            browser.close();
+        if let Some(window) = &self.channel {
+            window.view().close();
         }
         drop(self.channel);
     }
@@ -54,7 +74,7 @@ fn invalid() -> (StatusCode, Json<Value>) {
     fail(StatusCode::FORBIDDEN, "PRIVACY_LOGIN_REQUIRED")
 }
 
-fn schedule_delayed_channel_drop(channel: Option<Arc<BrowserChannel>>, grace: Duration) {
+fn schedule_delayed_channel_drop(channel: Option<Arc<protected::Window>>, grace: Duration) {
     let Some(channel) = channel else {
         return;
     };
@@ -74,7 +94,7 @@ fn schedule_delayed_channel_drop(channel: Option<Arc<BrowserChannel>>, grace: Du
 
 impl Session {
     pub(super) fn receive(login: Login, headers: &HeaderMap) -> Option<Self> {
-        if login.internal != login.tunnel || headers.get_all(GUARD).iter().count() != 1 {
+        if headers.get_all(GUARD).iter().count() != 1 {
             return None;
         }
         Some(Self {
@@ -87,7 +107,10 @@ impl Session {
     #[allow(dead_code)]
     pub(super) fn has_active(&self) -> bool {
         self.launching.is_some()
-            || self.active.as_ref().is_some_and(|a| a.until > Instant::now())
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.until > Instant::now())
     }
     #[cfg(test)]
     #[allow(dead_code)]
@@ -95,18 +118,15 @@ impl Session {
         let kind = if is_manage { "manage" } else { "privacy" };
         let url = Url::parse(&format!("{}/_ddh/{kind}/{id}", self.login.origin))
             .expect("valid test approval url");
-        let channel = if self.login.internal && self.login.tunnel {
-            BrowserChannel::new_privacy(&url).map(Arc::new)
-        } else {
-            None
-        };
+        let channel = self
+            .login
+            .internal
+            .then(|| Arc::new(protected::Window::fixture(&url, protected::Kind::Privacy)));
         if let Some(prev) = self.active.replace(Task {
             id,
             is_manage,
             until: Instant::now() + Duration::from_secs(120),
             channel,
-            #[cfg(windows)]
-            browser: None,
         }) {
             prev.close();
         }
@@ -138,13 +158,6 @@ impl Session {
             schedule_delayed_channel_drop(task.channel, grace);
         }
     }
-    pub(super) fn accepts_target(&self, req: &axum::extract::Request) -> bool {
-        self.active
-            .as_ref()
-            .filter(|a| a.until > Instant::now())
-            .and_then(|a| a.channel.as_ref())
-            .is_some_and(|ch| ch.accepts(req))
-    }
     fn check(&self, v: &Value) -> Outcome<(Uuid, Url, bool)> {
         let id: Uuid = v["id"]
             .as_str()
@@ -163,47 +176,39 @@ impl Session {
                 } else {
                     "external"
                 }
-            || v["transport"]
-                != if self.login.internal && self.login.tunnel {
-                    "tunnel"
-                } else {
-                    "direct"
-                }
         {
             return Err(invalid());
         }
         Ok((id, url, is_manage))
     }
-    pub(super) fn prepare_tunnel(
+    pub(super) fn prepare(
         &self,
         c: &Connection,
-        req: &axum::extract::Request,
-    ) -> Outcome<(reqwest::RequestBuilder, Arc<BrowserChannel>, Duration)> {
-        #[cfg(any(windows, target_os = "android"))]
-        if c.binding.services.authority()? != self.login.origin {
-            return Err(invalid());
+        view: &protected::View,
+    ) -> Result<(reqwest::RequestBuilder, interaction::Lease), ()> {
+        let active = self
+            .active
+            .as_ref()
+            .filter(|a| a.until > Instant::now())
+            .ok_or(())?;
+        if !self.login.internal || !self.login.valid(c) {
+            return Err(());
         }
-        let active = self.active.as_ref().ok_or_else(invalid)?;
-        let duration = active
-            .until
-            .checked_duration_since(Instant::now())
-            .ok_or_else(invalid)?;
-        let stream = active.channel.as_ref().ok_or_else(invalid)?;
-        if !stream.accepts(req) {
-            return Err(invalid());
-        }
-        let request = c
+        let lease = active
+            .channel
+            .as_ref()
+            .and_then(|v| v.lease(view))
+            .ok_or(())?;
+        let cookie = c.session.as_ref().ok_or(())?;
+        let req = c
             .http
-            .get(format!("{}/client/privacy-tunnel", c.entry))
-            .header(header::ORIGIN, &c.entry)
-            .header("x-daydream", "4")
+            .post(format!("{}/client/privacy", c.entry))
             .header(GUARD, self.guard.clone())
             .header(TASK, active.id.to_string())
-            .header(
-                header::COOKIE,
-                combine(&c.routing, c.session.as_ref().ok_or_else(invalid)?)?,
-            );
-        Ok((request, stream.clone(), duration))
+            .header(header::COOKIE, combine(&c.routing, cookie).map_err(|_| ())?)
+            .header(header::ORIGIN, &c.entry)
+            .header("x-daydream", "4");
+        Ok((req, lease))
     }
 }
 
@@ -251,8 +256,7 @@ fn apply_non_pending(c: &mut Connection, cmd: &str, data: &Value, grace: Duratio
     }
     let should_clear = match session.active.as_ref() {
         Some(active) if cmd == "endPrivacyRun" => {
-            data.get("prompt").is_none_or(Value::is_null)
-                || data["prompt"] == active.id.to_string()
+            data.get("prompt").is_none_or(Value::is_null) || data["prompt"] == active.id.to_string()
         }
         Some(active) => data["prompt"] == active.id.to_string(),
         None => false,
@@ -264,9 +268,9 @@ fn apply_non_pending(c: &mut Connection, cmd: &str, data: &Value, grace: Duratio
             }
         } else {
             // Terminal polling states (completed / approved / cancelled / expired):
-            // remove active task immediately so no new CONNECTs can arrive, while
+            // remove active task immediately so no new requests can arrive, while
             // keeping the existing channel alive briefly so the 200 OK completion
-            // HTML flushes cleanly without ERR_CONNECTION_RESET.
+            // HTML flushes cleanly without losing the response.
             session.retire_active_gracefully(grace);
         }
     }
@@ -280,7 +284,6 @@ enum LaunchPlan {
         is_manage: bool,
         ttl: u64,
         internal: bool,
-        tunnel: bool,
     },
 }
 
@@ -305,12 +308,14 @@ fn plan_present(
         apply_non_pending(c, cmd, data, grace);
         return Ok(LaunchPlan::Done);
     }
-    let account = c.privacy.as_mut().ok_or_else(invalid)?;
-    #[cfg(any(windows, target_os = "android"))]
-    if c.binding.services.authority()? != account.login.origin {
+    if !c.privacy.as_ref().is_some_and(|a| a.login.valid(c)) {
         return Err(invalid());
     }
+    let account = c.privacy.as_mut().ok_or_else(invalid)?;
     let (id, url, is_manage) = account.check(result)?;
+    if is_manage != (cmd == "openCloudManage") {
+        return Err(invalid());
+    }
     if account.launching.is_some() {
         return Err(fail(StatusCode::CONFLICT, "PRIVACY_IN_PROGRESS"));
     }
@@ -343,7 +348,6 @@ fn plan_present(
         return Err(invalid());
     }
     let internal = account.login.internal;
-    let tunnel = account.login.tunnel;
     if reserve_launch {
         account.launching = Some(id);
     }
@@ -353,7 +357,6 @@ fn plan_present(
         is_manage,
         ttl,
         internal,
-        tunnel,
     })
 }
 
@@ -414,13 +417,7 @@ impl Drop for LaunchGuard {
     }
 }
 
-#[cfg(any(target_os = "android", test))]
-async fn preinstall_active(
-    s: &Shared,
-    session_gen: u64,
-    id: Uuid,
-    task: Task,
-) -> Outcome<()> {
+async fn preinstall_active(s: &Shared, session_gen: u64, id: Uuid, task: Task) -> Outcome<()> {
     let mut lock = s.connection.lock().await;
     let Some(c) = lock.as_mut() else {
         task.close();
@@ -444,7 +441,6 @@ async fn preinstall_active(
     Ok(())
 }
 
-#[cfg(any(target_os = "android", test))]
 async fn finish_preinstalled_launch(s: &Shared, session_gen: u64, id: Uuid) -> Outcome<()> {
     let mut lock = s.connection.lock().await;
     let Some(c) = lock.as_mut() else {
@@ -463,39 +459,49 @@ async fn finish_preinstalled_launch(s: &Shared, session_gen: u64, id: Uuid) -> O
     Ok(())
 }
 
-#[cfg(not(target_os = "android"))]
-async fn commit_launch(s: &Shared, session_gen: u64, id: Uuid, task: Task) -> Outcome<()> {
-    let mut lock = s.connection.lock().await;
-    let Some(c) = lock.as_mut() else {
-        task.close();
-        return Err(signed_out());
-    };
-    if c.session_gen != session_gen {
-        task.close();
-        return Err(signed_out());
-    }
-    let Some(account) = c.privacy.as_mut() else {
-        task.close();
-        return Err(invalid());
-    };
-    if account.launching != Some(id) {
-        task.close();
-        return Err(fail(StatusCode::CONFLICT, "PRIVACY_IN_PROGRESS"));
-    }
-    account.launching = None;
+fn external(url: &Url) -> Result<(), ()> {
     #[cfg(windows)]
-    let prepared = task.browser.clone();
-    if let Some(prev) = account.active.replace(task) {
-        prev.close();
-    }
-    #[cfg(windows)]
-    if let Some(browser) = prepared
-        && browser.start().is_err()
     {
-        account.clear_active();
-        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"));
+        let launch_url = url;
+        use windows::{
+            Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+            core::{HSTRING, w},
+        };
+        // SAFETY: the validated HTTPS target lives through the synchronous ShellExecuteW call.
+        let opened = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(launch_url.as_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if opened.0 as isize > 32 {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
-    Ok(())
+    #[cfg(target_os = "android")]
+    {
+        android::privacy(url.as_str())
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        let _ = url;
+        Err(())
+    }
+}
+
+fn redact(result: &mut Value) {
+    if result["state"] == "pending"
+        && result["mode"] == "internal"
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.remove("url");
+    }
 }
 
 pub(super) async fn present_shared(
@@ -513,7 +519,11 @@ pub(super) async fn present_shared(
         if c.session_gen != session_gen {
             return Err(signed_out());
         }
-        plan_present(c, cmd, data, result, TERMINAL_CHANNEL_GRACE, true)?
+        let plan = plan_present(c, cmd, data, result, TERMINAL_CHANNEL_GRACE, true)?;
+        if matches!(cmd, "privacyRead" | "openCloudManage" | "checkManagePrompt") {
+            redact(result);
+        }
+        plan
     };
     let LaunchPlan::Open {
         id,
@@ -521,157 +531,64 @@ pub(super) async fn present_shared(
         is_manage,
         ttl,
         internal,
-        tunnel,
     } = plan
     else {
         return Ok(());
     };
     let mut launch_guard = LaunchGuard::new(s, session_gen, id);
-    let port = s.port;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut channel = if internal && tunnel {
-        match BrowserChannel::new_privacy(&url) {
-            Some(ch) => Some(ch),
-            None => {
-                launch_guard.rollback_now().await;
-                return Err(invalid());
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let (spawned_browser, exit_rx) = if internal {
-        let (done, exit_rx) = tokio::sync::oneshot::channel();
-        let launch_url = url.clone();
-        let opened = tokio::task::spawn_blocking(move || {
-            open_profile(&launch_url, ProfileMode::Auth { tunnel }, port, Some(done))
-        })
-        .await;
-        let browser = match opened {
-            Ok(Ok(b)) => b,
-            Ok(Err(err)) => {
-                launch_guard.rollback_now().await;
-                return Err(err);
-            }
-            Err(_) => {
-                launch_guard.rollback_now().await;
-                return Err(upstream());
-            }
-        };
-        if let Some(ch) = channel.as_mut() {
-            ch.attach_browser(browser.clone());
-        }
-        (Some(browser), Some(exit_rx))
-    } else {
-        let launch_url = url.to_string();
-        let opened = tokio::task::spawn_blocking(move || {
-            use windows::{
-                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-                core::{HSTRING, w},
-            };
-            // SAFETY: the validated HTTPS target lives through the synchronous ShellExecuteW call.
-            let opened = unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    &HSTRING::from(launch_url.as_str()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                )
-            };
-            if opened.0 as isize <= 32 {
-                Err(fail(StatusCode::SERVICE_UNAVAILABLE, "BROWSER_REQUIRED"))
-            } else {
-                Ok(())
-            }
-        })
-        .await;
-        match opened {
-            Ok(Ok(())) => (None, None),
-            Ok(Err(err)) => {
-                launch_guard.rollback_now().await;
-                return Err(err);
-            }
-            Err(_) => {
-                launch_guard.rollback_now().await;
-                return Err(upstream());
-            }
-        }
-    };
-    #[cfg(target_os = "android")]
-    let until = {
-        let until = Instant::now() + Duration::from_secs(ttl);
-        let tunnel_port = if channel.is_some() { port } else { 0 };
-        // Install `account.active` BEFORE launching ApprovalActivity so its immediate
-        // `CONNECT 127.0.0.1:{tunnel_port}` never races ahead of task installation.
-        if let Err(err) = preinstall_active(
+    let until = Instant::now() + Duration::from_secs(ttl);
+    let window = internal.then(|| {
+        Arc::new(protected::Window::new(
             s,
+            url.clone(),
+            protected::Kind::Privacy,
             session_gen,
-            id,
-            Task {
-                id,
-                is_manage,
-                channel: channel.map(Arc::new),
-                until,
-            },
-        )
-        .await
-        {
-            launch_guard.rollback_now().await;
-            return Err(err);
-        }
-        let target_url = url.to_string();
-        let launched = tokio::task::spawn_blocking(move || {
-            android::privacy(&target_url, tunnel_port)
-        })
-        .await;
-        match launched {
-            Ok(Ok(())) => {}
-            Ok(Err(())) => {
-                launch_guard.rollback_now().await;
-                return Err(invalid());
-            }
-            Err(_) => {
-                launch_guard.rollback_now().await;
-                return Err(upstream());
-            }
-        }
-        if let Err(err) = finish_preinstalled_launch(s, session_gen, id).await {
-            launch_guard.rollback_now().await;
-            return Err(err);
-        }
-        launch_guard.disarm();
-        until
-    };
-    #[cfg(not(target_os = "android"))]
-    let until = {
-        #[cfg(not(windows))]
-        if port != 0 {
-            launch_guard.rollback_now().await;
-            return Err(invalid());
-        }
-        let until = Instant::now() + Duration::from_secs(ttl);
-        let task = Task {
+            until,
+        ))
+    });
+    let view = window.as_ref().map(|w| w.view());
+    if let Err(err) = preinstall_active(
+        s,
+        session_gen,
+        id,
+        Task {
             id,
             is_manage,
-            channel: channel.map(Arc::new),
+            channel: window,
             until,
-            #[cfg(windows)]
-            browser: spawned_browser,
-        };
-        if let Err(err) = commit_launch(s, session_gen, id, task).await {
-            launch_guard.rollback_now().await;
-            return Err(err);
-        }
-        launch_guard.disarm();
-        until
-    };
-    #[cfg(windows)]
-    spawn_task_watcher(Arc::downgrade(s), session_gen, id, until, exit_rx);
-    #[cfg(not(windows))]
-    spawn_task_watcher(Arc::downgrade(s), session_gen, id, until, None);
+        },
+    )
+    .await
+    {
+        launch_guard.rollback_now().await;
+        return Err(err);
+    }
+    let launch = view.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || match launch {
+            Some(v) => protected::open(v),
+            None => external(&url),
+        })
+        .await,
+        Ok(Ok(()))
+    ) {
+        launch_guard.rollback_now().await;
+        return Err(invalid());
+    }
+    if let Err(err) = finish_preinstalled_launch(s, session_gen, id).await {
+        launch_guard.rollback_now().await;
+        return Err(err);
+    }
+    launch_guard.disarm();
+    let exit = view.map(|view| {
+        let (sent, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            view.closed().await;
+            let _ = sent.send(());
+        });
+        rx
+    });
+    spawn_task_watcher(Arc::downgrade(s), session_gen, id, until, exit);
     if let Some(obj) = result.as_object_mut() {
         obj.insert("promptId".to_owned(), json!(id.to_string()));
         obj.insert("fallbackPollSupported".to_owned(), json!(true));
@@ -705,7 +622,6 @@ async fn present_with_grace(
         is_manage,
         ttl,
         internal,
-        tunnel,
         ..
     } = plan_present(c, cmd, data, result, grace, false)?
     else {
@@ -714,21 +630,15 @@ async fn present_with_grace(
     if port != 0 {
         return Err(invalid());
     }
-    let channel = if internal && tunnel {
-        Some(Arc::new(
-            BrowserChannel::new_privacy(&url).ok_or_else(invalid)?,
-        ))
-    } else {
-        None
-    };
+    let channel =
+        internal.then(|| Arc::new(protected::Window::fixture(&url, protected::Kind::Privacy)));
+    redact(result);
     let account = c.privacy.as_mut().ok_or_else(invalid)?;
     account.active = Some(Task {
         id,
         is_manage,
         channel,
         until: Instant::now() + Duration::from_secs(ttl),
-        #[cfg(windows)]
-        browser: None,
     });
     if let Some(obj) = result.as_object_mut() {
         obj.insert("promptId".to_owned(), json!(id.to_string()));
@@ -741,25 +651,25 @@ async fn present_with_grace(
 mod tests {
     use super::*;
     #[test]
-    fn login_origin_path_mode_and_transport_are_pinned() {
+    fn login_origin_path_and_mode_are_pinned() {
         let mut h = HeaderMap::new();
         let login = || Login {
             internal: false,
-            tunnel: false,
             origin: "https://approval.example".into(),
+            revision: 1,
         };
         assert!(Session::receive(login(), &h).is_none());
         h.insert(GUARD, "*".repeat(43).parse().unwrap());
         assert!(Session::receive(login(), &h).is_none());
         h.insert(GUARD, "v".repeat(43).parse().unwrap());
-        let mut direct = login();
-        direct.internal = true;
-        assert!(Session::receive(direct, &h).is_none());
+        let mut internal = login();
+        internal.internal = true;
+        assert!(Session::receive(internal, &h).is_some());
         let s = Session::receive(login(), &h).unwrap();
         assert!(s.guard.is_sensitive());
         let id = Uuid::new_v4();
         let u = format!("https://approval.example/_ddh/privacy/{id}");
-        let v = json!({"id":id.to_string(),"url":u,"mode":"external","transport":"direct"});
+        let v = json!({"id":id.to_string(),"url":u,"mode":"external"});
         assert!(s.check(&v).is_ok());
         for (field, value) in [
             ("url", format!("{u}?mode=internal")),
@@ -768,7 +678,6 @@ mod tests {
             ("url", u.replace("https:", "http:")),
             ("id", Uuid::new_v4().to_string()),
             ("mode", "internal".to_string()),
-            ("transport", "tunnel".into()),
         ] {
             let mut changed = v.clone();
             changed[field] = json!(value);
@@ -784,22 +693,23 @@ mod tests {
         let mut session = Session::receive(
             Login {
                 internal: true,
-                tunnel: true,
                 origin: "https://approval.example".into(),
+                revision: 1,
             },
             &h,
         )
         .unwrap();
-        let manage_url = Url::parse(&format!("https://approval.example/_ddh/manage/{prompt_id}"))
-            .unwrap();
-        let channel = BrowserChannel::new_privacy(&manage_url).map(Arc::new);
+        let manage_url =
+            Url::parse(&format!("https://approval.example/_ddh/manage/{prompt_id}")).unwrap();
+        let channel = Some(Arc::new(protected::Window::fixture(
+            &manage_url,
+            protected::Kind::Privacy,
+        )));
         session.active = Some(Task {
             id: prompt_id,
             is_manage: true,
             until: Instant::now() + Duration::from_secs(120),
             channel,
-            #[cfg(windows)]
-            browser: None,
         });
         let entry = "https://hotel.example".to_owned();
         #[cfg(any(windows, target_os = "android"))]
@@ -828,13 +738,13 @@ mod tests {
             binding,
             #[cfg(windows)]
             surfaces: None,
+            http: crate::AccountHttp::fixture(&entry),
             entry,
             routing: String::new(),
             instance: Uuid::new_v4().to_string(),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             pending: None,
             staged: None,
-            tunnel: true,
+            login_revision: 1,
             session: None,
             modes: vec!["internal".into()],
             legal: json!({}),
@@ -847,7 +757,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_manage_prompt_pending_preserves_active_tunnel_until_terminal_or_cancel() {
+    async fn check_manage_prompt_pending_preserves_active_window_until_terminal_or_cancel() {
         let prompt_id = Uuid::new_v4();
         let other_id = Uuid::new_v4();
 
@@ -868,7 +778,7 @@ mod tests {
                 .privacy
                 .as_ref()
                 .and_then(|s| s.active.as_ref())
-                .expect("active manage tunnel must stay alive while pending");
+                .expect("active manage window must stay alive while pending");
             assert_eq!(active.id, prompt_id);
         }
 
@@ -923,7 +833,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn perf_p1_2_privacy_channel_allows_6_parallel_streams_and_delayed_drop_flushes_inflight() {
+    async fn perf_p1_2_privacy_channel_allows_6_parallel_streams_and_delayed_drop_flushes_inflight()
+    {
         let prompt_id = Uuid::new_v4();
         let mut c = connection_with_active_prompt(prompt_id);
         let channel = c
@@ -955,11 +866,10 @@ mod tests {
         drop(channel);
         leases.truncate(1);
         let inflight = leases.pop().unwrap();
-        let inflight_task = tokio::spawn(async move {
-            inflight.run(std::future::pending::<()>()).await
-        });
+        let inflight_task =
+            tokio::spawn(async move { inflight.run(std::future::pending::<()>()).await });
 
-        // Terminal poll clears `session.active` immediately (blocking new CONNECTs) while
+        // Terminal poll clears `session.active` immediately (blocking new requests) while
         // keeping the in-flight lease alive during grace, then cancelling it after grace elapses.
         let mut reply = json!({"state": "completed"});
         present_with_grace(
@@ -989,7 +899,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sec_p0_3_stale_manage_task_retired_on_new_open_cloud_manage_and_exit_watcher_clears_active() {
+    async fn sec_p0_3_stale_manage_task_retired_on_new_open_cloud_manage_and_exit_watcher_clears_active()
+     {
         let old_id = Uuid::new_v4();
         let new_id = Uuid::new_v4();
         let mut c = connection_with_active_prompt(old_id);
@@ -1002,24 +913,31 @@ mod tests {
             "id": new_id.to_string(),
             "url": format!("https://approval.example/_ddh/manage/{new_id}"),
             "mode": "internal",
-            "transport": "tunnel",
             "expires": now_secs + 120
         });
         // Re-entering openCloudManage retires the stale manage task instead of returning 409.
         present(&mut c, 0, "openCloudManage", &json!({}), &mut reply)
             .await
             .unwrap();
-        assert_eq!(c.privacy.as_ref().unwrap().active.as_ref().unwrap().id, new_id);
+        assert_eq!(
+            c.privacy.as_ref().unwrap().active.as_ref().unwrap().id,
+            new_id
+        );
 
         // Conversely, an active non-manage privacy prompt STILL rejects concurrent openCloudManage with 409.
-        c.privacy.as_mut().unwrap().active.as_mut().unwrap().is_manage = false;
+        c.privacy
+            .as_mut()
+            .unwrap()
+            .active
+            .as_mut()
+            .unwrap()
+            .is_manage = false;
         let third_id = Uuid::new_v4();
         let mut third_reply = json!({
             "state": "pending",
             "id": third_id.to_string(),
             "url": format!("https://approval.example/_ddh/manage/{third_id}"),
             "mode": "internal",
-            "transport": "tunnel",
             "expires": now_secs + 120
         });
         assert!(
@@ -1043,7 +961,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let guard = host.connection.lock().await;
         assert!(
-            !guard.as_ref().unwrap().privacy.as_ref().unwrap().has_active(),
+            !guard
+                .as_ref()
+                .unwrap()
+                .privacy
+                .as_ref()
+                .unwrap()
+                .has_active(),
             "browser exit watcher must clear active task immediately"
         );
     }
@@ -1066,7 +990,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_launch_reservation_blocks_double_launch_and_rolls_back_preinstalled_active() {
+    async fn concurrent_launch_reservation_blocks_double_launch_and_rolls_back_preinstalled_active()
+    {
         let mut c = connection_with_active_prompt(Uuid::new_v4());
         c.privacy.as_mut().unwrap().clear_active();
         let session_gen = c.session_gen;
@@ -1087,7 +1012,6 @@ mod tests {
             "id": first_id.to_string(),
             "url": format!("https://approval.example/_ddh/manage/{first_id}"),
             "mode": "internal",
-            "transport": "tunnel",
             "expires": now_secs + 120
         });
         let second_reply = json!({
@@ -1095,7 +1019,6 @@ mod tests {
             "id": second_id.to_string(),
             "url": format!("https://approval.example/_ddh/manage/{second_id}"),
             "mode": "internal",
-            "transport": "tunnel",
             "expires": now_secs + 120
         });
 
@@ -1103,10 +1026,15 @@ mod tests {
         let first_url = {
             let mut lock = host.connection.lock().await;
             let conn = lock.as_mut().unwrap();
-            let LaunchPlan::Open { id, url, .. } =
-                plan_present(conn, "openCloudManage", &json!({}), &first_reply, TERMINAL_CHANNEL_GRACE, true)
-                    .unwrap()
-            else {
+            let LaunchPlan::Open { id, url, .. } = plan_present(
+                conn,
+                "openCloudManage",
+                &json!({}),
+                &first_reply,
+                TERMINAL_CHANNEL_GRACE,
+                true,
+            )
+            .unwrap() else {
                 panic!("expected LaunchPlan::Open");
             };
             assert_eq!(id, first_id);
@@ -1133,7 +1061,7 @@ mod tests {
             assert_eq!(err.1.0["error"], "PRIVACY_IN_PROGRESS");
         }
 
-        // 3. Pre-install active task (Android tunnel ordering: active ready BEFORE Activity launch).
+        // 3. Pre-install active task (window ordering: active ready BEFORE Activity launch).
         let until = Instant::now() + Duration::from_secs(120);
         preinstall_active(
             &host,
@@ -1142,10 +1070,11 @@ mod tests {
             Task {
                 id: first_id,
                 is_manage: true,
-                channel: BrowserChannel::new_privacy(&first_url).map(Arc::new),
+                channel: Some(Arc::new(protected::Window::fixture(
+                    &first_url,
+                    protected::Kind::Privacy,
+                ))),
                 until,
-                #[cfg(windows)]
-                browser: None,
             },
         )
         .await
@@ -1179,8 +1108,7 @@ mod tests {
                 TERMINAL_CHANNEL_GRACE,
                 true,
             )
-            .unwrap()
-            else {
+            .unwrap() else {
                 panic!("expected LaunchPlan::Open");
             };
             assert_eq!(id, second_id);
@@ -1193,10 +1121,11 @@ mod tests {
             Task {
                 id: second_id,
                 is_manage: true,
-                channel: BrowserChannel::new_privacy(&second_url).map(Arc::new),
+                channel: Some(Arc::new(protected::Window::fixture(
+                    &second_url,
+                    protected::Kind::Privacy,
+                ))),
                 until: Instant::now() + Duration::from_secs(120),
-                #[cfg(windows)]
-                browser: None,
             },
         )
         .await
@@ -1218,7 +1147,6 @@ mod tests {
             "id": third_id.to_string(),
             "url": format!("https://approval.example/_ddh/manage/{third_id}"),
             "mode": "internal",
-            "transport": "tunnel",
             "expires": now_secs + 120
         });
         let third_url = {
@@ -1232,25 +1160,25 @@ mod tests {
                 TERMINAL_CHANNEL_GRACE,
                 true,
             )
-            .unwrap()
-            else {
+            .unwrap() else {
                 panic!("expected LaunchPlan::Open");
             };
             // Simulate tray hide clearing active/launching while browser spawn is in flight.
             conn.privacy.as_mut().unwrap().clear_active();
             url
         };
-        let commit_err = commit_launch(
+        let commit_err = preinstall_active(
             &host,
             session_gen,
             third_id,
             Task {
                 id: third_id,
                 is_manage: true,
-                channel: BrowserChannel::new_privacy(&third_url).map(Arc::new),
+                channel: Some(Arc::new(protected::Window::fixture(
+                    &third_url,
+                    protected::Kind::Privacy,
+                ))),
                 until: Instant::now() + Duration::from_secs(120),
-                #[cfg(windows)]
-                browser: None,
             },
         )
         .await

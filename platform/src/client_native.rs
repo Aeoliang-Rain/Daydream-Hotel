@@ -11,6 +11,7 @@ const LIMIT: usize = 1024;
 enum Phase {
     Summary,
     Confirmation,
+    Confirming,
     Delivery,
     Activating,
 }
@@ -23,6 +24,7 @@ pub(super) struct Waiting {
     method: String,
     account: Account,
     choices: Value,
+    cleanup: retirement::Guard,
 }
 
 impl Waiting {
@@ -35,7 +37,10 @@ impl Waiting {
             return Err(Fault(401, "LOGIN_EXPIRED"));
         }
         let auth = &self.account.auth;
-        if auth.interaction.as_ref().is_some_and(|i| !i.authenticated(h))
+        if auth
+            .interaction
+            .as_ref()
+            .is_some_and(|i| h.get_all(privacy::GUARD).iter().count() != 1 || !i.authenticated(h))
             || auth.native_guard.as_ref().is_some_and(|expected| {
                 h.get_all("x-hotel-visit").iter().count() != 1
                     || h.get("x-hotel-visit")
@@ -50,6 +55,8 @@ impl Waiting {
 
 pub(super) fn stage(
     s: &Shared,
+    callback: &retirement::Callback,
+    mut cleanup: retirement::Guard,
     account: Account,
     me: &Value,
     method: String,
@@ -57,6 +64,7 @@ pub(super) fn stage(
     mut r: Response,
 ) -> Res<Response> {
     let mut waiting = s.native_waiting.lock().unwrap();
+    callback.check()?;
     if waiting.len() >= LIMIT
         || waiting.values().filter(|w| w.account.auth.subject == account.auth.subject).count()
             >= MAX_SESSIONS_PER_SUBJECT
@@ -69,8 +77,10 @@ pub(super) fn stage(
         return Err(Fault(401, "LOGIN_EXPIRED"));
     }
     let handle = secret();
+    let key = digest(handle.as_bytes());
+    cleanup.remember(key.clone());
     waiting.insert(
-        digest(handle.as_bytes()),
+        key,
         Waiting {
             phase: Phase::Summary,
             until,
@@ -79,6 +89,7 @@ pub(super) fn stage(
             revision,
             account,
             choices: me["loginChoices"].clone(),
+            cleanup,
         },
     );
     s.set(&mut r, "staged", &handle, until - t);
@@ -100,13 +111,21 @@ fn rotate(
     entry.phase = phase;
     if phase == Phase::Delivery {
         // A lost confirmation response must not leave a usable server session.
-        entry.until = entry.account.auth.expires.min(now() + DELIVERY_TTL);
-        entry.deadline = Instant::now() + Duration::from_secs(DELIVERY_TTL);
+        entry.until = entry.until.min(now() + DELIVERY_TTL);
+        entry.deadline = entry
+            .deadline
+            .min(Instant::now() + Duration::from_secs(DELIVERY_TTL));
     }
-    let expires = if phase == Phase::Delivery { entry.account.auth.expires } else { entry.until };
+    let expires = if phase == Phase::Delivery {
+        entry.account.auth.expires
+    } else {
+        entry.until
+    };
     s.set(&mut r, new, &handle, expires.saturating_sub(now()));
     s.set(&mut r, old, "", 0);
-    waiting.insert(digest(handle.as_bytes()), entry);
+    let key = digest(handle.as_bytes());
+    entry.cleanup.remember(key.clone());
+    waiting.insert(key, entry);
     Ok(r)
 }
 
@@ -132,13 +151,16 @@ pub(super) async fn confirm(State(s): State<Shared>, h: HeaderMap) -> Res<Respon
     s.require_native(NativeService::Identity)?;
     let id = digest(cookie(&h, &s.name("confirm"))?.as_bytes());
     {
-        let waiting = s.native_waiting.lock().unwrap();
-        waiting.get(&id).ok_or(Fault(401, "LOGIN_EXPIRED"))?.validate(&h, Phase::Confirmation)?;
+        let mut waiting = s.native_waiting.lock().unwrap();
+        let entry = waiting.get_mut(&id).ok_or(Fault(401, "LOGIN_EXPIRED"))?;
+        entry.validate(&h, Phase::Confirmation)?;
+        entry.phase = Phase::Confirming;
     }
+    let _claim = Claim(&s, &id);
     let (modes, revision) = active_methods(&s).await?;
     let mut waiting = s.native_waiting.lock().unwrap();
     let entry = waiting.get(&id).ok_or(Fault(401, "LOGIN_EXPIRED"))?;
-    entry.validate(&h, Phase::Confirmation)?;
+    entry.validate(&h, Phase::Confirming)?;
     if revision != entry.revision || !modes.contains(&entry.method) {
         return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
     }
@@ -146,45 +168,36 @@ pub(super) async fn confirm(State(s): State<Shared>, h: HeaderMap) -> Res<Respon
     rotate(&s, &mut waiting, &id, "confirm", "session", Phase::Delivery, r)
 }
 
-// The private visit record is unusable without its product session. Clear it
-// as well. Never rotate the user's other keys for a login that did not start.
-async fn retire(s: &Site, mut auth: Session, activated: bool) {
-    if !activated {
-        auth.interaction = None;
-    }
-    if auth.operation.is_some() || auth.interaction.is_some() {
-        let _ = s.rpc(&auth, "endCloudLogin", Value::Null).await;
+// A disconnected request drops the future during its upstream await. Retire
+// the original claim unless it was already cancelled, rotated or installed.
+struct Claim<'a>(&'a Site, &'a str);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.native_waiting.lock().unwrap().remove(self.1);
     }
 }
 
-pub(super) async fn cancel(s: &Site, h: &HeaderMap) {
-    let removed = {
-        let mut pending = s.native_waiting.lock().unwrap();
-        ["staged", "confirm", "session"].iter().filter_map(|name| {
-            let raw = cookie(h, &s.name(name)).ok()?;
-            pending.remove(&digest(raw.as_bytes()))
-        }).collect::<Vec<_>>()
-    };
-    for entry in removed {
-        if entry.phase != Phase::Activating {
-            retire(s, entry.account.auth, false).await;
-        }
+pub(super) fn cancel(s: &Site, id: &str) -> Option<retirement::Receipt> {
+    let mut pending = s.native_waiting.lock().unwrap();
+    // A lost response can leave the client with the preceding cookie. It can
+    // only discard that same uninstalled attempt, never resume or accept it.
+    let key = pending
+        .iter()
+        .find(|(_, e)| e.cleanup.matches(id))
+        .map(|(k, _)| k.clone());
+    if let Some(key) = key {
+        return pending.remove(&key).map(|e| e.cleanup.cancel());
     }
+    s.retirements.cancel_callback(id)
 }
 
 pub(super) fn prune(s: &Shared) {
-    let expired = s.native_waiting.lock().unwrap()
-        .extract_if(|_, entry| !entry.live()).map(|(_, entry)| entry).collect::<Vec<_>>();
-    if !expired.is_empty() {
-        let site = s.clone();
-        tokio::spawn(async move {
-            for entry in expired {
-                if entry.phase != Phase::Activating {
-                    retire(&site, entry.account.auth, false).await;
-                }
-            }
-        });
-    }
+    s.native_waiting
+        .lock()
+        .unwrap()
+        .retain(|_, entry| entry.live());
+    s.retirements.prune();
 }
 
 // Transmit no application data before local consent. Even after confirmation,
@@ -197,14 +210,19 @@ pub(super) async fn accept(s: &Shared, h: &HeaderMap, id: &str) -> Res<Option<Re
         entry.phase = Phase::Activating;
         (entry.account.auth.clone(), entry.account.id, entry.method.clone(), entry.revision)
     };
-    let mut requested = false;
-    let result = async {
+    let _claim = Claim(s, id);
+    {
         s.require_native(NativeService::Identity)?;
         let (modes, current) = active_methods(s).await?;
         if revision != current || !modes.contains(&method) {
             return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
         }
-        requested = true;
+        {
+            let pending = s.native_waiting.lock().unwrap();
+            let entry = pending.get(id).ok_or(Fault(401, "LOGIN_EXPIRED"))?;
+            entry.validate(h, Phase::Activating)?;
+            entry.cleanup.activating();
+        }
         let response = s.confirmed_login(&auth).await?;
         if !response.status().is_success() {
             return Err(Fault(response.status().as_u16(), "LOGIN_REJECTED"));
@@ -234,11 +252,7 @@ pub(super) async fn accept(s: &Shared, h: &HeaderMap, id: &str) -> Res<Option<Re
         let mut browser = Browser::new(false, budget);
         browser.active = Some(entry.account);
         sessions.insert(id.to_owned(), browser);
+        entry.cleanup.disarm();
         Ok(Some(Json(me).into_response()))
-    }.await;
-    if result.is_err() {
-        s.native_waiting.lock().unwrap().remove(id);
-        retire(s, auth, requested).await;
     }
-    result
 }

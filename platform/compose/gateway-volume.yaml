@@ -1,0 +1,30 @@
+# Alternative to gateway.yaml for hosts whose bind mounts do not preserve
+# private Unix permissions. Import once, offline, before first installation.
+services:
+  gateway-key:
+    profiles: [setup]
+    image: ${DDH_IMAGE:?set DDH_IMAGE from prepare.py}
+    platform: linux/amd64
+    pull_policy: never
+    command: [gateway-key]
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    logging: { driver: none }
+    volumes: [gateway-key:/run/gateway]
+  init: &gateway
+    environment:
+      DDH_GATEWAY: shared
+      DDH_GATEWAY_VOLUME: "1"
+      DDH_GATEWAY_PORT: ${DDH_GATEWAY_PORT:-18080}
+      DDH_PUBLIC_PORT: ${DDH_PUBLIC_PORT:-443}
+    volumes: [gateway-key:/run/gateway:ro]
+  startup: *gateway
+  edge:
+    ports: !override
+      - { host_ip: "127.0.0.1", published: "${DDH_GATEWAY_PORT:-18080}", target: 18080, protocol: tcp }
+volumes:
+  gateway-key: {}

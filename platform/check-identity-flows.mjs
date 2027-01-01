@@ -49,6 +49,7 @@ const privateIssuer = createServer(async (req, res) => {
     res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(data));
   assert.equal(req.headers.host, new URL(origin).host);
   assert.equal(req.headers["x-identity-key"], undefined);
+  assert.ok(req.headers["user-agent"]?.trim());
   assert.equal(req.headers["x-hotel-identity"], undefined);
   const login = () => {
     const next = new URL(current.redirect_uri);
@@ -215,7 +216,7 @@ try {
       client_id: isAdmin ? "admin" : "traveler", code_challenge_method: "S256",
       redirect_uri: isAdmin ? operator : product,
     });
-    const permit = { handle: id(), instance: randomUUID(), web: true, mode: "external",
+    const permit = { handle: id(), instance: randomUUID(), web: true, mode: "external", policyRevision: 1,
       authorize: origin + authorize + "?" + q };
     const internal = { "x-identity-key": isAdmin ? adminKey : privateKey };
     const first = await call("/private/grant", permit, internal);

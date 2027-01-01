@@ -17,8 +17,8 @@ pub(super) struct Names {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PasswordChange {
-    current: String,
-    new: String,
+    current: SecretText,
+    new: SecretText,
 }
 pub(super) fn password_account(me: &Value) -> bool {
     matches!(
@@ -88,8 +88,8 @@ impl Caller<'_> {
                 {
                     return Err(failed());
                 }
-                fields["password_current"] = Value::String(password.current);
-                fields["password_new"] = Value::String(password.new);
+                fields["password_current"] = password.current.into_field();
+                fields["password_new"] = password.new.into_field();
             }
             _ => return Err(bad()),
         }

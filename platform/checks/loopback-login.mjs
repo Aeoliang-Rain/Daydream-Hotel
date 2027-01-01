@@ -51,6 +51,7 @@ export function testIssuer({
             res.statusCode = status;
           }),
         );
+      if (message.command === "endCloudLogin") return send({ closed: true });
       return send({
         id: member,
         name: "test",

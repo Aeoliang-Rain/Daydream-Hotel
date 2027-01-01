@@ -409,8 +409,8 @@ async fn sec_p0_3_tray_hide_clears_active_task_but_preserves_privacy_login_guard
     hdrs.insert(crate::approval::GUARD, guard_val.parse().unwrap());
     let mut session = crate::approval::Session::receive(
         crate::approval::Login {
+            revision: 1,
             internal: true,
-            tunnel: true,
             origin: "https://approval.example".into(),
         },
         &hdrs,
@@ -445,13 +445,13 @@ async fn sec_p0_3_tray_hide_clears_active_task_but_preserves_privacy_login_guard
             automation: Default::default(),
             binding,
             surfaces: None,
+            http: crate::AccountHttp::fixture("https://hotel.example"),
             entry: "https://hotel.example".into(),
             routing: String::new(),
             instance: Uuid::new_v4().to_string(),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             pending: None,
             staged: None,
-            tunnel: true,
+            login_revision: 1,
             session: Some("session-cookie".into()),
             modes: vec!["internal".into()],
             legal: json!({}),

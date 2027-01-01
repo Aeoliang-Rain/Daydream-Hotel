@@ -206,11 +206,11 @@ async fn revoke_before_delivery_and_watchdog() {
             services: profiles::trust::Services::initial("https://example.invalid"),
             cookie: HeaderValue::from_static("example=session"),
             endpoint: format!("http://localhost:{gate}"),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .default_headers(headers.clone())
-                .build()
-                .unwrap(),
+            http: crate::AccountHttp::new(
+                &format!("http://localhost:{gate}"),
+                reqwest::Client::builder().no_proxy(),
+                headers.clone(),
+            ).unwrap(),
             probe: json!({}),
         });
         pool.active.lock().unwrap().insert(id, slot.clone());
@@ -288,8 +288,9 @@ async fn same_address_after_link_change_drops_old_bytes_and_needs_a_new_grant() 
                 cookie: HeaderValue::from_static("example=session"),
                 #[cfg(any(windows, target_os = "android"))]
                 services: profiles::trust::Services::initial("https://example.invalid"),
+                http: crate::AccountHttp::fixture(&format!("http://localhost:{gate}")),
                 endpoint: format!("http://localhost:{gate}"),
-                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+
                 probe: json!({}),
             },
             None,
@@ -490,7 +491,7 @@ async fn network_permissions_gate_lan_plaintext_outbound_and_revoke_selectively(
             services: profiles::trust::Services::initial("https://example.invalid"),
             endpoint: "https://example.invalid".into(),
             cookie: HeaderValue::from_static("test"),
-            http: reqwest::Client::new(),
+            http: crate::AccountHttp::fixture("https://example.invalid"),
             probe: json!({}),
         });
         *slot.required.lock().unwrap() = reqs;

@@ -16,40 +16,14 @@ fn receipt(challenge: &[u8], hash: &str, package: &str) -> [u8; 32] {
         .finalize()
         .into()
 }
-const FORBIDDEN_ENV: &[&str] = &[
-    "DATABASE_URL",
-    "BUILDER_PRIVATE_FILE",
-    "BUILDER_PUBLIC_KEY",
-    "HOTEL_DATA_KEY",
-    "HOTEL_SYNC_KEY",
-    "HOTEL_VISIT_KEY",
-    "HOTEL_BIND",
-    "KEY_ADMIN",
-    "KEY_TRAVELER",
-    "KEY_STUDIO",
-    "CLIENT_KEY",
-    "FORGEJO_READERS",
-    "FORGEJO_GIT_USERS",
-    "FORGEJO_UI_KEY",
-    "IDENTITY_KEY",
-    "IDENTITY_KEY_TRAVELER",
-    "IDENTITY_KEY_STUDIO",
-    "IDENTITY_KEY_ADMIN",
-    "IDENTITY_TLS_KEY",
-    "IDENTITY_ROUTE_VALUE",
-    "FILE_S3_ACCESS_KEY",
-    "FILE_S3_SECRET_KEY",
-    "FILE_S3_ENDPOINT",
-    "FILE_S3_BUCKET",
-    "FILE_S3_REGION",
-    "FILE_S3_PREFIX",
-    "PUSH_SYSTEM_KEY",
-    "PUSH_HOSTED_KEY",
-];
 fn forbidden_compiler_env(name: &str) -> bool {
-    FORBIDDEN_ENV.contains(&name)
-        || name.starts_with("FILE_S3_")
-        || name.starts_with("IDENTITY_KEY")
+    // The compiler receives neither the builder's credentials nor anything
+    // the builder itself must reject.
+    super::forbidden_env_name(name)
+        || matches!(
+            name.to_ascii_uppercase().as_str(),
+            "DATABASE_URL" | "BUILDER_PRIVATE_FILE" | "BUILDER_PUBLIC_KEY" | "FORGEJO_READERS"
+        )
 }
 pub async fn compiler() -> Res<()> {
     // Reject accidental injection of hotel credentials or signing configuration,
@@ -215,7 +189,13 @@ mod tests {
             "FILE_S3_ACCESS_KEY",
             "IDENTITY_KEY",
             "IDENTITY_KEY_ADMIN",
-            "IDENTITY_TLS_KEY",
+            "IDENTITY_ROUTE_VALUE",
+            "DDH_GATEWAY_KEY",
+            "ddh_gateway_key",
+            "identity_route_value",
+            "DDH_GATEWAY_KEY_FILE",
+            "Database_Url",
+            "Builder_Private_File",
             "CLIENT_KEY",
         ] {
             assert!(forbidden_compiler_env(key), "missing forbidden env: {key}");

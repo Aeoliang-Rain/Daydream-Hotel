@@ -1,113 +1,38 @@
 import { visitReceipt } from "./checks/personal-confirmation.mjs";
 //! Ephemeral identity signer, real Rust identity renderer, hotel, private volume and PostgreSQL.
 import { strict as assert } from "node:assert";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, sign, randomUUID as uuid } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { connect } from "node:tls";
+import { frame, media, unpack } from "./checks/native-interaction.mjs";
 import { checkPrivacyLocks } from "./checks/check-privacy-locks.mjs";
 import { cloudPreferences, startCloudSession } from "./sdk/dist/privacy.js";
 import { fixtureSource } from "./checks/verify-source.mjs";
 
-function certificate() {
-  const tmp = mkdtempSync(join(tmpdir(), "ddh-privacy-"));
-  const path = (file) => join(tmp, file);
-  try {
-    writeFileSync(path("cfg"), "[req]\ndistinguished_name=subject\n[subject]\n");
-    execFileSync(
-      "openssl",
-      [
-        "req",
-        "-config",
-        "cfg",
-        "-newkey",
-        "rsa:2048",
-        "-x509",
-        "-nodes",
-        "-days",
-        "1",
-        "-subj",
-        "/CN=identity.example.test",
-        "-keyout",
-        "key.pem",
-        "-out",
-        "chain.pem",
-        "-addext",
-        "subjectAltName=DNS:identity.example.test",
-        "-addext",
-        "basicConstraints=critical,CA:FALSE",
-      ],
-      { cwd: tmp, windowsHide: true, stdio: "ignore" },
-    );
-    return {
-      key: path("key.pem"),
-      chain: path("chain.pem"),
-      clean: () => rmSync(tmp, { recursive: true, force: true }),
-    };
-  } catch (e) {
-    rmSync(tmp, { recursive: true, force: true });
-    throw e;
-  }
-}
-
-async function tunnelPage(port, prompt, operation, privateKey, ca, body = "") {
-  const socket = await new Promise((resolve, reject) => {
-    const r = request({
-      host: "127.0.0.1",
-      port,
-      path: "/private/privacy-tunnel",
-      headers: {
-        "x-identity-key": privateKey,
-        "x-hotel-operation": operation,
-        "x-hotel-prompt": prompt.id,
-        Connection: "Upgrade",
-        Upgrade: "ddh-identity-tls-v1",
-      },
-    });
-    r.once("error", reject);
-    r.once("response", (response) => {
-      response.resume();
-      reject(Error(`Upgrade status ${response.statusCode}`));
-    });
-    r.once("upgrade", (_, socket) => resolve(socket));
-    r.end();
+async function privatePage(port, prompt, operationId, privateKey, body = "") {
+  const url = new URL(prompt.url);
+  const result = await fetch(`http://127.0.0.1:${port}/private/privacy`, {
+    method: "POST",
+    headers: {
+      "content-type": media,
+      "x-identity-key": privateKey,
+      "x-hotel-operation": operationId,
+      "x-hotel-prompt": prompt.id,
+    },
+    body: frame({
+      path: url.pathname, method: body ? "POST" : "GET",
+      headers: body ? [["origin", url.origin], ["content-type", "application/x-www-form-urlencoded"]] : [],
+    }, body),
   });
-  const inner = connect({
-    socket,
-    servername: "identity.example.test",
-    ca,
-    rejectUnauthorized: true,
-  });
-  try {
-    await once(inner, "secureConnect");
-    assert(inner.authorized);
-    const target = new URL(prompt.url);
-    const headers = [
-      `${body ? "POST" : "GET"} ${target.pathname} HTTP/1.1`,
-      `Host: ${target.host}`,
-      "Connection: close",
-    ];
-    if (body)
-      headers.push(
-        `Origin: ${target.origin}`,
-        "Content-Type: application/x-www-form-urlencoded",
-        `Content-Length: ${Buffer.byteLength(body)}`,
-      );
-    inner.write(`${headers.join("\r\n")}\r\n\r\n${body}`);
-    const parts = [];
-    for await (const part of inner) parts.push(part);
-    const response = Buffer.concat(parts).toString("utf8");
-    assert(response.startsWith("HTTP/1.1 200 "));
-    return response;
-  } finally {
-    inner.destroy();
-  }
+  if (!result.ok) throw Error("Private status " + result.status);
+  const inner = await unpack(result);
+  if (inner.status !== 200) throw Error("Private status " + inner.status);
+  return inner.text;
 }
 
 function canonical(v) {
@@ -273,7 +198,6 @@ export async function verifyPrivacy({
   await new Promise((resolve) => tmp.close(resolve));
   const origin = "https://identity.example.test";
   const privateKey = randomBytes(32).toString("hex");
-  const tls = certificate();
   const identity = spawn(
     join(binaries, process.platform === "win32" ? "identity.exe" : "identity"),
     [],
@@ -286,8 +210,6 @@ export async function verifyPrivacy({
         HOTEL_BIND: `127.0.0.1:${port}`,
         IDENTITY_KEY_TRAVELER: privateKey,
         IDENTITY_UPSTREAM: hotel,
-        IDENTITY_TLS_CHAIN: tls.chain,
-        IDENTITY_TLS_KEY: tls.key,
         IDENTITY_ORIGIN: origin,
         PRIVACY_HOTEL_ENTRY: hotel,
         HOTEL_VISIT_KEY: visitKey.toString("base64url"),
@@ -440,7 +362,7 @@ export async function verifyPrivacy({
         sdk: 5,
         protocolVersion: 5,
         manifestVersion: 1,
-        hostSdkVersion: "0.6.0",
+        hostSdkVersion: "0.7.0",
       };
       for (const subject of ["alice", "bob"]) {
         await rpc(
@@ -499,6 +421,7 @@ export async function verifyPrivacy({
         web,
         issued,
         client,
+        revision,
       ]);
       const cookie = `__Host-ddh-privacy-${hash(operation).slice(0, 24)}=${signature("browser", [operation, mode])}`;
       const auth = {
@@ -511,7 +434,6 @@ export async function verifyPrivacy({
         client,
         revision,
         origin,
-        transport: "direct",
       };
       const send = async (command, data = {}, status = 200, subject = "alice", extras = {}) => {
         const reply = await fetch(`${hotel}/v2`, {
@@ -740,11 +662,11 @@ export async function verifyPrivacy({
     });
     assert.equal((await poll(read(large), 200, external, { visit: claim })).state, "pending");
 
-    // A native internal login may only open a prompt on its bound TLS channel.
+    // A native internal login may only open a prompt through the bound private operation.
     const directInternal = session("internal", false);
+    directInternal.auth.web = true;
     await directInternal.send("me", {}, 403, "alice", { interactive: true });
     const internal = session("internal", false);
-    internal.auth.transport = "tunnel";
     await establish(internal);
     const { run: local } = await open(internal);
     const attempt = read(local);
@@ -752,13 +674,13 @@ export async function verifyPrivacy({
     assert.equal(prompt.mode, "internal");
     assert.equal((await page(path(prompt), { Cookie: external.cookie })).status, 403);
     const promptPage = (operation, form) =>
-      tunnelPage(port, prompt, operation, privateKey, readFileSync(tls.chain), form);
-    await assert.rejects(promptPage(external.auth.operation), /Upgrade status 403/);
+      privatePage(port, prompt, operation, privateKey, form);
+    await assert.rejects(promptPage(external.auth.operation), /Private status 403/);
     const document = await promptPage(internal.auth.operation);
     const proof = document.match(/name="csrf" value="([^"]+)"/)[1];
     const internalForm = new URLSearchParams({ choice: "once", csrf: proof }).toString();
     assert((await promptPage(internal.auth.operation, internalForm)).includes("已确认本次读取"));
-    await assert.rejects(promptPage(internal.auth.operation, internalForm), /Upgrade status (403|404|409|410)/);
+    await assert.rejects(promptPage(internal.auth.operation, internalForm), /Private status (403|404|409|410)/);
     assert.equal((await poll(attempt, 200, internal)).value.value, "sample-secret");
     const nativeTool = session("external", false);
     await establish(nativeTool);
@@ -909,33 +831,31 @@ export async function verifyPrivacy({
     await nativeTool.send("endPrivacyRun", { ...pairData, run: toolRun.run });
     await poll(toolQuery, 409, nativeTool);
     console.log("V29 independent tool, browser, run, private key and decision boundaries OK");
-    const tunneled = session("internal", false);
-    tunneled.auth.transport = "tunnel";
-    await establish(tunneled);
-    const tunnelRun = await open(tunneled);
-    const innerRead = read(tunnelRun.run);
-    const tunnelPrompt = await poll(innerRead, 200, tunneled);
-    assert.equal(tunnelPrompt.transport, "tunnel");
-    assert.equal((await page(path(tunnelPrompt), { cookie: tunneled.cookie })).status, 403);
-    const viaTLS = (form) =>
-      tunnelPage(
+    const nativeVisit = session("internal", false);
+    await establish(nativeVisit);
+    const nativeRun2 = await open(nativeVisit);
+    const innerRead = read(nativeRun2.run);
+    const nativePrompt = await poll(innerRead, 200, nativeVisit);
+    assert.equal(nativePrompt.mode, "internal");
+    assert.equal((await page(path(nativePrompt), { cookie: nativeVisit.cookie })).status, 403);
+    const viaService = (form) =>
+      privatePage(
         port,
-        tunnelPrompt,
-        tunneled.auth.operation,
+        nativePrompt,
+        nativeVisit.auth.operation,
         privateKey,
-        readFileSync(tls.chain),
         form,
       );
-    const innerForm = await viaTLS();
+    const innerForm = await viaService();
     const antiCSRF = innerForm.match(/name="csrf" value="([^"]+)"/)[1];
     assert(
-      (await viaTLS(new URLSearchParams({ choice: "once", csrf: antiCSRF }).toString())).includes(
+      (await viaService(new URLSearchParams({ choice: "once", csrf: antiCSRF }).toString())).includes(
         "已确认本次读取",
       ),
     );
-    assert.equal((await poll(innerRead, 200, tunneled)).value.value, "sample-secret");
-    await tunneled.send("endCloudLogin");
-    await open(tunneled, "main", 403);
+    assert.equal((await poll(innerRead, 200, nativeVisit)).value.value, "sample-secret");
+    await nativeVisit.send("endCloudLogin");
+    await open(nativeVisit, "main", 403);
     let streamPrompts = 0;
     const single = async () =>
       startCloudSession(external.send, ctx, "main", async (p) => {
@@ -1055,7 +975,7 @@ export async function verifyPrivacy({
     });
     assert.equal((await sdk.records("journal").kv.get(key)).value, "sample-secret");
     await sdk.close();
-    pkg.version = "0.3.2";
+    pkg.version = "0.3.3";
     pkg.resources[0].privacy.contents[1] = "写作日期记录";
     pkg.resources.at(-1).privacy.contents[1] = "填写日期";
     const initial = ctx;
@@ -1207,7 +1127,7 @@ export async function verifyPrivacy({
       assert.deepEqual(meAfter.loginChoices.cloudAllowed, []);
     }
     console.log(
-      "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, higher-privilege /_ddh/manage, cold client denial, identity TLS upgrade, account binding, two file parts, cross-run trust, signed client change, revision expansion",
+      "Cloud privacy: PostgreSQL, signed scopes, per-object choices, isolated identity GET/POST, origin/cookie/CSRF/replay, login opt-in and revocation, higher-privilege /_ddh/manage, cold client denial, private identity operation, account binding, two file parts, cross-run trust, signed client change, revision expansion",
     );
   } finally {
     if (identity.exitCode === null) {
@@ -1215,6 +1135,5 @@ export async function verifyPrivacy({
       identity.kill();
       await stopped;
     }
-    tls.clean();
   }
 }

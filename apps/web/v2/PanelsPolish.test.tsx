@@ -14,7 +14,7 @@ const windowsFlag = { value: false };
 vi.mock("./hotelStartup", () => ({
   product: "traveler",
   title: "白日梦酒店",
-  version: "0.3.2-preview",
+  version: "0.3.3-preview",
   key: "ddh.traveler.notice",
   notice: "首次使用声明全文",
   preferences: {},
@@ -56,7 +56,7 @@ const baseAccount: Account = {
   product: "traveler",
   revision: 1,
   favorites: [],
-  version: "0.3.2-preview",
+  version: "0.3.3-preview",
   channel: "preview",
 };
 
@@ -712,7 +712,7 @@ describe("High-frequency Web panels polish (C4 / C5.2 / C5.3 / C5.4)", () => {
         <SettingsView
           prepared={{
             app: "traveler",
-            version: "0.3.2-preview",
+            version: "0.3.3-preview",
             text: "声明",
             digest: "a".repeat(64),
             summary: ["摘要"],

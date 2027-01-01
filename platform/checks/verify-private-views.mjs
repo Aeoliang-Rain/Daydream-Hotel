@@ -29,7 +29,7 @@ export async function verifyDerived({
     noLeak(result);
     assert.deepEqual(
       Object.keys(result).sort(),
-      ["id", "expires", "state", "url", "mode", "transport"].sort(),
+      ["id", "expires", "state", "url", "mode"].sort(),
     );
     assert.equal(result.state, "pending");
     return result;

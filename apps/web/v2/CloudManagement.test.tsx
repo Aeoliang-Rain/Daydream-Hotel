@@ -2,11 +2,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Account } from "../../../platform/sdk/src/client";
+import { presentApproval } from "./PersonalConfirmation";
 import { PrivacyPanel } from "./PrivacyPanel";
 import { PendingManage, VisitPanel } from "./VisitPanel";
 import { rpc } from "./connection";
 
-vi.mock("./connection", () => ({ native: false, rpc: vi.fn() }));
+const host = vi.hoisted(() => ({ native: false, isolated: vi.fn() }));
+vi.mock("./web-login", () => ({ openIsolatedPrompt: host.isolated }));
+vi.mock("./connection", () => ({
+  get native() {
+    return host.native;
+  },
+  rpc: vi.fn(),
+}));
 const api = vi.mocked(rpc);
 const account: Account = {
   id: "guest",
@@ -21,20 +29,24 @@ const account: Account = {
 const origin = "https://confirmation.example.test";
 const id = "11111111-1111-4111-8111-111111111111";
 const url = `${origin}/_ddh/manage/${id}`;
-const reply = { id, url, state: "pending", transport: "direct", mode: "external" as const };
+const reply = { id, url, state: "pending", mode: "external" } as const;
+const pending = () => ({ ...reply, expires: Math.ceil(Date.now() / 1000) + 90 });
 const popup = vi.fn();
 const button = (name: string | RegExp) => screen.getByRole("button", { name });
 const count = (method: string) => api.mock.calls.filter(([m]) => m === method).length;
-beforeEach(() => {
+function site(approvalOrigin: string, webIsolation: string) {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => ({ ok: true, json: async () => ({ approvalOrigin: origin }) })),
+    vi.fn(async () => ({ ok: true, json: async () => ({ approvalOrigin, webIsolation }) })),
   );
+}
+beforeEach(() => {
+  host.native = false;
+  site(origin, "separate-origin");
   vi.stubGlobal("open", popup);
   popup.mockReturnValue(null);
   api.mockImplementation(async (method) => {
-    if (method === "openCloudManage")
-      return { ...reply, expires: Math.ceil(Date.now() / 1000) + 90 };
+    if (method === "openCloudManage") return pending();
     if (method === "checkManagePrompt") return { state: "cancelled" };
     if (method === "me")
       return {
@@ -50,6 +62,66 @@ afterEach(() => {
   vi.useRealTimers();
   vi.resetAllMocks();
   vi.unstubAllGlobals();
+});
+
+it.each(["manage", "privacy"] as const)(
+  "opens same-origin %s only inside the verified container",
+  async (kind) => {
+    vi.stubGlobal("location", new URL(`${origin}/traveler/`));
+    const prompt = { ...pending(), mode: "internal" as const, url: `${origin}/_ddh/${kind}/${id}` };
+    await expect(presentApproval(kind, prompt)).rejects.toThrow("PRIVACY_LOGIN_REQUIRED");
+    expect(host.isolated).not.toHaveBeenCalled();
+    site(origin, "firefox-container");
+    host.isolated.mockRejectedValueOnce(Error("WEB_CONTAINER_UNAVAILABLE"));
+    await expect(presentApproval(kind, prompt)).rejects.toThrow("WEB_CONTAINER_UNAVAILABLE");
+    const task = await presentApproval(kind, prompt);
+    expect(host.isolated).toHaveBeenCalledTimes(2);
+    expect(host.isolated.mock.calls[1]?.[0].href).toBe(prompt.url);
+    expect(task.url).toBeUndefined();
+    expect(popup).not.toHaveBeenCalled();
+  },
+);
+
+it("rejects an untrusted destination, wrong operation, missing data, or expired approval", async () => {
+  for (const change of [
+    { url: undefined },
+    { url: `${origin}/_ddh/privacy/${id}` },
+    { url: url.replace("confirmation.", "attacker.") },
+    { url: `${url}?next=/` },
+    { url: `${origin}/other/../_ddh/manage/${id}` },
+    { expires: 1 },
+  ]) {
+    await expect(presentApproval("manage", { ...pending(), ...change })).rejects.toThrow();
+  }
+  vi.stubGlobal("location", new URL(`${origin}:8443/`));
+  await expect(presentApproval("manage", pending())).rejects.toThrow();
+  expect(host.isolated).not.toHaveBeenCalled();
+  expect(popup).not.toHaveBeenCalled();
+});
+
+it("does not expose or follow a link for a native internal approval", async () => {
+  host.native = true;
+  const prompt = { ...pending(), mode: "internal" as const };
+  await expect(presentApproval("manage", prompt)).rejects.toThrow();
+  const task = await presentApproval("manage", { ...prompt, url: undefined });
+  expect(task.url).toBeUndefined();
+  expect((await presentApproval("manage", pending())).url).toBe(url);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(popup).not.toHaveBeenCalled();
+});
+
+it("does not show a normal permissions link when the isolated container is unavailable", async () => {
+  vi.stubGlobal("location", new URL(`${origin}/traveler/`));
+  site(origin, "firefox-container");
+  host.isolated.mockRejectedValueOnce(Error("WEB_CONTAINER_UNAVAILABLE"));
+  render(<VisitPanel account={account} />);
+  await screen.findByLabelText("当前预设：临时");
+  api.mockResolvedValueOnce({ state: "pending", url: "./client/permissions" });
+  fireEvent.click(button("管理本机权限"));
+  await screen.findByText("无法打开独立本机权限管理界面，请重试。");
+  expect(host.isolated).toHaveBeenCalledOnce();
+  expect(screen.queryByText("重新打开本机权限页")).toBeNull();
+  expect(popup).not.toHaveBeenCalled();
 });
 
 it("retains a single isolated request on a null window handle, collapse and server cancellation", async () => {
@@ -98,7 +170,7 @@ it("does not launch an abandoned window after leaving the requesting panel", asy
   let finish!: () => void;
   api.mockReturnValueOnce(
     new Promise((resolve) => {
-      finish = () => resolve(reply);
+      finish = () => resolve(pending());
     }),
   );
   const app = render(<PrivacyPanel />);

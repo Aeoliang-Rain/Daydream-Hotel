@@ -379,6 +379,7 @@ async function drive(s, { api, main, click, pause, switchTo }, method, start) {
       assert(!(await visible(ready)));
       const cancelled = s.events.slice(startEvent);
       assert.equal(cancelled.filter((e) => e.op === "me").length, 1);
+      assert.deepEqual(cancelled.filter((e) => e.op === "endCloudLogin").map((e) => e.pool), [pool]);
       assert(
         !cancelled.some(
           (e) => e.confirmed || ["projects", "catalog", "loginPolicy"].includes(e.op),

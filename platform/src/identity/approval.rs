@@ -16,7 +16,11 @@ pub(super) fn complete(
 ) -> Res<String> {
     let key = g.visit_key.as_ref().ok_or_else(deny)?;
     let (instance, product, _) = l.request.as_ref().ok_or_else(deny)?;
-    if !matches!(*product, "traveler" | "studio" | "admin") {
+    if !matches!(*product, "traveler" | "studio" | "admin")
+        || *product != l.product
+        || l.native.is_some() != (l.mode == "internal" && !l.web)
+        || l.policy_revision < 0
+    {
         return Err(deny());
     }
     let authorization = allowed_url(g, &l.authorize)?;
@@ -36,7 +40,15 @@ pub(super) fn complete(
         key,
         "login",
         &json!([
-            instance, product, operation, l.mode, g.origin, l.web, issued, client
+            instance,
+            product,
+            operation,
+            l.mode,
+            g.origin,
+            l.web,
+            issued,
+            client,
+            l.policy_revision
         ]),
     );
     if l.mode == "external" || l.web {
@@ -75,6 +87,9 @@ fn login_cookie(
     Ok(header)
 }
 fn attribute<'a>(h: &'a HeaderMap, k: &str) -> Res<&'a str> {
+    if h.get_all(k).iter().count() != 1 {
+        return Err(deny());
+    }
     h.get(k).and_then(|v| v.to_str().ok()).ok_or_else(deny)
 }
 fn proof_cookie<'a>(h: &'a HeaderMap, operation: &str) -> Res<&'a str> {
@@ -171,10 +186,10 @@ async fn show_manage(g: &Gateway, id: Uuid) -> Res<Value> {
     forward(g, json!({"action":"manage_show","id":id,"issued":now()})).await
 }
 
-fn prompt_matches_caller(caller_product: &str, transport: &str, op: &str, info: &Value) -> bool {
+fn prompt_matches_caller(caller_product: &str, op: &str, info: &Value) -> bool {
     info["product"].as_str() == Some(caller_product)
         && info["mode"] == "internal"
-        && info["transport"] == transport
+        && info["web"] == false
         && info["operation"]
             .as_str()
             .is_some_and(|actual| ct_eq_str(actual, op))
@@ -182,7 +197,7 @@ fn prompt_matches_caller(caller_product: &str, transport: &str, op: &str, info: 
 
 #[derive(Clone)]
 struct Isolated(Uuid, String);
-async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> {
+async fn internal(g: &Gateway, h: &HeaderMap) -> Res<Isolated> {
     let caller_product = super::caller_product(h).ok_or_else(deny)?;
     let id: Uuid = attribute(h, PROMPT)?.parse().map_err(|_| deny())?;
     let op = attribute(h, "x-hotel-operation")?;
@@ -191,59 +206,33 @@ async fn internal(g: &Gateway, h: &HeaderMap, transport: &str) -> Res<Isolated> 
         Err(Fault(503, code)) => return Err(Fault(503, code)),
         Err(_) => show_manage(g, id).await?,
     };
-    if !prompt_matches_caller(caller_product, transport, op, &info) {
+    if !prompt_matches_caller(caller_product, op, &info) {
         return Err(deny());
     }
     Ok(Isolated(id, op.to_owned()))
 }
-pub(super) async fn tunnel(
+pub(super) async fn interact(
     State(g): State<Shared>,
-    mut req: axum::extract::Request,
+    req: axum::extract::Request,
 ) -> Res<Response> {
-    if !channel_server::requested(&req) {
+    interaction_headers(req.headers())?;
+    if req.uri().query().is_some() || caller_product(req.headers()).is_none() {
         return Err(deny());
     }
-    let accept = g
-        .tls
-        .clone()
-        .ok_or(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))?;
-    let isolated = internal(&g, req.headers(), "tunnel").await?;
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let slot = SLOTS
+    let _slot = SLOTS
         .get_or_init(|| Arc::new(Semaphore::new(128)))
         .clone()
         .try_acquire_owned()
         .map_err(|_| Fault(429, "PRIVACY_LIMIT"))?;
-    let pending = hyper::upgrade::on(&mut req);
-    tokio::spawn(async move {
-        let _slot = slot;
-        let _ = tokio::time::timeout(Duration::from_secs(180), async move {
-            use hyper_util::{
-                rt::{TokioIo, TokioTimer},
-                service::TowerToHyperService,
-            };
-            let Ok(raw) = pending.await else {
-                return;
-            };
-            let Ok(Ok(tls)) =
-                tokio::time::timeout(Duration::from_secs(12), accept.accept(TokioIo::new(raw)))
-                    .await
-            else {
-                return;
-            };
-            let app = routes()
-                .layer(axum::Extension(isolated))
-                .with_state::<()>(g);
-            let _ = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .max_buf_size(65536)
-                .serve_connection(TokioIo::new(tls), TowerToHyperService::new(app))
-                .await;
-        })
-        .await;
-    });
-    Ok(channel_server::switching())
+    let isolated = internal(&g, req.headers()).await?;
+    let body = read_interaction(req.into_body()).await?;
+    let inner = approval_request(&g.origin, body, isolated.0)?;
+    dispatch(
+        routes().layer(axum::Extension(isolated)).with_state(g),
+        inner,
+    )
+    .await
 }
 
 pub(super) fn routes() -> Router<Shared> {
@@ -300,14 +289,19 @@ fn verify(
     let operation = info["operation"].as_str().ok_or_else(deny)?;
     let mode = info["mode"].as_str().ok_or_else(deny)?;
     let isolation = g.web_isolation.lock().unwrap().get(operation).cloned();
-    let bound = isolation.as_ref().map(|(_,proof)| proof.as_str());
-    if isolation.as_ref().is_some_and(|(deadline,_)| *deadline <= now())
-        || !container_proof(h,bound)
-    { return Err(deny()); }
-    if info["transport"] == "tunnel" {
-        if mode != "internal"
-            || !scope.is_some_and(|v| v.0.0 == id && ct_eq_str(&v.0.1, operation))
-        {
+    let bound = isolation.as_ref().map(|(_, proof)| proof.as_str());
+    if isolation
+        .as_ref()
+        .is_some_and(|(deadline, _)| *deadline <= now())
+        || !container_proof(h, bound)
+    {
+        return Err(deny());
+    }
+    if !info["web"].is_boolean() || !matches!(mode, "internal" | "external") {
+        return Err(deny());
+    }
+    if mode == "internal" && info["web"] == false {
+        if !scope.is_some_and(|v| v.0.0 == id && ct_eq_str(&v.0.1, operation)) {
             return Err(deny());
         }
         return Ok(());
@@ -485,7 +479,7 @@ async fn page(
     let token = privacy::sign(
         key,
         "choice",
-        &json!([id, info["operation"], info["display"]]),
+        &json!([id, info["operation"], info["display"], info["review"]]),
     );
     let body = render_prompt_body(&info["display"], &token)?;
     Ok(render(body))
@@ -518,10 +512,10 @@ async fn submit(
     privacy::verify(
         key,
         "choice",
-        &json!([id, info["operation"], info["display"]]),
+        &json!([id, info["operation"], info["display"], info["review"]]),
         &answer.csrf,
     )?;
-    let out=forward(&g,json!({"id":id,"action":"choose","issued":now(),"operation":info["operation"],"choice":answer.choice})).await?;
+    let out=forward(&g,json!({"id":id,"action":"choose","issued":now(),"operation":info["operation"],"review":info["review"],"choice":answer.choice})).await?;
     if out["saved"] != true {
         return Err(deny());
     }
@@ -731,7 +725,7 @@ async fn manage_page(
     let token = privacy::sign(
         key,
         "manage",
-        &json!([id, info["operation"], info["display"]]),
+        &json!([id, info["operation"], info["display"], info["review"]]),
     );
     let body = render_manage_body(&info["display"], &token);
     Ok(render_with_header("云端权限与隐私管理", "云端权限管理", body))
@@ -768,7 +762,7 @@ async fn manage_submit(
     privacy::verify(
         key,
         "manage",
-        &json!([id, info["operation"], info["display"]]),
+        &json!([id, info["operation"], info["display"], info["review"]]),
         &answer.csrf,
     )?;
     let mut payload = json!({
@@ -776,6 +770,7 @@ async fn manage_submit(
         "action": "manage_apply",
         "issued": now(),
         "operation": info["operation"],
+        "review":info["review"],
         "op": answer.op,
     });
     if let Some(s) = answer.scope {
@@ -1054,35 +1049,67 @@ mod tests {
             "kind": "manage",
             "product": "admin",
             "mode": "internal",
-            "transport": "direct",
+            "web":false,
             "operation": "op-abc",
             "display": { "product": "admin" }
         });
-        assert!(super::prompt_matches_caller("admin", "direct", "op-abc", &admin_manage));
-        assert!(!super::prompt_matches_caller("traveler", "direct", "op-abc", &admin_manage));
-        assert!(!super::prompt_matches_caller("studio", "direct", "op-abc", &admin_manage));
-        assert!(!super::prompt_matches_caller("admin", "tunnel", "op-abc", &admin_manage));
-        assert!(!super::prompt_matches_caller("admin", "direct", "op-other", &admin_manage));
+        assert!(super::prompt_matches_caller(
+            "admin",
+            "op-abc",
+            &admin_manage
+        ));
+        assert!(!super::prompt_matches_caller(
+            "traveler",
+            "op-abc",
+            &admin_manage
+        ));
+        assert!(!super::prompt_matches_caller(
+            "studio",
+            "op-abc",
+            &admin_manage
+        ));
+        let mut browser = admin_manage.clone();
+        browser["web"] = serde_json::json!(true);
+        assert!(!super::prompt_matches_caller("admin", "op-abc", &browser));
+        assert!(!super::prompt_matches_caller(
+            "admin",
+            "op-other",
+            &admin_manage
+        ));
 
         let read_prompt = serde_json::json!({
             "product": "traveler",
             "mode": "internal",
-            "transport": "tunnel",
+            "web":false,
             "operation": "op-read",
             "display": {}
         });
-        assert!(super::prompt_matches_caller("traveler", "tunnel", "op-read", &read_prompt));
-        assert!(!super::prompt_matches_caller("admin", "tunnel", "op-read", &read_prompt));
-        assert!(!super::prompt_matches_caller("studio", "tunnel", "op-read", &read_prompt));
+        assert!(super::prompt_matches_caller(
+            "traveler",
+            "op-read",
+            &read_prompt
+        ));
+        assert!(!super::prompt_matches_caller(
+            "admin",
+            "op-read",
+            &read_prompt
+        ));
+        assert!(!super::prompt_matches_caller(
+            "studio",
+            "op-read",
+            &read_prompt
+        ));
 
         // Only the hotel-supplied product identifies a prompt. Display data
         // cannot choose the client, even when the prompt is for management.
         let mut missing = admin_manage.clone();
         missing.as_object_mut().unwrap().remove("product");
-        assert!(!super::prompt_matches_caller("admin", "direct", "op-abc", &missing));
+        assert!(!super::prompt_matches_caller("admin", "op-abc", &missing));
         let mut missing = read_prompt;
         missing.as_object_mut().unwrap().remove("product");
-        assert!(!super::prompt_matches_caller("traveler", "tunnel", "op-read", &missing));
+        assert!(!super::prompt_matches_caller(
+            "traveler", "op-read", &missing
+        ));
 
         // SVG asset includes nosniff + strict sandbox CSP; font includes nosniff.
         let svg = super::asset_response("logo.svg").unwrap();

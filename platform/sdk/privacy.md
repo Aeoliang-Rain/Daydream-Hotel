@@ -14,6 +14,14 @@
 
 本次交互登录的预允许按本地和云端分别勾选，可覆盖登录期间新装或升级的梦境。撤销或退出后不再生效，也不会恢复升级前的免提醒偏好。保护存储可另选加密和用户密码，密码丢失可能导致数据无法恢复。使用加强验证时另见 [本机加密仓加强验证](verification.md)。
 
+## 云端授权提示
+
+SDK 0.7.0 的 `CloudPrompt` 与 `CloudManagePrompt` 不再返回 `transport`，`url` 为可选字段。原生内置模式由酒店本地后端打开独立授权窗口。宿主收到不带地址的提示时只展示进度、取消或查询结果，不能根据提示 ID 自行拼接网址。外置和 Web 流程仍按其已核准入口展示独立页面。仅凭 `mode` 不能判断地址是否存在。
+
+`startCloudSession` 的 `open` 回调负责呈现等待状态或交由受信界面打开已核准地址。回调成功仅表示已呈现。实际读取由服务端按本次会话、梦境、对象和操作核验。取消、到期和账号切换后丢弃结果。登录时未勾选预允许仍可按需申请，明确的拒绝与撤销始终有效。
+
+接口设计参考[微信小程序登录接口声明](https://github.com/wechat-miniprogram/api-typings/blob/master/types/wx/lib.wx.api.d.ts)、[抖音登录](https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/develop/api/open-interface/log-in/tt-login)和[支付宝授权](https://idocs.alipay.com/miniprogram/miniprogram/mpdev/api_openapi_getauthcode)。沿用平台承载认证、调用方等待结果的分工。这里授权的是特定对象的业务操作，梦境无需取得酒店的登录凭证，因此只交付本次获准的业务结果。账号认证边界见[身份与登录](../identity.md)。
+
 ## 自动同步云端隐私对象
 
 自动缓存适用于未另选存储加密、仅本人访问的云端隐私数据库和文件夹。原生客户端以及获准持久化的浏览器内酒店本地后端可用。兼容性 Web 的酒店本地后端在服务器运行，不能将该服务器当作旅者设备保存这份缓存。普通云库的快照接口见 [旅者端云数据缓存](record-cache.md)。

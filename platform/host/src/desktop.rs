@@ -345,7 +345,6 @@ impl Window {
                 .arg("--disable-background-mode")
                 .arg("--window-size=1280,840")
                 .arg(format!("--user-data-dir={}", profile.display())),
-            None,
         ) {
             Ok(child) => child,
             Err(err) => {

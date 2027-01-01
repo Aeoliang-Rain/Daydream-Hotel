@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-mod channel_server;
 #[path = "../device_runtime.rs"]
 mod device_runtime;
 #[path = "../device_worker.rs"]
@@ -26,8 +25,8 @@ pub mod seals;
 pub mod mls;
 mod secure;
 mod vault;
-#[path = "../tls_channel.rs"]
-mod tls_channel;
+#[path = "../interaction.rs"]
+mod interaction;
 mod visit;
 pub mod volume;
 use axum::{

@@ -784,7 +784,7 @@ describe("SEC-28, SEC-06 & REQ-09: programSessions boundary isolation & exportSn
     favorites: [],
     instance: "11111111-1111-4111-8111-111111111111",
     product: "traveler" as const,
-    version: "0.3.2",
+    version: "0.3.3",
     channel: "stable",
     context: "mls-module-gating",
   };
@@ -795,7 +795,7 @@ describe("SEC-28, SEC-06 & REQ-09: programSessions boundary isolation & exportSn
     digest: "a".repeat(64),
     version: "0.1.0",
     epoch: 1,
-    hostSdkVersion: "0.6.0",
+    hostSdkVersion: "0.7.0",
     dreamCall: crypto.randomUUID(),
   };
   const program: Program = {
@@ -803,7 +803,7 @@ describe("SEC-28, SEC-06 & REQ-09: programSessions boundary isolation & exportSn
     protocolVersion: 5,
     manifestVersion: 1,
     sdk: 5,
-    sdkVersion: "0.6.0",
+    sdkVersion: "0.7.0",
     version: "0.1.0",
     layers: {
       main: {
@@ -946,7 +946,7 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
       favorites: [],
       instance: "11111111-1111-4111-8111-111111111111",
       product: "traveler" as const,
-      version: "0.3.2",
+      version: "0.3.3",
       channel: "stable",
     };
 
@@ -956,7 +956,7 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
       source: "local",
       digest: "a".repeat(64),
       version: "0.1.0",
-      hostSdkVersion: "0.6.0",
+      hostSdkVersion: "0.7.0",
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,

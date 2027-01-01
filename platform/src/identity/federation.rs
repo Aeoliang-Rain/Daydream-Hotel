@@ -64,7 +64,7 @@ pub(super) struct Pending {
 }
 
 fn can_navigate(l: &Login) -> bool {
-    l.isolation.is_none() && l.tunnel.is_none() && (l.web || l.mode == "external")
+    l.isolation.is_none() && l.native.is_none() && (l.web || l.mode == "external")
 }
 
 async fn providers(g: &Gateway, l: &Login, h: &HeaderMap) -> Res<Vec<Provider>> {

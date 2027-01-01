@@ -42,7 +42,7 @@ def main():
         raise ValueError("guest mismatch")
     if (
         sha((base / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n"))
-        != "c652e6a38252056ed029f591f0576c8e60c43b3fa59316ced088faa3924a51d2"
+        != "7d903038eeadb5419e9a2beb9281ef04f678223c0699673955302b59c17f76bd"
     ):
         raise ValueError("unrecognized SDK dependency lock")
     with tempfile.TemporaryDirectory() as work:

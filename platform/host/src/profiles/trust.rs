@@ -16,7 +16,6 @@ fn now() -> u64 {
 struct Identity {
     issuer: String,
     client: String,
-    tunnel: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +29,7 @@ impl Target {
     fn describe(&self) -> String {
         let mut label = format!("{}（信任版本 {}）", self.origin, self.revision);
         if let Some(id) = &self.identity {
-            label.push_str(&format!("\n签发者 {}\n客户端 {}\n内置认证 {}",
-                id.issuer, id.client, if id.tunnel { "独立 TLS 通道" } else { "不可用" }));
+            label.push_str(&format!("\n签发者 {}\n客户端 {}", id.issuer, id.client));
         }
         label
     }
@@ -102,19 +100,24 @@ impl Snapshot {
         let issuer = info["nativeIssuer"].as_str().ok_or_else(upstream)?;
         let u = Url::parse(issuer).map_err(|_| upstream())?;
         let client = info["nativeClient"].as_str().ok_or_else(upstream)?;
-        if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some()
-            || u.query().is_some() || u.fragment().is_some() || u.host_str().is_none()
-            || issuer.len() > 512 || u.as_str() != issuer || client.is_empty() || client.len() > 256
+        if u.scheme() != "https"
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.query().is_some()
+            || u.fragment().is_some()
+            || u.host_str().is_none()
+            || issuer.len() > 512
+            || u.as_str() != issuer
+            || client.is_empty()
+            || client.len() > 256
             || !client.bytes().all(|v| v.is_ascii_graphic())
         {
             return Err(upstream());
         }
-        let tunnel = match info["nativeIdentityTransport"].as_str() {
-            Some("direct") => false,
-            Some("tunnel") => true,
-            _ => return Err(upstream()),
+        let identity = Identity {
+            issuer: issuer.into(),
+            client: client.into(),
         };
-        let identity = Identity { issuer: issuer.into(), client: client.into(), tunnel };
         Ok(Self::create(entry, policy, Some((origin, identity)), now()))
     }
 
@@ -263,9 +266,6 @@ pub(crate) fn advertised_modes(info: &Value) -> Outcome<Vec<String>> {
         if !matches!(name, "internal" | "external") || selected.iter().any(|m| m == name) {
             return Err(upstream());
         }
-        if name == "internal" && info["nativeIdentityTransport"] != "tunnel" {
-            return Err(fail(StatusCode::CONFLICT, "IDENTITY_TRANSPORT_UNAVAILABLE"));
-        }
         selected.push(name.to_owned());
     }
     Ok(selected)
@@ -294,33 +294,46 @@ pub(crate) async fn refresh(
     if should_probe {
         // No hotel session, visit, privacy or Git credential on discovery.
         // The sealed, manually chosen proxy and routing fields stay in http.
-        let response = http.get(format!("{entry}/client/info"))
-            .timeout(Duration::from_secs(5)).send().await;
+        let response = http
+            .get(format!("{entry}/client/info"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
         let discovered = match response {
-            Ok(reply) if reply.status().is_success() => {
-                parse(reply).await.and_then(|info| {
-                    if info["product"] != s.product || info["native"] != true
-                        || info["instance"] != instance
-                    {
-                        return Err(changed());
-                    }
-                    let mut snapshot = Snapshot::read(&info, &entry)?;
-                    snapshot.reconcile(&previous);
-                    let modes = advertised_modes(&info)?;
-                    Ok(Some((snapshot, modes, info)))
-                })
-            }
+            Ok(reply) if reply.status().is_success() => parse(reply).await.and_then(|info| {
+                if info["product"] != s.product
+                    || info["native"] != true
+                    || info["instance"] != instance
+                {
+                    return Err(changed());
+                }
+                let mut snapshot = Snapshot::read(&info, &entry)?;
+                snapshot.reconcile(&previous);
+                let modes = advertised_modes(&info)?;
+                Ok(Some((snapshot, modes, info)))
+            }),
             // A transient discovery outage never extends an existing lease.
-            Ok(r) if r.status().is_server_error() || r.status() == StatusCode::TOO_MANY_REQUESTS => Ok(None),
+            Ok(r)
+                if r.status().is_server_error() || r.status() == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                Ok(None)
+            }
             Err(e) if e.is_timeout() || e.is_connect() => Ok(None),
             _ => Err(upstream()),
         };
         let mut lock = s.connection.lock().await;
-        let c = lock.as_mut().filter(|c| c.session_gen == generation).ok_or_else(changed)?;
+        let c = lock
+            .as_mut()
+            .filter(|c| c.session_gen == generation)
+            .ok_or_else(changed)?;
         match discovered {
             Ok(Some((snapshot, modes, info))) => {
                 services.install(snapshot);
-                c.tunnel = info["nativeIdentityTransport"] == "tunnel";
+                let revision = info["loginRevision"].as_u64().ok_or_else(upstream)?;
+                if c.login_revision != revision {
+                    c.stop_interactions();
+                }
+                c.login_revision = revision;
                 c.modes = modes;
                 c.legal = info["legal"].clone();
             }
@@ -363,7 +376,7 @@ pub(crate) async fn refresh(
 
 fn pause(c: &mut Connection) {
     if c.binding.services.require(Service::Identity).is_err() {
-        if let Some(session) = c.privacy.as_mut() { session.clear_active(); }
+        c.stop_interactions();
     }
     #[cfg(windows)]
     if c.binding.services.require(Service::Repository).is_err() {
@@ -409,7 +422,7 @@ mod tests {
         json!({
             "publicOrigin": ENTRY, "approvalOrigin": origin,
             "nativeIssuer": format!("{origin}/auth/v1/"), "nativeClient": "test",
-            "nativeIdentityTransport": "tunnel", "nativeServices": Policy::default(),
+            "loginRevision": 1, "nativeServices": Policy::default(),
             "nativeModes": ["external","internal"]
         })
     }

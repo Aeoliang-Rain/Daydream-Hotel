@@ -5,7 +5,16 @@ set -euo pipefail
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 source platform/ci-pair.sh
 bash platform/test-ci-pair.sh
-node --test platform/transfer/check-test-ports.mjs
+# Check both deployment paths before building the native candidates.
+docker compose version
+python3 -I -B platform/compose/test_install.py
+python3 -I -B platform/compose/test_routes.py
+python3 -I -B platform/compose/test_verify.py
+python3 -I -B platform/transfer/test_release.py
+python3 -I -B platform/release/test_prepare_preview.py
+python3 -I -B platform/checks/acceptance/test_cli.py
+python3 -I -B platform/checks/acceptance/test_evidence.py
+node --test platform/transfer/check-test-ports.mjs platform/checks/invite-site.test.mjs platform/checks/community-socket.test.mjs
 export HOTEL_REVISION="$GITHUB_SHA"
 export CARGO_TARGET_DIR="$RUNNER_TEMP/platform-target"
 export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/source --remap-path-prefix=$HOME=/home/build"
@@ -25,11 +34,11 @@ node platform/check-identity-connections.mjs
 npm pack ./platform/sdk --ignore-scripts --pack-destination "$out"
 sdk="$RUNNER_TEMP/project-sdk"
 mkdir -p "$sdk"
-npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.6.0.tgz"
+npm install --ignore-scripts --prefix "$sdk" --no-audit --no-fund "$out/daydream-sdk-0.7.0.tgz"
 python3 -I -B platform/templates/package.py --out "$out" --cli "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
-python3 platform/guest-kit.py "$out/daydream-guest-0.6.0.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
+python3 platform/guest-kit.py "$out/daydream-guest-0.7.0.zip" "$sdk/node_modules/@daydream/sdk/bin/daydream.mjs"
 for product in traveler studio admin; do
-  for version in 0.3.2 0.3.2-preview; do
+  for version in 0.3.3 0.3.3-preview; do
   VITE_BUILD_VERSION="$version" VITE_PRODUCT="$product" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
   web="apps/web/v2/dist/$product"
   grep -q "data-product=\"$product\"" "$web/index.html"
@@ -79,7 +88,7 @@ build_stable() {
 verify_channel() {
   local dir="$1"
   node verify.mjs "$dir"
-  node check-tunnel.mjs "$dir"
+  node check-native-access.mjs "$dir"
   node check-identity.mjs "$dir"
   node check-identity-flows.mjs "$dir"
   node transfer/check-prefix.mjs "$dir"
@@ -149,13 +158,13 @@ fi
 for channel in development stable; do
   export HOTEL_CHANNEL="$channel"
   dir="$RUNNER_TEMP/daydream-$channel"
-  cp ../LICENSE release.json native-tunnel.conf "$dir/"
+  cp ../LICENSE release.json edge.conf "$dir/"
   python3 -I -B package-runtime-docs.py "$dir"
   cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"
   cp ../apps/web/v2/art/fonts/NotoSansSC-OFL.txt "$dir/"
   cp identity/NOTICE.md "$dir/IDENTITY-NOTICE.md"
-  printf 'commit=%s\nchannel=%s\nversion=0.3.2\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
-  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.3.2-candidate.tar.gz" .
+  printf 'commit=%s\nchannel=%s\nversion=0.3.3\nstatus=candidate\n' "$GITHUB_SHA" "$channel" > "$dir/BUILD"
+  tar -C "$dir" -czf "$out/daydream-linux-x64-$channel-0.3.3-candidate.tar.gz" .
 done
 deploy="$RUNNER_TEMP/deploy-tools"
 mkdir "$deploy"
@@ -163,8 +172,8 @@ cp ../LICENSE transfer/deploy/{release.py,routes.py,entry.py,entry.example.json,
 cp builder-role.sql builder.md forge-site.conf daydream-compiler.socket daydream-builder.service "$deploy/"
 # systemd requires @ in the installed template. Repository paths exclude it.
 install -m644 daydream-compiler.template.service "$deploy/daydream-compiler@.service"
-printf 'commit=%s\nversion=0.3.2\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
-tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.3.2-candidate.tar.gz" .
+printf 'commit=%s\nversion=0.3.3\nstatus=candidate\n' "$GITHUB_SHA" > "$deploy/BUILD"
+tar -C "$deploy" -czf "$out/daydream-deploy-linux-0.3.3-candidate.tar.gz" .
 # Optional isolated Rust node. Never mixed into the hotel runtime bundle.
 rustnode="$RUNNER_TEMP/rust-node"
 mkdir -p "$rustnode/src"
@@ -173,10 +182,10 @@ install -m644 rust-node/daydream-rust.template.service "$rustnode/daydream-rust@
 cp sdk-rust/{Cargo.toml,LICENSE} "$rustnode/"
 cp sdk-rust/src/lib.rs "$rustnode/src/"
 cp ../LICENSE "$rustnode/PLATFORM-LICENSE"
-printf 'commit=%s\nversion=0.6.0\nstatus=candidate\n' "$GITHUB_SHA" > "$rustnode/BUILD"
-tar -C "$rustnode" -czf "$out/daydream-rust-node-linux-x64-0.6.0-candidate.tar.gz" .
+printf 'commit=%s\nversion=0.7.0\nstatus=candidate\n' "$GITHUB_SHA" > "$rustnode/BUILD"
+tar -C "$rustnode" -czf "$out/daydream-rust-node-linux-x64-0.7.0-candidate.tar.gz" .
 # Windows Studio setup files only, separate from Desktop installer channels.
-python3 - "$out/daydream-studio-rust-windows-x64-0.6.0.zip" <<'PY'
+python3 - "$out/daydream-studio-rust-windows-x64-0.7.0.zip" <<'PY'
 import sys, zipfile
 from pathlib import Path
 with zipfile.ZipFile(sys.argv[1], "x") as z:
@@ -191,3 +200,6 @@ PY
 cd "$out"
 sha256sum ./* > SHA256SUMS
 sha256sum -c SHA256SUMS
+manifest_pin="$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+python3 -I -B "$GITHUB_WORKSPACE/platform/transfer/check-release.py" "$out" \
+  --commit "$GITHUB_SHA" --pin "$manifest_pin"

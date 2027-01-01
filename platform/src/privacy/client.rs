@@ -1,23 +1,21 @@
 use super::*;
 use crate::privacy::{GUARD, PROMPT};
 
-// An internal native WebView has no access to the Edge/Android identity
-// profile. In tunnel mode PUBLIC_ORIGIN is the *outer* API ingress, not a
-// browser business frontend. Admission here also requires the gateway's
-// signed interactive receipt below. It is issued only on the TLS stream
-// bound to this login (identity::matches_scope), then verified by the hotel.
-// Never infer a bound login from the client's privacy transport header.
-fn bound_native_login(enabled: bool, p: &Pending) -> bool {
-    enabled && !p.web && p.method == "internal" && p.tunnel.is_some()
+// An in-app approval is tied to the login proof, never to an origin alone.
+fn bound_native_login(p: &Pending) -> bool {
+    !p.web && p.method == "internal" && p.native.is_some()
 }
 
 #[derive(Clone)]
 pub(super) struct Interactive {
     pub envelope: Value,
     guard: Option<String>,
-    window: Arc<tls_channel::Window>,
+    window: Arc<interaction::Window>,
 }
 impl Interactive {
+    pub(super) fn close(&self) {
+        self.window.close();
+    }
     pub(super) fn create(
         s: &Site,
         pending: &Pending,
@@ -30,8 +28,7 @@ impl Interactive {
         let Some(proof) = receipt else {
             return Ok(None);
         };
-        if !matches!(s.product, "traveler" | "studio" | "admin")
-        {
+        if !matches!(s.product, "traveler" | "studio" | "admin") {
             return Ok(None);
         }
         let (stamp, proof) = proof
@@ -46,9 +43,12 @@ impl Interactive {
         let operation = visit::operation(s.instance, s.product, &pending.nonce, code);
         let origin = web_url(&s.authorize)?.origin().ascii_serialization();
         if !origin.starts_with("https://")
-            || (origin == s.origin && !bound_native_login(s.tunnel, pending)
-                && !(pending.web && pending.web_isolation.is_some()
-                    && s.web.isolated() && web::verify_isolation(h,pending.web_isolation.as_deref()).is_ok()))
+            || (origin == s.origin
+                && !bound_native_login(pending)
+                && !(pending.web
+                    && pending.web_isolation.is_some()
+                    && s.web.isolated()
+                    && web::verify_isolation(h, pending.web_isolation.as_deref()).is_ok()))
         {
             return Ok(None);
         }
@@ -62,36 +62,39 @@ impl Interactive {
             r.headers_mut().insert(GUARD, header);
             Some(digest(raw.as_bytes()))
         };
-        let tunnel = bound_native_login(s.tunnel, pending);
         let envelope = json!({"operation":operation,"proof":proof,"issued":issued,"expires":exp.min(issued+3600),"origin":origin,"web":pending.web,"client":pending.client,
-            "transport":if tunnel{"tunnel"}else{"direct"},"mode":pending.method,"revision":pending.policy_revision});
+            "mode":pending.method,"revision":pending.policy_revision});
         Ok(Some(Self {
             guard,
             envelope,
-            window: Arc::new(tls_channel::Window::new()),
+            window: Arc::new(interaction::Window::new()),
         }))
     }
     pub(super) fn authenticated(&self, h: &HeaderMap) -> bool {
         self.guard.as_ref().is_none_or(|g| {
-            h.get(GUARD)
-                .is_some_and(|v| ct_eq_str(&digest(v.as_bytes()), g))
+            h.get_all(GUARD).iter().count() == 1
+                && h.get(GUARD)
+                    .is_some_and(|v| ct_eq_str(&digest(v.as_bytes()), g))
         })
     }
 }
 
-pub(super) async fn tunnel(
+pub(super) async fn interact(
     State(s): State<Shared>,
-    mut request: axum::extract::Request,
+    request: axum::extract::Request,
 ) -> Res<Response> {
     s.require_native(NativeService::Identity)?;
     let denied = || Fault(403, "PRIVACY_LOGIN_REQUIRED");
-    if !matches!(s.product, "traveler" | "studio" | "admin")
-        || !channel_server::requested(&request)
-    {
+    if !matches!(s.product, "traveler" | "studio" | "admin") || request.uri().query().is_some() {
         return Err(denied());
     }
     let h = request.headers();
     s.source(h)?;
+    native_request(h)?;
+    identity::interaction_headers(h)?;
+    if h.get_all(PROMPT).iter().count() != 1 {
+        return Err(denied());
+    }
     let prompt: Uuid = h
         .get(PROMPT)
         .and_then(|v| v.to_str().ok())
@@ -111,58 +114,50 @@ pub(super) async fn tunnel(
             .ok_or_else(denied)?;
         if !info.authenticated(h)
             || info.envelope["mode"] != "internal"
-            || info.envelope["transport"] != "tunnel"
+            || info.envelope["web"] != false
+            || info.envelope["expires"]
+                .as_u64()
+                .is_none_or(|expires| expires <= now())
         {
             return Err(denied());
         }
         info
     };
-    let (modes, rev) = active_methods(&s).await?;
-    if !modes.iter().any(|m| m == "internal") || info.envelope["revision"] != rev {
-        return Err(denied());
+    if !s.interaction_rate.allow_owner(&id) {
+        return Err(Fault(429, "PRIVACY_LIMIT"));
     }
-    let base = &s.identity;
-    let outgoing = s.http.get(format!("{base}/private/privacy-tunnel"))
-    .header("x-identity-key", &s.identity_key)
-    .header(
-        "x-hotel-operation",
-        info.envelope["operation"].as_str().ok_or_else(denied)?,
-    )
-    .header(PROMPT, prompt.to_string());
     let lease = info
         .window
-        .acquire(Duration::from_secs(180))
+        .acquire(Duration::from_secs(30))
         .ok_or(Fault(429, "PRIVACY_LIMIT"))?;
-    let reply = outgoing
-        .version(axum::http::Version::HTTP_11)
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, tls_channel::PROTOCOL)
-        .send()
+    lease
+        .run(async {
+            let (modes, rev) = active_methods(&s).await?;
+            if !modes.iter().any(|m| m == "internal") || info.envelope["revision"] != rev {
+                return Err(denied());
+            }
+            let body = identity::read_interaction(request.into_body()).await?;
+            identity::approval_request(
+                info.envelope["origin"].as_str().ok_or_else(denied)?,
+                body.clone(),
+                prompt,
+            )?;
+            let mut key = HeaderValue::from_str(&s.identity_key).map_err(|_| denied())?;
+            let mut op =
+                HeaderValue::from_str(info.envelope["operation"].as_str().ok_or_else(denied)?)
+                    .map_err(|_| denied())?;
+            key.set_sensitive(true);
+            op.set_sensitive(true);
+            let outgoing = s
+                .http
+                .post(format!("{}/private/privacy", s.identity))
+                .header("x-identity-key", key)
+                .header("x-hotel-operation", op)
+                .header(PROMPT, prompt.to_string());
+            identity::post_private(outgoing, body).await
+        })
         .await
-        .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-    if reply.status() == StatusCode::SWITCHING_PROTOCOLS
-        && tls_channel::accepts(reply.headers())
-    {
-        let out = reply
-            .upgrade()
-            .await
-            .map_err(|_| Fault(502, "GATEWAY_UNAVAILABLE"))?;
-        tls_channel::relay(lease, hyper::upgrade::on(&mut request), out);
-        return Ok(channel_server::switching());
-    }
-    if reply.status() == StatusCode::SERVICE_UNAVAILABLE {
-        let body = reply.json::<Value>().await.unwrap_or_default();
-        return match body["error"].as_str() {
-            Some("PRIVACY_HOTEL_ENTRY_UNCONFIGURED") => {
-                Err(Fault(503, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED"))
-            }
-            Some("IDENTITY_TLS_NOT_CONFIGURED") => {
-                Err(Fault(503, "IDENTITY_TLS_NOT_CONFIGURED"))
-            }
-            _ => Err(Fault(503, "GATEWAY_UNAVAILABLE")),
-        };
-    }
-    Err(Fault(502, "GATEWAY_UNAVAILABLE"))
+        .ok_or_else(denied)?
 }
 
 #[cfg(test)]
@@ -177,7 +172,7 @@ mod tests {
             web_profile: None,
             legal: Value::Null,
             enrollment: false,
-            tunnel: Some(tls_channel::Window::new()),
+            native: Some(NativeInteraction::new(&secret())),
             browser: None,
             web: false,
             client: "native".into(),
@@ -189,17 +184,15 @@ mod tests {
             method: "internal".into(),
             policy_revision: 0,
         };
-        assert!(bound_native_login(true, &p));
-        assert!(!bound_native_login(false, &p));
+        assert!(bound_native_login(&p));
         p.web = true;
-        assert!(!bound_native_login(true, &p));
+        assert!(!bound_native_login(&p));
         p.web = false;
         p.method = "external".into();
-        assert!(!bound_native_login(true, &p));
+        assert!(!bound_native_login(&p));
         p.method = "internal".into();
-        p.tunnel = None;
-        assert!(!bound_native_login(true, &p));
-        assert!(!bound_native_login(false, &p));
+        p.native = None;
+        assert!(!bound_native_login(&p));
     }
 
     #[test]
@@ -208,7 +201,7 @@ mod tests {
         let guarded = Interactive {
             envelope: Value::Null,
             guard: Some(digest(token.as_bytes())),
-            window: Arc::new(tls_channel::Window::new()),
+            window: Arc::new(interaction::Window::new()),
         };
         let mut h = HeaderMap::new();
         assert!(!guarded.authenticated(&h));
@@ -216,11 +209,13 @@ mod tests {
         assert!(!guarded.authenticated(&h));
         h.insert(GUARD, HeaderValue::from_static(token));
         assert!(guarded.authenticated(&h));
+        h.append(GUARD, HeaderValue::from_static(token));
+        assert!(!guarded.authenticated(&h));
 
         let web = Interactive {
             envelope: Value::Null,
             guard: None,
-            window: Arc::new(tls_channel::Window::new()),
+            window: Arc::new(interaction::Window::new()),
         };
         assert!(web.authenticated(&HeaderMap::new()));
     }

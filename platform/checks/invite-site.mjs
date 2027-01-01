@@ -568,6 +568,7 @@ export async function inviteSite({
           status(403);
           return { error: "WRONG_ROLE" };
         }
+        if (op === "endCloudLogin") return { closed: true };
         const result = operations?.reply(message, pool);
         if (result !== undefined) return result;
         const marker = `回环业务-${pool}`;
@@ -596,7 +597,7 @@ export async function inviteSite({
             developer: product === "studio",
             revision: 1,
             favorites: [],
-            version: "0.3.2",
+            version: "0.3.3",
             channel: "preview",
             legalSequence: 1,
             platform: "web",
@@ -711,6 +712,7 @@ export async function inviteSite({
         ]),
       }),
       WEB_CHANNEL_CA: ca,
+      WEB_CHANNEL_PUBLIC: "1",
       WEB_CONNECTION_POLICY: JSON.stringify({
         entry: origin,
         proxies: Object.values(proxies),
@@ -779,11 +781,11 @@ export function verifyAccountFlow(s, reconnected = false, start = "first") {
     assert.equal(event.gesture, "?1");
     assert.equal(event.status, 303);
   }
-  // A parked login loses its interactive cloud grant. The traveler also
-  // retires its device when signing out after returning to that account.
+  // Cancellation retires the pending visit. Parking, reconfiguring and
+  // signing out must also use the login's own route, including on return.
   assert.deepEqual(
     s.events.filter((e) => e.op === "endCloudLogin").map((e) => e.pool),
-    [...(s.product === "traveler" ? full : [start, other]), ...(reconnected ? [start] : [])],
+    [start, ...(s.product === "traveler" ? full : [start, other]), ...(reconnected ? [start] : [])],
   );
   const command = s.product === "studio" ? "projects" : "catalog";
   assert.deepEqual(

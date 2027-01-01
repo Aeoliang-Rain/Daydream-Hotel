@@ -205,9 +205,12 @@ pub async fn start() {
             get(|| async { Json(json!({"version":VERSION,"build":BUILD,"channel":CHANNEL})) }),
         )
         .route("/ready", get(ready))
-        .route("/legal/{digest}",get(legal::public))
+        .route("/legal/{digest}", get(legal::public))
         .route("/v2", post(api))
-        .route("/private/forge-ui", get(community_proxy))
+        .route(
+            "/private/forge-ui",
+            get(community_proxy).post(community_proxy),
+        )
         .route("/private/git", post(git_proxy))
         .route("/private/cloud-approval", post(privacy_approval))
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
@@ -273,13 +276,32 @@ async fn verification_completion_rechecks_the_queue_and_hints_yield_to_older_wor
 async fn tick(s: &Hotel) -> Res<()> {
     let mut db = s.db().await?;
     let t = db.transaction().await?;
-    t.execute("DELETE FROM push_notice WHERE expires<=now() OR epoch<>(SELECT epoch FROM hotel_instance)",&[]).await?;
-    t.execute("DELETE FROM push_binding WHERE expires<=now()",&[]).await?;
-    t.execute("DELETE FROM push_consent WHERE expires<=now()",&[]).await?;
-    t.execute("DELETE FROM push_meter WHERE greatest(stamp,delivery)<=now()-interval '1 hour'",&[]).await?;
+    t.execute(
+        "DELETE FROM push_notice WHERE expires<=now() OR epoch<>(SELECT epoch FROM hotel_instance)",
+        &[],
+    )
+    .await?;
+    t.execute("DELETE FROM push_binding WHERE expires<=now()", &[])
+        .await?;
+    t.execute("DELETE FROM push_consent WHERE expires<=now()", &[])
+        .await?;
+    t.execute(
+        "DELETE FROM push_meter WHERE greatest(stamp,delivery)<=now()-interval '1 hour'",
+        &[],
+    )
+    .await?;
     t.execute("DELETE FROM net_lease WHERE expires<=clock_timestamp() OR generation<>(SELECT epoch FROM hotel_instance)", &[]).await?;
-    t.execute("DELETE FROM studio_task WHERE expires<=clock_timestamp()", &[]).await?;
-    t.execute("DELETE FROM cloud_manage_prompt WHERE expires<=clock_timestamp()", &[]).await?;
+    t.execute(
+        "DELETE FROM studio_task WHERE expires<=clock_timestamp()",
+        &[],
+    )
+    .await?;
+    t.execute(
+        "DELETE FROM cloud_manage_prompt WHERE expires<=clock_timestamp()",
+        &[],
+    )
+    .await?;
+    privacy::prune_expired(&t).await?;
     t.execute(
         "UPDATE attachment a SET cancelled=true
          WHERE a.committed IS NULL AND NOT a.cancelled AND a.expires<=now()
@@ -338,16 +360,62 @@ async fn community_proxy(
     State(s): State<Arc<Hotel>>,
     request: axum::extract::Request,
 ) -> Res<Response> {
-    const DENY:Fault=Fault(403,"COMMUNITY_DENIED");
-    let key=&s.keys[1];
-    if key.is_empty(){return Err(DENY)}
-    let h=request.headers();
-    check(h,"x-hotel-key",key)?;
-    let header=h.get("x-hotel-community").filter(|v|v.len()<=4096).ok_or(DENY)?;
-    let (instance,subject,expires):(Uuid,String,u64)=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header.as_bytes()).map_err(|_|DENY)?).map_err(|_|DENY)?;
-    if instance!=s.instance || expires<=now() {return Err(DENY)}
-    let gate=forge::active(&s.forge)?.community.clone().ok_or(DENY)?;
-    forge::web::open(gate,s.pool.clone(),subject,request).await
+    const DENY: Fault = Fault(403, "COMMUNITY_DENIED");
+    let key = &s.keys[1];
+    if key.is_empty() {
+        return Err(DENY);
+    }
+    let h = request.headers();
+    check(h, "x-hotel-key", key)?;
+    if h.get_all("x-hotel-key").iter().count() != 1 {
+        return Err(DENY);
+    }
+    let ticket = forge::web::Ticket::parse(h, s.instance)?;
+    let gate = forge::active(&s.forge)?.community.clone().ok_or(DENY)?;
+    forge::web::open(gate, s.pool.clone(), ticket, request).await
+}
+// Reuse the business authorization gate on every operation and during long
+// transfers. No Forgejo session or Studio window can substitute for membership.
+pub(crate) async fn community_authorized(
+    pool: &Pool,
+    ticket: &forge::web::Ticket,
+    record: bool,
+) -> Res<Uuid> {
+    const DENY: Fault = Fault(403, "COMMUNITY_DENIED");
+    let mut db = pool.get().await.map_err(|_| DENY)?;
+    let t = db.transaction().await?;
+    let uid: Uuid = t
+        .query_opt(
+            "SELECT id FROM traveler WHERE subject=$1 AND enabled AND creator",
+            &[&ticket.subject],
+        )
+        .await?
+        .ok_or(DENY)?
+        .get(0);
+    let auth = json!({"legalSequence":ticket.legal, "pushSession":ticket.login});
+    legal::gate(&t, uid, false, &auth, "forgeCommunity").await?;
+    if let Some((operation, binding, revision)) = &ticket.cloud {
+        t.query_opt(
+            "SELECT 1 FROM cloud_login AS c JOIN hotel_instance AS i ON i.id=$1
+             WHERE c.operation=$2 AND c.actor=$3 AND c.bound=$4 AND NOT c.ended
+             AND c.expires>clock_timestamp() AND i.login_revision=$5",
+            &[&ticket.instance, operation, &uid, binding, revision],
+        )
+        .await?
+        .ok_or(DENY)?;
+    }
+    if ticket.expires <= now() {
+        return Err(DENY);
+    }
+    if record {
+        t.execute(
+            "INSERT INTO event_log(actor,action,detail) VALUES($1,'forgeCommunity','{}'::jsonb)",
+            &[&uid],
+        )
+        .await?;
+    }
+    t.commit().await?;
+    Ok(uid)
 }
 struct GitCreatorSlot(String);
 static GIT_CREATOR_SLOTS: std::sync::OnceLock<Mutex<HashMap<String, usize>>> =
@@ -602,6 +670,31 @@ async fn api(
     let read_only = is_read_only_command(cmd, &v);
     let mut db = s.db().await?;
     let t = db.transaction().await?;
+    if cmd == "endCloudLogin" {
+        // Only the authenticated product can retire its own login. Never
+        // enroll an account or require a current role or agreement to sign out.
+        if headers.get_all("x-hotel-key").iter().count() != 1 {
+            return Err(Fault(403, "DENIED"));
+        }
+        let uid: Uuid = t
+            .query_opt(
+                "SELECT id FROM traveler WHERE subject=$1 FOR NO KEY UPDATE",
+                &[&subject],
+            )
+            .await?
+            .ok_or(Fault(403, "NOT_MEMBER"))?
+            .get(0);
+        let changed = privacy::end(&t, (s.instance, uid, product), &v, s.sync_key.as_ref()).await?;
+        // Closing a visit disables it, including its empty choice list. Merely
+        // erasing preselected capabilities would leave a valid visit proof.
+        s.visits.cloud(&v, uid, product, true);
+        t.commit().await?;
+        if changed {
+            delivery::committed(cmd, data, uid);
+            push::wake_user(uid);
+        }
+        return Ok(Json(json!({"closed":true})).into_response());
+    }
     let actor = enrollment::actor(&t, s.enrollment.as_ref(), subject, &v, !read_only).await?;
     let uid: Uuid = actor.get(0);
     let admin: bool = actor.get(2);
@@ -677,16 +770,6 @@ async fn api(
     let result=match cmd{
  "backgroundSettings" if product=="traveler"=>crate::background::manage(&t,uid,data).await?,
  "memberSettings" if product=="traveler"=>crate::members::settings(&t,uid,data).await?,
- "endCloudLogin" if matches!(product, "traveler" | "studio" | "admin") =>{
- if let Some(operation) = v["visit"].as_str() {
-     s.visits.revoke_all(operation, uid, product);
- }
- if product=="traveler" && let Ok(login)=id(&v,"pushSession"){
-     t.execute("DELETE FROM net_lease WHERE actor=$1 AND actor_login=$2",&[&uid,&login]).await?;
- t.execute("DELETE FROM program_run_grant WHERE traveler_id=$1 AND login=$2",&[&uid,&login]).await?;
- t.execute("DELETE FROM push_consent WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;
- t.execute("DELETE FROM background_execution WHERE actor=$1 AND login=$2",&[&uid,&login]).await?;}
- privacy::end(&t,uid,&v,s.sync_key.as_ref()).await?},
  "deviceNotices" if product=="traveler" => devices::notices(&t,uid,data).await?,
  "devices"|"beginDevice"|"confirmDevice" if product=="traveler" => {
     let reply=devices::member(&t,s.instance,uid,cmd,data,&v).await?;
@@ -707,7 +790,7 @@ async fn api(
     devices::operator(&t,s.instance,uid,cmd,data,&v).await?,
  "sdkPolicy"|"setSdkPolicy"|"trustReader"|"setQuota"|"setMembership"|"decideAccess"|"requestAccess"=>control::manage(&t,uid,operator,studio,cmd,data).await?,
  "privacyPreferences"|"forgetPrivacy" if product=="traveler"=>privacy::preferences(&t,uid,cmd,data,s.sync_key.as_ref()).await?,
- "checkPrivacyPrompt" if product=="traveler"=>privacy::check_prompt(&t,uid,data).await?,
+ "checkPrivacyPrompt" if product=="traveler"=>privacy::check_prompt(&t,uid,&v).await?,
  "openCloudManage" if product=="traveler" && matches!(data["kind"].as_str(),Some("payment"|"outboundSend")) => {
     let (kind, payload) = if data["kind"] == "payment" {
         ("payment", &data["charge"])
@@ -723,7 +806,7 @@ async fn api(
     proposal["data"] = payload.clone();
     run_with_sync(&s,&t,uid,"allowFunction",&proposal,&mut sync_plan,&mut call_plan,&mut file_stage,&mut pending_fetch,&mut wake_users).await?
  },
- "openCloudManage" if matches!(product, "traveler" | "studio" | "admin") => privacy::open_manage(&t, s.instance, uid, product, &v, &s.visits).await?,
+ "openCloudManage" if matches!(product, "traveler" | "studio" | "admin") => privacy::open_manage(&t, s.instance, uid, product, &v).await?,
  "checkManagePrompt" if matches!(product, "traveler" | "studio" | "admin") => privacy::check_manage(&t, uid, &v).await?,
  "pushChannel" if operator=>s.push.configure_channel(&t,data).await?,
  "pushDevice" if product=="traveler"||(operator&&data["op"]=="list")=>s.push.binding(&t,uid,&v).await?,

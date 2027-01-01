@@ -15,7 +15,7 @@ impl Journal for Blank {
 }
 fn identity() -> Value {
     json!({"dream":key(),"epoch":3,"digest":"current","version":"0.1.0","sdk":5,
-        "manifestVersion":1,"protocolVersion":5,"hostSdkVersion":"0.6.0"})
+        "manifestVersion":1,"protocolVersion":5,"hostSdkVersion":"0.7.0"})
 }
 async fn open(runs: &Sessions, mut ctx: Value, program: Value, frontend: &str) -> Result<Value> {
     let mut response = json!({"result":program,"epoch":ctx["epoch"]});

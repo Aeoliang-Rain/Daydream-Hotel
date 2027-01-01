@@ -437,7 +437,7 @@ async function seed(db, store, builder, rpc, registry) {
     [actor, objectId, hash(uuid()), sum, pkg.layers.bridge.sha256],
   );
   await db.query(
-    "INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision) VALUES($1,$2,$3,$4,'external','direct','{}',1,1)",
+    "INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,web,display,revision,login_revision) VALUES($1,$2,$3,$4,'external',false,'{}',1,1)",
     [run, uuid(), objectId, hash(uuid())],
   );
   await db.query(

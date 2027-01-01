@@ -2,8 +2,10 @@
 # Keep private keys out of the image and all backend volumes.
 services:
   init:
-    environment:
+    environment: &certificates
       DDH_EDGE_CERT: mounted
+  startup:
+    environment: *certificates
   edge:
     volumes:
       - type: bind

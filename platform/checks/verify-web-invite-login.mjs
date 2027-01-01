@@ -230,6 +230,10 @@ async function login(page, s, pool, allow) {
     await page.getByLabel("酒店服务入口").waitFor();
     assert.equal(await button(page, connectLabel(s)).count(), 0);
     assert.equal(s.events.slice(start).filter((a) => a.op === "me").length, 1);
+    assert.deepEqual(
+      s.events.slice(start).filter((a) => a.op === "endCloudLogin").map((a) => a.pool),
+      [pool],
+    );
     assert(!s.events.slice(start).some((a) => ["catalog", "projects"].includes(a.op)));
   }
 }

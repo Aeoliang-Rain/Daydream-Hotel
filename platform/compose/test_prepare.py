@@ -1,6 +1,7 @@
 """Offline checks for the context passed to BuildKit."""
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,8 +20,10 @@ class TestPreparation(unittest.TestCase):
         self.source.mkdir()
         self.context = base / "context"
         self.context.mkdir()
-        self.names = ["daydream-linux-x64-development-0.3.2-candidate.tar.gz"]
-        self.names += [p + "-web-0.3.2-preview-candidate.tar.gz" for p in prepare.PRODUCTS]
+        self.version = json.loads((prepare.PLATFORM / "release.json").read_bytes())["softwareVersion"]
+        self.names = [f"daydream-linux-x64-development-{self.version}-candidate.tar.gz",
+                      f"daydream-deploy-linux-{self.version}-candidate.tar.gz"]
+        self.names += [f"{p}-web-{self.version}-preview-candidate.tar.gz" for p in prepare.PRODUCTS]
         self.rows = []
         for name in self.names:
             content = name.encode()
@@ -36,7 +39,7 @@ class TestPreparation(unittest.TestCase):
     def test_no_other_downloads_or_secrets(self):
         (self.source / ".env").write_text("not a build input")
         (self.source / "server.key").write_text("unrelated file")
-        self.assertEqual(self.build(), "0.3.2-preview")
+        self.assertEqual(self.build(), self.version + "-preview")
         self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
                          {"SHA256SUMS", *self.names})
         self.assertEqual({p.name for p in self.context.iterdir()},
@@ -62,6 +65,16 @@ class TestPreparation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "untrusted"):
             self.build()
 
+    def test_native_image_requires_matching_tools(self):
+        (self.source / self.names[1]).write_bytes(b"altered deployment tools")
+        with self.assertRaisesRegex(ValueError, "untrusted"):
+            self.build(products=())
+
+    def test_missing_tools(self):
+        (self.source / self.names[1]).unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.build(products=())
+
     def test_preview_requires_explicit_opt_in(self):
         with self.assertRaisesRegex(ValueError, "missing"):
             self.build(candidate=False)
@@ -74,12 +87,12 @@ class TestPreparation(unittest.TestCase):
     def test_native_artifact_does_not_require_web(self):
         self.build(products=())
         self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
-                         {"SHA256SUMS", self.names[0]})
+                         {"SHA256SUMS", *self.names[:2]})
 
     def test_only_the_requested_website_is_packaged(self):
         self.build(products=["admin"])
         self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
-                         {"SHA256SUMS", self.names[0], self.names[-1]})
+                         {"SHA256SUMS", *self.names[:2], self.names[-1]})
 
     def test_duplicate_web_opt_in(self):
         with self.assertRaisesRegex(ValueError, "duplicated"):

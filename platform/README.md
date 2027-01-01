@@ -10,7 +10,7 @@
 | 运行酒店 | [Docker Compose](compose/README.md) · [Linux 原生部署](transfer/deploy/README.md) · [身份网关](identity.md) · [构建与签名](builder.md) |
 | 检查候选 | [验证入口](#验证入口) · [验收指南](acceptance.md) · [持续集成](ci.md) · [版本规则](versions.md) · [发布流程](../docs/releases.md) |
 
-本页也随 Linux 后端包分发。离线阅读时先查看 `BUILD` 中的提交、通道、版本和候选状态。包内附 `release.json`、`versions.md`、`identity.md`、`native-tunnel.conf`、`forgejo.md`、`storage.md`、`functions.md`、`records.md`、`transfer.md`、`studio-data.md`、`recovery.md` 和身份及仓库服务的表结构清单。Linux 部署工具包另附 `README.md` 和 `builder.md`。包内文档可离线互查。仅在源码中提供的资料会标注对应提交的链接或仓库内路径。下文带 `platform/` 的命令从仓库根目录执行。
+本页也随 Linux 后端包分发。离线阅读时先查看 `BUILD` 中的提交、通道、版本和候选状态。包内附 `release.json`、`versions.md`、`identity.md`、`edge.conf`、`forgejo.md`、`storage.md`、`functions.md`、`records.md`、`transfer.md`、`studio-data.md`、`recovery.md` 和身份及仓库服务的表结构清单。Linux 部署工具包另附 `README.md` 和 `builder.md`。包内文档可离线互查。仅在源码中提供的资料会标注对应提交的链接或仓库内路径。下文带 `platform/` 的命令从仓库根目录执行。
 
 ## 运行职责
 
@@ -34,11 +34,11 @@
 
 ## 部署与回退
 
-默认使用[仓库根目录的 Docker Compose](compose/README.md)。先在受控环境核实 CI 构建的后端和选定网站包，默认只发布一个回环 HTTPS 入口，原生使用外置登录，网站关闭。按需设置单域名分流、内置认证与每个产品的网站。请另查[证书与网关配置](compose/README.md#证书)，保持酒店、数据库、身份提供方、代码服务与签名服务的内部端口私有。
+默认使用[仓库根目录的 Docker Compose](compose/README.md)。先在受控环境核实 CI 构建的后端和选定网站包，默认只发布一个回环 HTTPS 入口，原生使用外置登录，网站关闭。按需设置单域名分流、内置认证与每个产品的网站。请另查[证书与网关配置](compose/README.md#https-与公开来源)，保持酒店、数据库、身份提供方、代码服务与签名服务的内部端口私有。
 
 Linux 原生部署按[部署工具指南](transfer/deploy/README.md)操作。业务服务器只部署最终产物和运行配置。
 
-1. **选取同批文件。** Linux x86_64 使用 Python 3.11 以上和 PostgreSQL 17。按 `development` 或 `stable` 选择 Linux 后端，配同一提交的部署工具。开发后端配 `0.3.2-preview` 网站，稳定通道配 `0.3.2` 网站。
+1. **选取同批文件。** Linux x86_64 使用 Python 3.11 以上和 PostgreSQL 17。按 `development` 或 `stable` 选择 Linux 后端，配同一提交的部署工具。开发后端配 `0.3.3-preview` 网站，稳定通道配 `0.3.3` 网站。
 2. **先核验再启用。** 独立核实 `SHA256SUMS` 的摘要，使用 `release.py` 的 `stage`、`verify`、`activate` 和 `run`。候选包暂存和切换时显式传入 `--candidate`。`stage` 只展开和核验。
 3. **按进程配置。** 先准备数据库、身份提供方和存储，再配置酒店、身份网关、所需产品以及[签名服务](builder.md)。检查 `/health` 的通道与修订、`/ready` 的酒店编号、登录回调和实际业务请求。
 4. **先验证恢复。** 计划切换前先停写，保留同一时点的数据库、文件卷、运行产物和独立恢复材料。直接切换限同软件版本与同发布状态。`rollback` 只切换程序指针。新站收到写入或权限发生变化时，保持隔离，核对最新状态后再决定切回。只允许一处可写。
@@ -59,13 +59,13 @@ Windows x64 有三款产品。每个产品和通道分别提供 NSIS 的 EXE 与
 
 Windows 应用需要 Edge，启动后本机 Rust 服务监听随机回环端口。Android 随包运行本地服务。账号资料按产品和通道隔离，分别借助 Windows DPAPI 或 Android Keystore 保护。首次启动默认选择最早保留的账号，可在账号管理器调整。桌面后端已运行时，再次启动打开账号管理器。关闭最后一个窗口可选择留在托盘或完全退出。
 
-常规部署先填写服务入口 URL。高级连接按账号分别设置代理、请求头和路由 Cookie。可用[连接邀请](connection-invites.md)预填，核对后再连接。原生内置方式通过 `NATIVE_IDENTITY_TRANSPORT=tunnel` 和独立身份 TLS 处理登录与云端授权。Android 使用独立认证进程与 WebView 配置，需支持代理覆盖。系统浏览器不能自动沿用应用内路由。内置或外置方式失败时，不得擅自改用另一种方式。详见[内置登录和单域名配置](identity.md)。
+常规部署先填写服务入口 URL。高级连接按账号分别设置代理、请求头和路由 Cookie。可用[连接邀请](connection-invites.md)预填，核对后再连接。默认外置登录。启用原生内置方式后，由酒店本地后端在受控窗口处理认证与云端授权，沿用同一账号到已确认产品入口的 HTTPS 连接设置。系统浏览器不能自动沿用应用内路由。内置或外置方式失败时，不得擅自改用另一种方式。详见[认证边界与高级部署](identity.md)。
 
 ## 网站与账号
 
 网站按产品显式启用。Linux 原生服务需 `ENABLE_WEB=1`、配套 `WEB_ROOT`、`PUBLIC_ORIGIN` 和准确回调。`WEB_RUNTIME` 选择 `browser` 或 `compatibility`，`WEB_SITE` 选择 `hotel` 或 `universal`。兼容性 Web 调整的是站点到酒店的账号连接。真正的 Web 由浏览器本地后端管理账号与运行状态，受浏览器限制的选路经受控通道处理。两者均受站点准入限制。
 
-常规模式隔离业务与认证来源。共用单个公开 HTTPS 域名时另按[单域名隔离容器](web-container/README.md#单域名隔离容器)核对受信扩展、产品路径和 Cookie 隔离。仅更换路径不足以保证隔离。上线前用同一账号的实际连接完成探测、内置登录、云端授权、回调、本地确认和业务访问，再切号复验。
+常规模式隔离业务与认证来源。共用单个公开 HTTPS 域名时另按[单域名隔离容器](web-container/README.md#高级配置--单域名隔离容器)核对受信扩展、产品路径和 Cookie 隔离。仅更换路径不足以保证隔离。上线前用同一账号的实际连接完成探测、内置登录、云端授权、回调、本地确认和业务访问，再切号复验。
 
 同一浏览器会话组一次只使用一个活动账号。切号、恢复标签页或重新获得焦点后先读取 `me`。后续请求用会话 Cookie 和 `X-Daydream-Context` 核对当前账号。添加、切换、移除或退出账号后重新读取。切换前先保留草稿。过期页面应收到 `ACCOUNT_CHANGED` 或 `SIGNED_OUT`，不得把原写入转给新账号。记住账号和保持登录分别确认。站点进程重启可能丢失其内存会话，设备本地保存的资料另按保留策略管理。参见[Web 站点与独立确认](web-container/README.md)。
 
@@ -87,7 +87,7 @@ cargo build --locked --manifest-path platform/Cargo.toml --bins
 调试程序输出到 `platform/target/debug/`。自定义 `CARGO_TARGET_DIR` 时同步调整后面的路径。只修改界面时先安装依赖并编译 SDK，再运行 `pnpm dev`。登录需要所选产品服务，设备功能需要上面的设备模块。生成旅者静态资源可运行下列命令，切换 `VITE_PRODUCT` 可分别生成造梦空间和后台。
 
 ```sh
-VITE_PRODUCT=traveler VITE_BUILD_VERSION=0.3.2 pnpm build
+VITE_PRODUCT=traveler VITE_BUILD_VERSION=0.3.3 pnpm build
 ```
 
 根目录 `pnpm build` 编译 SDK、检查类型并构建指定产品的 Web 界面。完整候选由 [ci.sh](ci.sh) 和 [native.sh](native.sh) 在受控构建环境生成，包含额外的产品、通道、设备、依赖、许可与摘要检查。
@@ -108,10 +108,10 @@ node platform/verify.mjs platform/target/debug --preview traveler
 
 ## 创建与构建梦境
 
-在独立目录安装打包的公开 SDK。以下命令创建 `MyDream`。也可以单独解压 `daydream-templates-0.1.0.zip`，跳过 `init`，将项目目录改为 `manual`、`notes` 或 `points`。模板与 SDK 各自有[版本记录](templates/release.json)。
+在独立目录安装打包的公开 SDK。以下命令创建 `MyDream`。也可以单独解压 `daydream-templates-0.1.1.zip`，跳过 `init`，将项目目录改为 `manual`、`notes` 或 `points`。模板与 SDK 各自有[版本记录](templates/release.json)。
 
 ```sh
-npm install --ignore-scripts ./daydream-sdk-0.6.0.tgz
+npm install --ignore-scripts ./daydream-sdk-0.7.0.tgz
 npx --no-install daydream init MyDream
 npx --no-install daydream check MyDream
 npx --no-install daydream build MyDream
@@ -134,7 +134,7 @@ Rust 层可提交预编译 WASM。若酒店开放源码构建，在独立项目�
 
 ### 模板、源码和测试样本
 
-[基础模板](templates/README.md)单独打包。`manual` 提供无需权限的计数器，`notes` 通过本地 WASM 操作列表，`points` 通过签名规则请求云函数。`daydream-guest-0.6.0.zip` 包含公开 Rust SDK 及 `docs/compute.md`、`docs/capture.md`。教学项目在独立示例仓库维护，正式应用各自建仓。
+[基础模板](templates/README.md)单独打包。`manual` 提供无需权限的计数器，`notes` 通过本地 WASM 操作列表，`points` 通过签名规则请求云函数。`daydream-guest-0.7.0.zip` 包含公开 Rust SDK 及 `docs/compute.md`、`docs/capture.md`。教学项目在独立示例仓库维护，正式应用各自建仓。
 
 用模板包重编译本地模块时，在解压目录使用 Rust 1.100.1。若已自定义 Cargo 输出目录，请调整复制路径。
 

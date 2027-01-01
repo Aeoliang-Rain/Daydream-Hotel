@@ -475,7 +475,7 @@ pub(super) async fn gate(
     // A processing restriction leaves only privacy controls and rights tickets.
     if !matches!(
         cmd,
-        "legalRead" | "legalWithdraw" | "endCloudLogin" | "legalRights"
+        "legalRead" | "legalWithdraw" | "legalRights"
     ) {
         let rstmt = t
             .prepare_cached("SELECT 1 FROM legal_restriction WHERE account=$1")
@@ -493,7 +493,7 @@ pub(super) async fn gate(
     // acceptance sequence outside application data. Neither comes from a dream.
     if (envelope["pushSession"].is_string() || envelope.get("legalSequence").is_some())
         && !(cmd == "me" && envelope["interactive"] == true)
-        && !matches!(cmd, "legalRead" | "endCloudLogin")
+        && cmd != "legalRead"
         && envelope["legalSequence"].as_i64() != Some(sequence(t, uid).await?)
     {
         return Err(Fault(401, "LEGAL_LOGIN_REQUIRED"));
@@ -501,7 +501,7 @@ pub(super) async fn gate(
     if setup
         && !matches!(
             cmd,
-            "legalRead" | "legalWithdraw" | "endCloudLogin" | "legalRights"
+            "legalRead" | "legalWithdraw" | "legalRights"
         )
     {
         return Err(STALE);
@@ -523,7 +523,7 @@ pub(super) async fn gate(
     }
     if matches!(
         cmd,
-        "legalRead" | "legalWithdraw" | "endCloudLogin" | "legalRights"
+        "legalRead" | "legalWithdraw" | "legalRights"
     ) {
         return Ok(false);
     }

@@ -7,6 +7,11 @@ use jni::{
 #[cfg(target_os = "android")]
 use std::sync::OnceLock;
 
+#[path = "android_view.rs"]
+mod android_view;
+#[cfg(target_os = "android")]
+pub(super) use android_view::open;
+
 /// Monotonic generation guard shared by Android `HotelActivity.start` and `stop`.
 /// Prevents a stale `onDestroy` `stop(old_gen)` or a slow `start(old_gen)` from
 /// clobbering a newer Activity instance's runtime or notice receipt (`SEC-P2-4`).
@@ -95,6 +100,7 @@ fn stop_active(
     rt: &tokio::runtime::Runtime,
     (handle, state): (tokio::task::AbortHandle, super::Shared),
 ) {
+    android_view::retire_stale();
     let _ = rt.block_on(async {
         let revoke_target = {
             let mut guard = state.connection.lock().await;
@@ -111,7 +117,14 @@ fn stop_active(
                         staged.session,
                     ))
                 } else {
-                    None
+                    c.pending.take().map(|pending| {
+                        (
+                            c.http.clone(),
+                            c.entry.clone(),
+                            c.routing.clone(),
+                            pending.credential,
+                        )
+                    })
                 }
             } else {
                 None
@@ -384,20 +397,19 @@ pub(crate) fn reminder(ack: &str) -> Result<String, ()> {
     }
     result.map_err(|_| ())
 }
-pub(crate) fn login(url: &str, callback: u16, tunnel: bool, attempt: u64) -> Result<(), ()> {
+pub(super) fn launch_window(id: &str, login: bool, attempt: u64) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
     let result: jni::errors::Result<bool> = env.with_local_frame(4, |env| {
-        let address = env.new_string(url)?;
+        let operation = env.new_string(id)?;
         env.call_static_method(
             class,
-            "openLogin",
-            "(Ljava/lang/String;IZJ)Z",
+            "openProtected",
+            "(Ljava/lang/String;ZJ)Z",
             &[
-                JValue::Object(&address),
-                JValue::Int(callback.into()),
-                JValue::Bool(tunnel.into()),
+                JValue::Object(&operation),
+                JValue::Bool(login.into()),
                 JValue::Long(attempt as i64),
             ],
         )?
@@ -408,7 +420,7 @@ pub(crate) fn login(url: &str, callback: u16, tunnel: bool, attempt: u64) -> Res
     }
     result.unwrap_or(false).then_some(()).ok_or(())
 }
-pub(crate) fn privacy(url: &str, tunnel: u16) -> Result<(), ()> {
+pub(crate) fn privacy(url: &str) -> Result<(), ()> {
     let app = APP.get().ok_or(())?;
     let mut env = app.vm.attach_current_thread().map_err(|_| ())?;
     let class: &JClass = app.activity_class.as_obj().into();
@@ -416,12 +428,9 @@ pub(crate) fn privacy(url: &str, tunnel: u16) -> Result<(), ()> {
         let address = env.new_string(url)?;
         env.call_static_method(
             class,
-            "openApproval",
-            "(Ljava/lang/String;I)Z",
-            &[
-                JValue::Object(&address),
-                JValue::Int(tunnel.into()),
-            ],
+            "openExternalApproval",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(&address)],
         )?
         .z()
     });
@@ -589,7 +598,7 @@ fn operate(label: &str, action: i32, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
 
 #[cfg(target_os = "android")]
 pub(super) use jni_bridge::{
-    choose_login, confirm_action, crypt, erase, init, login, manage_local, network_notice, pending, pin, privacy, private, review_connection,
+    choose_login, confirm_action, crypt, erase, init, manage_local, network_notice, pending, pin, privacy, private, review_connection,
     prompt_password, reminder, storage_root,
 };
 

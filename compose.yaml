@@ -40,8 +40,9 @@ services:
     user: "0:0"
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     network_mode: none
-    environment:
+    environment: &settings
       DDH_DOMAIN: ${DDH_DOMAIN:-localhost}
+      DDH_PORT: ${DDH_PORT:-18443}
       DDH_PUBLIC_PORT: ${DDH_PUBLIC_PORT:-${DDH_PORT:-18443}}
       DDH_SITE_MODE: ${DDH_SITE_MODE:-direct}
       DDH_ROUTE_COOKIES: ${DDH_ROUTE_COOKIES-}
@@ -80,6 +81,18 @@ services:
       - pgkeys:/install/pgkeys
       - grants:/install/grants
 
+  # Regenerate the expected public entry configuration in memory on every
+  # up. Refuse stale volumes and overlay changes before opening a listener.
+  startup:
+    <<: *app
+    command: [startup]
+    restart: "no"
+    user: "0:0"
+    cap_add: [DAC_OVERRIDE]
+    network_mode: none
+    environment: *settings
+    volumes: [edge:/install/edge:ro]
+
   # Explicit terminal-only maintenance command. No access to hotel credentials.
   auth-password:
     <<: *app
@@ -91,20 +104,27 @@ services:
     volumes: [auth:/config:ro]
     logging: { driver: none }
 
-  # Only loopback HTTPS is published. Rust and its private dependencies
-  # keep their original loopback checks inside this network namespace.
+  # Only the filtering edge is published on host loopback. Gateway
+  # overlays replace this port collection instead of extending it.
   edge:
     <<: *safe
     image: nginx:stable-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
-    entrypoint: [nginx, -c, /run/edge/nginx.conf, -g, "daemon off;"]
+    depends_on:
+      startup: { condition: service_completed_successfully }
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        nginx -qt -c /run/edge/nginx.conf >/dev/null 2>&1 || { echo 'invalid edge configuration' >&2; exit 1; }
+        exec nginx -c /run/edge/nginx.conf -g 'daemon off;'
     user: "101:101"
     restart: unless-stopped
     volumes: [edge:/run/edge:ro]
     ports:
-      - "127.0.0.1:${DDH_PORT:-18443}:8443"
+      - { host_ip: "127.0.0.1", published: "${DDH_PORT:-18443}", target: 8443, protocol: tcp }
     healthcheck:
       <<: *health
-      test: [CMD, nginx, -t, -c, /run/edge/nginx.conf]
+      test: [CMD-SHELL, "nginx -qt -c /run/edge/nginx.conf >/dev/null 2>&1"]
 
   postgres:
     <<: *safe

@@ -32,7 +32,7 @@ vi.mock("./connection", () => ({
 vi.mock("./hotelStartup", () => ({
   product: "traveler",
   title: "白日梦酒店",
-  version: "0.3.2",
+  version: "0.3.3",
   key: "ddh.traveler.notice",
   notice: "首次使用声明",
   preferences: {},
@@ -74,7 +74,7 @@ const baseAccount: Account = {
   context: "ctx-1",
   revision: 1,
   favorites: [],
-  version: "0.3.2",
+  version: "0.3.3",
   channel: "stable",
 };
 
@@ -696,7 +696,7 @@ describe("Web v2 runtime stability, polling, style sync & concurrency", () => {
     // 2. SettingsView (traveler tab 0 has VisitPanel + ConnectorSettings; tab 3 has PrivacyPanel + LegalRights + AgreementPanel).
     const prepared = {
       app: "traveler",
-      version: "0.3.2",
+      version: "0.3.3",
       text: "声明",
       digest: "a".repeat(64),
       summary: ["摘要"],

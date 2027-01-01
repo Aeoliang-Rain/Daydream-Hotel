@@ -82,7 +82,6 @@ struct Session<'a> {
     client: &'a str,
     mode: &'a str,
     origin: &'a str,
-    transport: &'a str,
     web: bool,
     expires: i64,
     revision: i64,
@@ -118,32 +117,45 @@ async fn session_for_product<'a>(
     product: &str,
     auth: &'a Value,
 ) -> Res<Session<'a>> {
+    let session = signed_session(instance, product, auth)?;
+    if session.expires <= crate::now() as i64 {
+        return Err(SESSION);
+    }
+    let revision:i64=t.query_opt("SELECT login_revision FROM hotel_instance WHERE id=$1 AND $2=ANY(login_modes) FOR SHARE",&[&instance,&session.mode]).await?.ok_or(SESSION)?.get(0);
+    if session.revision != revision {
+        return Err(SESSION);
+    }
+    Ok(session)
+}
+
+// A policy change or an expired session must not prevent revocation. Only
+// session_for_product also checks current policy and authorizes new work.
+fn signed_session<'a>(instance: Uuid, product: &str, auth: &'a Value) -> Res<Session<'a>> {
     let key = crate::visit::configured().ok_or(SESSION)?;
     let v = &auth["privacySession"];
+    let revision = v["revision"].as_i64().ok_or(SESSION)?;
     let op = v["operation"].as_str().ok_or(SESSION)?;
     let proof = v["proof"].as_str().ok_or(SESSION)?;
     let client = v["client"].as_str().ok_or(SESSION)?;
     let web = v["web"].as_bool().ok_or(SESSION)?;
     let origin = v["origin"].as_str().ok_or(SESSION)?;
     let mode = v["mode"].as_str().ok_or(SESSION)?;
-    let transport = v["transport"].as_str().ok_or(SESSION)?;
     let expires = v["expires"].as_i64().ok_or(SESSION)?;
     let issued = v["issued"].as_i64().ok_or(SESSION)?;
     let now = crate::now() as i64;
-    if op.len() != 64
+    // Accept only the fields produced by the verified interactive callback.
+    if v.as_object().is_none_or(|fields| fields.len() != 9)
+        || revision < 0
+        || op.len() != 64
         || client.is_empty()
         || client.len() > 256
         || client.chars().any(char::is_control)
         || !op.bytes().all(|b| b.is_ascii_hexdigit())
         || issued > now + 5
-        || now >= expires
+        || issued < 0
+        || expires <= issued
         || expires > issued + 3600
-        || !matches!(
-            (mode, transport, web),
-            ("external", "direct", _)
-                | ("internal", "direct", true)
-                | ("internal", "tunnel", false)
-        )
+        || !matches!(mode, "external" | "internal")
         || !origin.starts_with("https://")
         || crate::web_url(origin)?.origin().ascii_serialization() != origin
     {
@@ -152,23 +164,24 @@ async fn session_for_product<'a>(
     verify(
         &key,
         "login",
-        &json!([instance, product, op, mode, origin, web, issued, client]),
+        &json!([
+            instance, product, op, mode, origin, web, issued, client, revision
+        ]),
         proof,
     )?;
-    let revision:i64=t.query_opt("SELECT login_revision FROM hotel_instance WHERE id=$1 AND $2=ANY(login_modes) FOR SHARE",&[&instance,&mode]).await?.ok_or(SESSION)?.get(0);
-    if v["revision"] != revision {
-        return Err(SESSION);
-    }
     Ok(Session {
         operation: op,
         client,
         mode,
         origin,
-        transport,
         web,
         expires,
         revision,
     })
+}
+
+pub(crate) fn login_binding(auth: &Value) -> String {
+    fingerprint(&json!([auth["privacySession"], auth["pushSession"]]))
 }
 
 pub(crate) async fn establish(
@@ -183,12 +196,7 @@ pub(crate) async fn establish(
     if crate::now().abs_diff(issued) > 120 {
         return Err(SESSION);
     }
-    let binding = fingerprint(&auth["privacySession"]);
-    t.execute(
-        "DELETE FROM cloud_login WHERE expires<=clock_timestamp()",
-        &[],
-    )
-    .await?;
+    let binding = login_binding(auth);
     t.query_opt("INSERT INTO cloud_login(operation,actor,bound,expires) VALUES($1,$2,$3,to_timestamp($4::bigint::double precision))
          ON CONFLICT DO NOTHING RETURNING operation",&[&current.operation,&uid,&binding,&current.expires]).await?.ok_or(SESSION)?;
     Ok(())
@@ -235,31 +243,119 @@ pub(crate) async fn rotate_all_sync_keys(
     Ok(())
 }
 
+// Scope comes only from the product's private envelope. In particular, an
+// application payload can neither name a different session nor open a visit.
+fn retirement_login(auth: &Value, product: &str) -> Res<Option<Uuid>> {
+    let login = match &auth["pushSession"] {
+        Value::Null => None,
+        _ => Some(
+            id(auth, "pushSession")
+                .ok()
+                .filter(|v| !v.is_nil())
+                .ok_or(SESSION)?,
+        ),
+    };
+    if !(auth["data"].is_null() || auth["data"].as_object().is_some_and(|d| d.is_empty()))
+        || auth["interactive"] == true
+        || auth["confirmedLogin"] == true
+        || !auth["visitReceipt"].is_null()
+        || (!auth["visit"].is_null()
+            && !auth["visit"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+        || (auth["privacySession"].is_null()
+            && (login.is_none() || (product != "traveler" && auth["visit"].is_null())))
+        || (!auth["privacySession"].is_null()
+            && !auth["visit"].is_null()
+            && auth["visit"] != auth["privacySession"]["operation"])
+    {
+        return Err(SESSION);
+    }
+    Ok(login)
+}
+
+// The caller holds the account writer lock also used by confirmed login.
+// A retry may arrive after commit, or even before an interrupted activation.
 pub(crate) async fn end(
     t: &Transaction<'_>,
-    uid: Uuid,
+    scope: (Uuid, Uuid, &str),
     auth: &Value,
     master_key: Option<&[u8; 32]>,
-) -> Res<Value> {
-    if let Some(op) = auth["privacySession"]["operation"].as_str() {
-        let ended = t.execute(
-            "UPDATE cloud_login SET ended=true WHERE actor=$1 AND operation=$2 AND NOT ended",
-            &[&uid, &op],
-        )
-        .await?;
-        if ended == 0 {
-            return Ok(json!({"closed":true}));
+) -> Res<bool> {
+    let (instance, uid, product) = scope;
+    let login = retirement_login(auth, product)?;
+    let mut changed = false;
+    if !auth["privacySession"].is_null() {
+        let session = signed_session(instance, product, auth)?;
+        let op = session.operation;
+        let binding = login_binding(auth);
+        let row = t.query_opt(
+            "SELECT actor=$1 AND bound=$3, ended FROM cloud_login WHERE operation=$2 FOR UPDATE",
+            &[&uid, &op, &binding],
+        ).await?;
+        if let Some(row) = row {
+            if !row.get::<_, bool>(0) {
+                return Err(SESSION);
+            }
+            if !row.get::<_, bool>(1) {
+                t.execute(
+                    "UPDATE cloud_login SET ended=true WHERE operation=$1",
+                    &[&op],
+                )
+                .await?;
+                rotate_all_sync_keys(t, master_key, uid, None).await?;
+                changed = true;
+            }
+            for sql in [
+                "DELETE FROM cloud_run WHERE actor=$1 AND operation=$2",
+                "DELETE FROM connector_consent WHERE actor=$1 AND operation=$2",
+                "DELETE FROM cloud_manage_prompt WHERE actor=$1 AND operation=$2",
+            ] {
+                changed |= t.execute(sql, &[&uid, &op]).await? != 0;
+            }
+        } else if auth["privacySession"]["issued"]
+            .as_u64()
+            .is_some_and(|issued| crate::now().abs_diff(issued) <= 120)
+        {
+            // Reserve an already closed operation until its signed receipt
+            // can no longer be redeemed. No keys rotate for a failed login.
+            t.execute(
+                "INSERT INTO cloud_login(operation,actor,bound,expires,ended)
+                 VALUES($1,$2,$3,to_timestamp($4::bigint::double precision),true)",
+                &[&op, &uid, &binding, &session.expires],
+            )
+            .await?;
         }
-        t.execute(
-            "DELETE FROM cloud_run WHERE actor=$1 AND operation=$2",
-            &[&uid, &op],
-        )
-        .await?;
-        t.execute("DELETE FROM connector_consent WHERE actor=$1 AND operation=$2", &[&uid,&op]).await?;
-        t.execute("DELETE FROM cloud_manage_prompt WHERE actor=$1 AND operation=$2", &[&uid,&op]).await?;
-        rotate_all_sync_keys(t, master_key, uid, None).await?;
     }
-    Ok(json!({"closed":true}))
+    if product == "traveler"
+        && let Some(login) = login
+    {
+        for sql in [
+            "DELETE FROM push_binding WHERE actor=$1 AND visit=$2",
+            "DELETE FROM net_lease WHERE actor=$1 AND actor_login=$2",
+            "DELETE FROM program_run_grant WHERE traveler_id=$1 AND login=$2",
+            "DELETE FROM push_consent WHERE actor=$1 AND login=$2",
+            "DELETE FROM background_execution WHERE actor=$1 AND login=$2",
+        ] {
+            changed |= t.execute(sql, &[&uid, &login]).await? != 0;
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) async fn prune_expired(t: &Transaction<'_>) -> Res<()> {
+    // Expiry checks on every read apply immediately. Retain closed login IDs
+    // beyond the activation window, independently of traffic and restarts.
+    for sql in [
+        "DELETE FROM cloud_run WHERE expires<=now()",
+        "DELETE FROM connector_consent WHERE expires<=now()",
+        "DELETE FROM background_execution WHERE expires<=now()",
+        "DELETE FROM program_run_grant WHERE expires<=now()",
+        "DELETE FROM cloud_login WHERE expires<=now()-interval '125 seconds'",
+    ] {
+        t.execute(sql, &[]).await?;
+    }
+    Ok(())
 }
 
 pub(crate) mod confirmation;
@@ -424,35 +520,37 @@ pub(crate) async fn preferences(
     }
     let rows=t.query("SELECT jsonb_build_object('object',o.object_id,'resource',o.resource,'dream',o.dream,'title',d.title,'declaration',o.declaration,'updated',p.updated,'package',p.package,'localDigest',p.local_digest)
         FROM cloud_preference p JOIN cloud_object o ON o.object_id=p.object_id JOIN dream d ON d.id=o.dream CROSS JOIN hotel_instance h
-        WHERE p.actor=$1 AND p.epoch=h.epoch AND p.revision=o.revision ORDER BY updated DESC LIMIT 500",&[&uid]).await?;
+        WHERE p.actor=$1 AND p.epoch=h.epoch AND p.revision=o.revision ORDER BY p.updated DESC,p.object_id LIMIT 500",&[&uid]).await?;
     Ok(Value::Array(rows.into_iter().map(|r| r.get(0)).collect()))
 }
 /// Read-only status poll used by external browser fallback wait panels.
 /// Never returns protected data contents or grants new permissions.
-pub(crate) async fn check_prompt(
-    t: &Transaction<'_>,
-    uid: Uuid,
-    data: &Value,
-) -> Res<Value> {
-    let prompt = id(data, "prompt")?;
+pub(crate) async fn check_prompt(t: &Transaction<'_>, uid: Uuid, auth: &Value) -> Res<Value> {
+    let prompt = id(&auth["data"], "prompt")?;
+    let Some(op) = auth["privacySession"]["operation"].as_str() else {
+        return Ok(json!({"state":"expired"}));
+    };
     let row = t
         .query_opt(
-            "SELECT p.choice, p.used, p.expires>clock_timestamp(), extract(epoch from p.expires)::bigint
+            "SELECT p.choice, extract(epoch from p.expires)::bigint
              FROM cloud_prompt p JOIN cloud_run r ON r.id=p.run
-             WHERE p.id=$1 AND r.actor=$2",
-            &[&prompt, &uid],
+             JOIN cloud_login l ON l.actor=r.actor AND l.operation=r.operation
+             CROSS JOIN hotel_instance h
+             WHERE p.id=$1 AND r.actor=$2 AND r.operation=$3 AND l.bound=$4 AND NOT l.ended
+               AND p.login_revision=h.login_revision AND p.mode=ANY(h.login_modes)
+               AND r.epoch=h.epoch AND LEAST(l.expires,r.expires,p.expires)>clock_timestamp()",
+            &[&prompt, &uid, &op, &login_binding(auth)],
         )
         .await?;
     let Some(row) = row else {
         return Ok(json!({"state":"expired"}));
     };
     let choice: Option<String> = row.get(0);
-    let alive: bool = row.get(2);
-    let expires: i64 = row.get(3);
+    let expires: i64 = row.get(1);
     let state = match choice.as_deref() {
         Some("cancel") => "cancelled",
         Some("once" | "running" | "remember") => "approved",
-        None if alive => "pending",
+        None => "pending",
         _ => "expired",
     };
     Ok(json!({"state":state,"choice":choice,"expires":expires}))
@@ -464,12 +562,14 @@ pub(crate) async fn open_manage(
     uid: Uuid,
     product: &str,
     auth: &Value,
-    visits: &crate::visit::Ledger,
 ) -> Res<Value> {
+    if auth["ordinaryRestore"] == true || auth["data"].get("pairedReader").is_some() {
+        return Err(DENIED);
+    }
     let sess = session_for_product(t, instance, product, auth).await?;
     t.query_opt(
         "SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",
-        &[&sess.operation, &uid, &fingerprint(&auth["privacySession"])],
+        &[&sess.operation, &uid, &login_binding(auth)],
     )
     .await?
     .ok_or(SESSION)?;
@@ -490,55 +590,47 @@ pub(crate) async fn open_manage(
         return Err(Fault(429, "PRIVACY_LIMIT"));
     }
     let data = &auth["data"];
-    let focus = match data["kind"].as_str() {
-        Some("login") => "login",
-        Some("privacy") => "privacy",
-        _ => "all",
+    let focus = match data.get("kind") {
+        None => "all",
+        Some(v) => v
+            .as_str()
+            .filter(|k| matches!(*k, "login" | "privacy" | "all"))
+            .ok_or(BAD)?,
     };
-    let target_object = data
-        .get("object")
-        .and_then(|v| v.as_str())
-        .and_then(|s| Uuid::parse_str(s).ok());
-    let status = visits.status(sess.operation, uid, product);
-    let preset = status
-        .as_ref()
-        .and_then(|v| v["preset"].as_str())
-        .unwrap_or("personal")
-        .to_owned();
-    let cloud_allowed = status
-        .as_ref()
-        .map(|v| v["cloudAllowed"].clone())
-        .unwrap_or_else(|| json!([]));
-    let prefs = if product == "traveler" {
-        preferences(t, uid, "privacyPreferences", &Value::Null, None).await?
-    } else {
-        json!([])
+    let target_object = match data.get("object") {
+        None => None,
+        Some(_) if focus == "privacy" && product == "traveler" => Some(id(data, "object")?),
+        _ => return Err(BAD),
     };
+    if focus == "privacy" && product != "traveler" {
+        return Err(DENIED);
+    }
+    // Resolve the current choices and remembered objects again on every
+    // display and answer. Do not leave a stale copy of private preferences.
     let display = json!({
         "product": product,
         "client": sess.client,
-        "preset": preset,
-        "cloudAllowed": cloud_allowed,
         "expires": sess.expires,
         "focus": focus,
         "targetObject": target_object.map(|u| u.to_string()),
-        "preferences": prefs,
     });
     let row = t
         .query_one(
-            "INSERT INTO cloud_manage_prompt(actor,operation,product,mode,transport,focus,target_object,display,login_revision)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            "INSERT INTO cloud_manage_prompt(actor,operation,product,mode,web,focus,target_object,display,login_revision,expires)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,
+               LEAST(to_timestamp($10::bigint::double precision), clock_timestamp()+interval '180 seconds'))
              RETURNING id, extract(epoch from expires)::bigint",
             &[
                 &uid,
                 &sess.operation,
                 &product,
                 &sess.mode,
-                &sess.transport,
+                &sess.web,
                 &focus,
                 &target_object,
                 &display,
                 &sess.revision,
+                &sess.expires,
             ],
         )
         .await?;
@@ -551,7 +643,6 @@ pub(crate) async fn open_manage(
         "expires": expires,
         "url": format!("{}/_ddh/manage/{prompt}", sess.origin),
         "mode": sess.mode,
-        "transport": sess.transport,
         "fallbackPollSupported": true,
     }))
 }
@@ -565,20 +656,27 @@ pub(crate) async fn check_manage(
     let op = auth["privacySession"]["operation"].as_str().ok_or(SESSION)?;
     let row = t
         .query_opt(
-            "SELECT action_taken, expires>clock_timestamp(), extract(epoch from expires)::bigint
-             FROM cloud_manage_prompt
-             WHERE id=$1 AND actor=$2 AND operation=$3
+            "SELECT action_taken, extract(epoch from m.expires)::bigint
+             FROM cloud_manage_prompt m CROSS JOIN hotel_instance h
+             WHERE m.id=$1 AND actor=$2 AND operation=$3 AND m.product=$5
+               AND m.login_revision=h.login_revision AND m.mode=ANY(h.login_modes)
+               AND m.expires>clock_timestamp()
                AND EXISTS(SELECT 1 FROM cloud_login WHERE actor=$2 AND operation=$3
                           AND bound=$4 AND NOT ended AND expires>clock_timestamp())",
-            &[&prompt, &uid, &op, &fingerprint(&auth["privacySession"])],
+            &[
+                &prompt,
+                &uid,
+                &op,
+                &login_binding(auth),
+                &text(auth, "product")?,
+            ],
         )
         .await?;
     let Some(row) = row else {
         return Ok(json!({"state":"expired"}));
     };
     let action_taken: Option<Value> = row.get(0);
-    let alive: bool = row.get(1);
-    let expires: i64 = row.get(2);
+    let expires: i64 = row.get(1);
     if let Some(taken) = action_taken {
         let state = if taken["cancelled"] == true {
             "cancelled"
@@ -599,7 +697,7 @@ pub(crate) async fn check_manage(
         return Ok(out);
     }
     Ok(json!({
-        "state": if alive { "pending" } else { "expired" },
+        "state": "pending",
         "expires": expires,
     }))
 }
@@ -632,7 +730,7 @@ pub(crate) async fn run(
         (ordinary.operation.as_str(), ordinary.expires, None)
     } else {
         let sess = session(t, instance, auth).await?;
-        t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&sess.operation,&uid,&fingerprint(&auth["privacySession"])]).await?.ok_or(SESSION)?;
+        t.query_opt("SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp() AND NOT ended FOR SHARE",&[&sess.operation,&uid,&login_binding(auth)]).await?.ok_or(SESSION)?;
         (sess.operation, sess.expires, Some(sess))
     };
     // The login ledger validates the selected tool and its private proof. Bind the
@@ -1024,15 +1122,17 @@ pub(crate) async fn run(
                     display["operation"] = json!("readOwn");
                     display["frontend"] = json!(format!("{} · 酒店云函数 {}", frontend["label"].as_str().unwrap_or(&source), action.name));
                 }
-                let row=t.query_one("INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,transport,display,revision,login_revision)
-                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id,extract(epoch from expires)::bigint",
-                    &[&run,&request,&object,&fingerprint,&sess.mode,&sess.transport,&display,&revision,&sess.revision]).await?;
+                let row=t.query_one("INSERT INTO cloud_prompt(run,request,object_id,fingerprint,mode,web,display,revision,login_revision,expires)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,
+                      LEAST(to_timestamp($10::bigint::double precision), clock_timestamp()+interval '180 seconds'))
+                    RETURNING id,extract(epoch from expires)::bigint",
+                    &[&run,&request,&object,&fingerprint,&sess.mode,&sess.web,&display,&revision,&sess.revision,&sess.expires]).await?;
                 (row.get(0), row.get::<_, i64>(1), None)
             };
             match choice.as_deref() {
                 None => {
                     return Ok(
-                        json!({"state":"pending","id":prompt,"expires":expires,"url":format!("{}/_ddh/privacy/{prompt}",sess.origin),"mode":sess.mode,"transport":sess.transport}),
+                        json!({"state":"pending","id":prompt,"expires":expires,"url":format!("{}/_ddh/privacy/{prompt}",sess.origin),"mode":sess.mode}),
                     );
                 }
                 Some("once") => {
@@ -1288,7 +1388,7 @@ pub(crate) async fn sync_pull_prepare(
     t.query_opt(
         "SELECT 1 FROM cloud_login WHERE operation=$1 AND actor=$2 AND bound=$3
                  AND expires>clock_timestamp() AND NOT ended FOR SHARE",
-        &[&live.operation, &uid, &fingerprint(&auth["privacySession"])],
+        &[&live.operation, &uid, &login_binding(auth)],
     )
     .await?
     .ok_or(SESSION)?;
@@ -1674,8 +1774,63 @@ pub(crate) async fn sync_pull_finish(plan: SyncPullPlan, disk: &Volume) -> Res<V
     }))
 }
 
-// The gateway proves both its own identity and the operation attached to
-// the browser login or isolated TLS scope. A prompt id is never authority.
+// Bind the rendered review to the same login, operation and display when
+// the signed decision is applied. The digest stays between trusted services.
+fn reviewed_prompt(
+    kind: &str,
+    operation: &str,
+    product: &str,
+    mode: &str,
+    web: bool,
+    binding: Value,
+    display: &Value,
+) -> Value {
+    let review = fingerprint(&json!([
+        kind, operation, product, mode, web, binding, display
+    ]));
+    json!({"kind":kind,"product":product,"operation":operation,"mode":mode,
+           "web":web,"display":display,"review":review})
+}
+
+fn check_review(payload: &Value, info: &Value) -> Res<()> {
+    if payload["operation"] != info["operation"]
+        || !crate::ct_eq_str(
+            text(payload, "review").map_err(|_| DENIED)?,
+            text(info, "review")?,
+        )
+    {
+        return Err(DENIED);
+    }
+    Ok(())
+}
+
+fn offered_action(display: &Value, payload: &Value) -> bool {
+    let scope = payload.get("scope");
+    let object = payload.get("object");
+    match payload["op"].as_str() {
+        Some("cancel") => scope.is_none() && object.is_none(),
+        Some("revoke_login") if object.is_none() => {
+            let Some(scope) = scope.and_then(Value::as_str) else {
+                return false;
+            };
+            display["cloudAllowed"].as_array().is_some_and(|list| {
+                !list.is_empty() && (scope == "all" || list.iter().any(|cap| cap == scope))
+            })
+        }
+        Some("forget_privacy") if scope.is_none() => {
+            let Some(object) = object.and_then(Value::as_str) else {
+                return false;
+            };
+            display["preferences"]
+                .as_array()
+                .is_some_and(|prefs| prefs.iter().any(|item| item["object"] == object))
+        }
+        _ => false,
+    }
+}
+
+// The gateway verifies an independent browser or the active native session
+// before submitting a decision. A prompt id is never authority.
 pub(crate) async fn gateway(
     t: &Transaction<'_>,
     payload: &Value,
@@ -1689,17 +1844,35 @@ pub(crate) async fn gateway(
         return Err(EXPIRED);
     }
     let prompt = id(payload, "id")?;
-    if matches!(payload["action"].as_str(), Some("manage_show" | "manage_apply")) {
+    if matches!(
+        payload["action"].as_str(),
+        Some("manage_show" | "manage_apply")
+    ) {
+        // Match the account-before-login-before-prompt order of logout.
+        // Serialize revocation with other decisions and active account use.
+        if payload["action"] == "manage_apply" {
+            t.query_opt(
+                "SELECT a.id FROM cloud_manage_prompt m JOIN traveler a ON a.id=m.actor
+                 WHERE m.id=$1 AND a.enabled FOR NO KEY UPDATE OF a",
+                &[&prompt],
+            )
+            .await?
+            .ok_or(EXPIRED)?;
+        }
         let row = t
             .query_opt(
-                "SELECT m.actor, m.operation, m.product, m.mode, m.transport, m.display
+                "SELECT m.actor, m.operation, m.product, m.mode, m.web, m.display,
+                        jsonb_build_array(h.id,h.epoch,m.actor,l.bound,m.id,m.login_revision,
+                          m.focus,m.target_object,m.confirmation_binding,extract(epoch FROM m.expires))
                  FROM cloud_manage_prompt m
                  JOIN cloud_login l ON l.operation=m.operation AND l.actor=m.actor AND NOT l.ended AND l.expires>clock_timestamp()
                  JOIN traveler a ON a.id=m.actor AND a.enabled
+                   AND (m.product='traveler' OR (m.product='admin' AND a.operator)
+                        OR (m.product='studio' AND a.creator))
                  CROSS JOIN hotel_instance h
                  WHERE m.id=$1 AND m.action_taken IS NULL AND m.login_revision=h.login_revision
                    AND m.mode=ANY(h.login_modes) AND m.expires>clock_timestamp()
-                 FOR UPDATE OF m",
+                 FOR SHARE OF h,l FOR UPDATE OF m",
                 &[&prompt],
             )
             .await?
@@ -1708,110 +1881,111 @@ pub(crate) async fn gateway(
         let operation: String = row.get(1);
         let product: String = row.get(2);
         let mode: String = row.get(3);
-        let transport: String = row.get(4);
+        let web: bool = row.get(4);
         let mut display: Value = row.get(5);
-        if display.get("confirmation").is_some() {
-            if payload["action"] == "manage_show" {
-                return Ok(json!({
-                    "kind":"manage","product":product,"operation":operation,
-                    "mode":mode,"transport":transport,"display":display,
-                }));
+        let confirmation = display.get("confirmation").is_some();
+        if !confirmation {
+            let status = visits.status(&operation, actor, &product);
+            display["preset"] = status
+                .as_ref()
+                .and_then(|s| s.get("preset"))
+                .cloned()
+                .unwrap_or_else(|| json!("personal"));
+            display["cloudAllowed"] = if display["focus"] == "privacy" {
+                json!([])
+            } else {
+                status
+                    .and_then(|s| s.get("cloudAllowed").cloned())
+                    .unwrap_or_else(|| json!([]))
+            };
+            let mut preferences = if product == "traveler" && display["focus"] != "login" {
+                preferences(t, actor, "privacyPreferences", &Value::Null, None).await?
+            } else {
+                json!([])
+            };
+            if !display["targetObject"].is_null() {
+                let list = preferences.as_array_mut().ok_or(DENIED)?;
+                list.retain(|item| item["object"] == display["targetObject"]);
+                if list.is_empty() {
+                    return Err(EXPIRED);
+                }
             }
-            if payload["operation"] != operation {
-                return Err(DENIED);
-            }
+            display["preferences"] = preferences;
+        }
+        let info = reviewed_prompt(
+            "manage",
+            &operation,
+            &product,
+            &mode,
+            web,
+            row.get(6),
+            &display,
+        );
+        if payload["action"] == "manage_show" {
+            return Ok(info);
+        }
+        check_review(payload, &info)?;
+        if confirmation {
             return confirmation::apply(t, actor, prompt, &display, payload).await;
         }
-        if payload["action"] == "manage_show" {
-            if let Some(st) = visits.status(&operation, actor, &product) {
-                if let Some(p) = st.get("preset") {
-                    display["preset"] = p.clone();
-                }
-                display["cloudAllowed"] = st["cloudAllowed"].clone();
-            } else {
-                display["cloudAllowed"] = json!([]);
-            }
-            if product == "traveler" {
-                display["preferences"] =
-                    preferences(t, actor, "privacyPreferences", &Value::Null, None).await?;
-            }
-            return Ok(json!({
-                "kind": "manage",
-                "product": product,
-                "operation": operation,
-                "mode": mode,
-                "transport": transport,
-                "display": display,
-            }));
-        }
-        if payload["operation"] != operation {
+        if !offered_action(&display, payload) {
             return Err(DENIED);
         }
         let op = text(payload, "op")?;
         let taken = match op {
             "cancel" => json!({"cancelled": true}),
             "revoke_login" => {
-                let scope = match text(payload, "scope")? {
-                    "cloudPrivacy" => "cloudPrivacyRead",
-                    scope => scope,
-                };
-                match scope {
-                    "all" => {
-                        visits.revoke_all(&operation, actor, &product);
-                        rotate_all_sync_keys(t, sync_key, actor, None).await?;
-                        let detail = json!({"id": prompt, "scope": scope, "product": product});
-                        t.execute(
-                            "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
-                            &[&actor, &detail],
-                        )
-                        .await?;
-                        json!({"revoked": scope, "discardSyncKey": true})
-                    }
+                let scope = text(payload, "scope")?;
+                let revoked = match scope {
+                    "all" => visits.revoke_all(&operation, actor, &product),
                     cap if crate::visit::is_cloud_capability(cap) => {
-                        visits.revoke_one(&operation, actor, &product, cap);
-                        if cap == "cloudPrivacyRead" {
-                            rotate_all_sync_keys(t, sync_key, actor, None).await?;
-                        }
-                        let detail = json!({"id": prompt, "scope": cap, "product": product});
-                        t.execute(
-                            "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
-                            &[&actor, &detail],
-                        )
-                        .await?;
-                        json!({
-                            "revoked": cap,
-                            "discardSyncKey": cap == "cloudPrivacyRead",
-                        })
+                        visits.revoke_one(&operation, actor, &product, cap)
                     }
-                    _ => return Err(DENIED),
+                    _ => false,
+                };
+                if !revoked {
+                    return Err(EXPIRED);
                 }
-            }
-            "forget_privacy" if product == "traveler" => {
-                let obj = id(payload, "object")?;
-                let res = preferences(
-                    t,
-                    actor,
-                    "forgetPrivacy",
-                    &json!({"object": obj}),
-                    sync_key,
-                )
-                .await?;
-                let detail = json!({"id": prompt, "object": obj, "syncKeyVersion": res["syncKeyVersion"]});
+                let discard = matches!(scope, "all" | "cloudPrivacyRead");
+                if discard {
+                    rotate_all_sync_keys(t, sync_key, actor, None).await?;
+                }
+                let detail = json!({"id":prompt,"scope":scope,"product":product});
                 t.execute(
-                    "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageForgetPrivacy',$2)",
+                    "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageRevokeLogin',$2)",
                     &[&actor, &detail],
                 )
                 .await?;
+                json!({"revoked":scope,"discardSyncKey":discard})
+            }
+            "forget_privacy" if product == "traveler" => {
+                let obj = id(payload, "object")?;
+                let res = preferences(t, actor, "forgetPrivacy", &json!({"object":obj}), sync_key)
+                    .await?;
+                let detail =
+                    json!({"id":prompt,"object":obj,"syncKeyVersion":res["syncKeyVersion"]});
+                t.execute(
+                    "INSERT INTO event_log(actor,action,detail) VALUES($1,'manageForgetPrivacy',$2)",
+                    &[&actor, &detail],
+                ).await?;
                 res
             }
             _ => return Err(DENIED),
         };
-        t.execute(
-            "UPDATE cloud_manage_prompt SET action_taken=$2 WHERE id=$1",
+        if t.execute(
+            "UPDATE cloud_manage_prompt SET action_taken=$2
+             WHERE id=$1 AND action_taken IS NULL AND expires>clock_timestamp()",
             &[&prompt, &taken],
         )
-        .await?;
-        return Ok(json!({"saved": true, "result": taken}));
+        .await?
+            != 1
+        {
+            return Err(EXPIRED);
+        }
+        return Ok(json!({"saved":true,"result":taken}));
+    }
+    if !matches!(payload["action"].as_str(), Some("show" | "choose")) {
+        return Err(DENIED);
     }
     if payload["action"] == "choose" {
         // Use the same order as the polling RPC: traveler, edition, prompt.
@@ -1826,55 +2000,66 @@ pub(crate) async fn gateway(
         .await?
         .ok_or(EXPIRED)?;
     }
-    let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.transport,p.display,o.dream,
-       jsonb_build_object('resources',e.manifest->'resources'),jsonb_build_object('resources',live.manifest->'resources')
+    let row=t.query_opt("SELECT r.actor,r.operation,p.mode,p.web,p.display,o.dream,
+       jsonb_build_object('resources',e.manifest->'resources'),jsonb_build_object('resources',live.manifest->'resources'),
+       jsonb_build_array(h.id,h.epoch,r.actor,l.bound,p.id,p.login_revision,p.run,p.request,
+                         p.object_id,p.revision,p.fingerprint,extract(epoch FROM p.expires))
        FROM cloud_prompt p
        JOIN cloud_run r ON p.run=r.id JOIN cloud_object o ON p.object_id=o.object_id
        JOIN cloud_login l ON l.operation=r.operation AND l.actor=r.actor AND NOT l.ended AND l.expires>clock_timestamp()
        JOIN dream d ON d.id=o.dream AND d.id=r.dream
        JOIN edition live ON live.dream_id=d.id AND live.digest=d.current_digest
        JOIN traveler a ON a.id=r.actor AND a.enabled
-       JOIN edition e ON e.dream_id=d.id AND e.digest=r.package AND e.sdk=5 AND NOT e.revoked
+       JOIN edition e ON e.dream_id=d.id AND e.digest=r.package AND e.sdk=5 AND NOT e.revoked AND NOT e.operator_hold
        AND (e.until_time IS NULL OR e.until_time>clock_timestamp())
        JOIN build_job b ON b.dream_id=e.dream_id AND b.digest=e.digest AND b.revision=e.revision
        AND b.published AND b.status='verified'
        JOIN grants_v2 g ON g.traveler_id=r.actor AND g.dream_id=r.dream AND g.cap='open'
        CROSS JOIN hotel_instance h
-       WHERE p.id=$1 AND p.choice IS NULL AND p.revision=o.revision AND p.login_revision=h.login_revision AND p.mode=ANY(h.login_modes)
+       WHERE p.id=$1 AND p.choice IS NULL AND NOT p.used AND p.revision=o.revision AND p.login_revision=h.login_revision AND p.mode=ANY(h.login_modes)
        AND p.expires>clock_timestamp() AND r.expires>clock_timestamp() AND r.epoch=h.epoch
-       FOR SHARE OF d,e FOR UPDATE OF p",&[&prompt]).await?.ok_or(EXPIRED)?;
+       FOR SHARE OF h,l,d,e FOR UPDATE OF p",&[&prompt]).await?.ok_or(EXPIRED)?;
     if !reviews::compatible(&row.get(6), &row.get(7)) {
         return Err(EXPIRED);
     }
     let actor: Uuid = row.get(0);
     let operation: String = row.get(1);
     let mode: String = row.get(2);
-    let transport: String = row.get(3);
+    let web: bool = row.get(3);
     let display: Value = row.get(4);
     let dream: Uuid = row.get(5);
+    let info = reviewed_prompt(
+        "privacy",
+        &operation,
+        "traveler",
+        &mode,
+        web,
+        row.get(8),
+        &display,
+    );
     if payload["action"] == "show" {
-        return Ok(json!({
-            "product": "traveler",
-            "operation": operation,
-            "mode": mode,
-            "transport": transport,
-            "display": display
-        }));
+        return Ok(info);
     }
+    check_review(payload, &info)?;
     let choice = text(payload, "choice")?;
     let allowed_choice = if display["onlyOnce"] == true {
         matches!(choice, "once" | "cancel")
     } else {
         matches!(choice, "once" | "running" | "remember" | "cancel")
     };
-    if payload["action"] != "choose" || payload["operation"] != operation || !allowed_choice {
+    if !allowed_choice {
         return Err(DENIED);
     }
-    t.execute(
-        "UPDATE cloud_prompt SET choice=$2 WHERE id=$1",
+    if t.execute(
+        "UPDATE cloud_prompt SET choice=$2
+         WHERE id=$1 AND choice IS NULL AND NOT used AND expires>clock_timestamp()",
         &[&prompt, &choice],
     )
-    .await?;
+    .await?
+        != 1
+    {
+        return Err(EXPIRED);
+    }
     let detail = json!({"dream":dream,"id":prompt,"choice":choice,"mode":mode});
     t.execute(
         "INSERT INTO event_log(actor,action,detail) VALUES($1,'privacyChoice',$2)",

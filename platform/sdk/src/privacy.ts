@@ -5,8 +5,8 @@ export type CloudPrompt = {
   state: "pending";
   id: string;
   mode: "external" | "internal";
-  transport: "direct" | "tunnel";
-  url: string;
+  /** Native in-app approvals are opened by the local backend without a URL. */
+  url?: string;
   expires: number;
 };
 export type SyncCiphertext = {
@@ -63,8 +63,8 @@ export type CloudManagePrompt = {
   id: string;
   promptId?: string;
   mode: "external" | "internal";
-  transport: "direct" | "tunnel";
-  url: string;
+  /** Native in-app approvals are opened by the local backend without a URL. */
+  url?: string;
   expires: number;
   fallbackPollSupported?: boolean;
 };
@@ -321,9 +321,9 @@ export function cloudPreferences(call: Transport) {
   };
 }
 
-/** Host-only transport. The provided renderer opens the exact, verified
- * HTTPS destination in its proper trusted context. It cannot grant access;
- * the hotel checks the independent identity page on every poll. */
+/** Host-only transport. Present progress when the native backend already
+ * opened the prompt. Where a URL is provided, verify the destination before
+ * opening it. Only the independent identity flow can grant access. */
 export async function startCloudSession(
   call: Transport,
   context: RecordContext & { readonly issuingModule: string },
@@ -368,13 +368,22 @@ export async function startCloudSession(
     }
     const prompt = response.id;
     try {
-      const target = new URL(response.url);
       if (
-        target.protocol !== "https:" ||
-        target.href !== `${target.origin}/_ddh/privacy/${prompt}` ||
-        !active
+        !active ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(prompt) ||
+        !Number.isSafeInteger(response.expires) ||
+        response.expires <= Date.now() / 1000 ||
+        (response.mode !== "internal" && response.mode !== "external")
       )
         throw Error("PRIVACY_CONTEXT_CHANGED");
+      if (response.url !== undefined) {
+        const target = new URL(response.url);
+        if (
+          target.protocol !== "https:" ||
+          response.url !== `${target.origin}/_ddh/privacy/${prompt}`
+        )
+          throw Error("PRIVACY_CONTEXT_CHANGED");
+      } else if (response.mode !== "internal") throw Error("PRIVACY_CONTEXT_CHANGED");
       signal?.throwIfAborted();
       await open(response);
       while (active) {

@@ -13,6 +13,35 @@ const COOKIES: Fault = Fault(403, "CONNECTION_COOKIES");
 const PRODUCT: Fault = Fault(403, "CONNECTION_PRODUCT");
 const ROUTE: Fault = Fault(409, "CONNECTION_EXPIRED");
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Channel {
+    #[default]
+    Automatic,
+    Public,
+    Loopback(u16),
+}
+
+impl Channel {
+    fn parse(origin: &str, entry: &str, public: &str, port: &str) -> Result<Self, &'static str> {
+        match (public, port) {
+            ("", "") => Ok(Self::Automatic),
+            ("1", "") if origin.starts_with("https://") && entry.starts_with("https://") => {
+                Ok(Self::Public)
+            }
+            ("1", "") => Err("WEB_CHANNEL_PUBLIC requires HTTPS for the site and hotel entry"),
+            ("1", _) => Err("WEB_CHANNEL_PUBLIC and WEB_CHANNEL_LOOPBACK_PORT are exclusive"),
+            ("", port) if entry == origin && origin.starts_with("https://") => port
+                .parse::<u16>()
+                .ok()
+                .filter(|v| *v != 0)
+                .map(Self::Loopback)
+                .ok_or("invalid WEB_CHANNEL_LOOPBACK_PORT"),
+            ("", _) => Err("loopback requires a matching public HTTPS hotel entry"),
+            _ => Err("invalid WEB_CHANNEL_PUBLIC"),
+        }
+    }
+}
+
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
@@ -24,7 +53,7 @@ pub(super) struct Policy {
     #[serde(default)]
     cookies: Vec<String>,
     #[serde(skip)]
-    loopback_port: Option<u16>,
+    channel: Channel,
     #[serde(skip)]
     ca: Vec<reqwest::Certificate>,
 }
@@ -98,39 +127,58 @@ fn proxy_url(value: &str) -> bool {
         && url.query().is_none()
         && url.fragment().is_none()
         && value.len() <= 512
-        && !value.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
 }
 
 impl Policy {
     pub(super) fn read(origin: &str, enabled: bool) -> Self {
-        let mut policy = if enabled && let Ok(raw) = env::var("WEB_CONNECTION_POLICY")
+        let mut policy = if enabled
+            && let Ok(raw) = env::var("WEB_CONNECTION_POLICY")
             && !raw.trim().is_empty()
         {
             serde_json::from_str::<Self>(&raw).expect("invalid WEB_CONNECTION_POLICY")
         } else {
-            Self { entry: origin.into(), proxies: vec![], headers: vec![], cookies: vec![], loopback_port:None, ca:vec![] }
+            Self {
+                entry: origin.into(),
+                proxies: vec![],
+                headers: vec![],
+                cookies: vec![],
+                channel: Channel::Automatic,
+                ca: vec![],
+            }
         };
         policy.entry = exact_origin(&policy.entry).expect("invalid web entry");
         if enabled {
-            if let Ok(port) = env::var("WEB_CHANNEL_LOOPBACK_PORT") && !port.is_empty() {
-                assert!(policy.entry == origin && origin.starts_with("https://"),
-                    "loopback requires a matching public HTTPS hotel entry");
-                policy.loopback_port = Some(port.parse::<u16>().ok().filter(|v| *v != 0)
-                    .expect("invalid WEB_CHANNEL_LOOPBACK_PORT"));
-            }
-            if let Ok(path) = env::var("WEB_CHANNEL_CA") && !path.is_empty() {
+            let public = env::var_os("WEB_CHANNEL_PUBLIC").unwrap_or_default();
+            let port = env::var_os("WEB_CHANNEL_LOOPBACK_PORT").unwrap_or_default();
+            policy.channel = Channel::parse(
+                origin,
+                &policy.entry,
+                public.to_str().expect("invalid WEB_CHANNEL_PUBLIC"),
+                port.to_str().expect("invalid WEB_CHANNEL_LOOPBACK_PORT"),
+            )
+            .unwrap_or_else(|reason| panic!("{reason}"));
+            if let Ok(path) = env::var("WEB_CHANNEL_CA")
+                && !path.is_empty()
+            {
                 let ca = std::fs::read(path).expect("cannot read WEB_CHANNEL_CA");
-                policy.ca = reqwest::Certificate::from_pem_bundle(&ca)
-                    .expect("invalid WEB_CHANNEL_CA");
+                policy.ca =
+                    reqwest::Certificate::from_pem_bundle(&ca).expect("invalid WEB_CHANNEL_CA");
                 assert!(!policy.ca.is_empty(), "empty WEB_CHANNEL_CA");
             }
         }
-        for name in &mut policy.headers { name.make_ascii_lowercase(); }
+        for name in &mut policy.headers {
+            name.make_ascii_lowercase();
+        }
         let unique = |items: &[String]| {
             items.len() <= 32 && items.iter().collect::<BTreeSet<_>>().len() == items.len()
         };
         assert!(
-            unique(&policy.proxies) && unique(&policy.headers) && unique(&policy.cookies)
+            unique(&policy.proxies)
+                && unique(&policy.headers)
+                && unique(&policy.cookies)
                 && policy.proxies.iter().all(|p| proxy_url(p))
                 && policy.headers.iter().all(|h| allowed_header(h))
                 && policy.cookies.iter().all(|c| allowed_cookie(c)),
@@ -181,20 +229,32 @@ impl Policy {
     }
     fn connection(&self, draft: Draft, s: &Site) -> Res<Arc<Route>> {
         let mut headers = self.validate(&draft, s.product)?;
-        let configured = !headers.is_empty() || !draft.proxy.is_empty()
-            || self.entry != s.origin || self.loopback_port.is_some() || !self.ca.is_empty();
+        // An external HTTPS gateway must also approve a plain, same-origin
+        // account. The absence of optional routing fields is not a bypass.
+        let configured = !headers.is_empty()
+            || !draft.proxy.is_empty()
+            || self.entry != s.origin
+            || self.channel != Channel::Automatic
+            || !self.ca.is_empty();
         let channel = if configured {
-            headers.insert("x-hotel-product", HeaderValue::from_str(s.product).map_err(|_| PRODUCT)?);
+            headers.insert(
+                "x-hotel-product",
+                HeaderValue::from_str(s.product).map_err(|_| PRODUCT)?,
+            );
             let mut url = web_url(&self.entry).map_err(|_| ENTRY)?;
-            url.set_path(&format!("{}client/channel",s.web_prefix));
+            url.set_path(&format!("{}client/channel", s.web_prefix));
             let mut builder = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .no_proxy().timeout(Duration::from_secs(30));
-            for certificate in &self.ca { builder = builder.add_root_certificate(certificate.clone()); }
+                .retry(reqwest::retry::never())
+                .no_proxy()
+                .timeout(Duration::from_secs(30));
+            for certificate in &self.ca {
+                builder = builder.add_root_certificate(certificate.clone());
+            }
             if !draft.proxy.is_empty() {
                 // A chosen proxy must see the public address, never a private listener.
                 builder = builder.proxy(reqwest::Proxy::all(&draft.proxy).map_err(|_| PROXY)?);
-            } else if let Some(port) = self.loopback_port {
+            } else if let Channel::Loopback(port) = self.channel {
                 // Retain the public host for TLS and the original Host for edge checks.
                 let host = url.host_str().ok_or(ENTRY)?.to_string();
                 if host.parse::<std::net::IpAddr>().is_ok() && host != "127.0.0.1" {
@@ -347,17 +407,52 @@ mod tests {
     use super::*;
     fn policy() -> Policy {
         Policy {
-            entry:"https://hotel.example.test".into(),
-            proxies:vec!["http://127.0.0.1:38080".into()],
-            headers:vec!["x-hotel-product".into(), "x-route".into()],
-            cookies:vec!["ddh_route".into(), "Pool".into()],
-            loopback_port:None, ca:vec![],
+            entry: "https://hotel.example.test".into(),
+            proxies: vec!["http://127.0.0.1:38080".into()],
+            headers: vec!["x-hotel-product".into(), "x-route".into()],
+            cookies: vec!["ddh_route".into(), "Pool".into()],
+            channel: Channel::Automatic,
+            ca: vec![],
         }
     }
     fn draft(headers: Value) -> Draft {
         serde_json::from_value(json!({
             "entry":"https://hotel.example.test/", "proxy":"", "headers":headers,
-        })).unwrap()
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn public_channels_require_https_and_exclude_loopback() {
+        let origin = "https://traveler.example.test";
+        let remote = "https://edge.example.test";
+        let local = "http://127.0.0.1:8080";
+        assert_eq!(
+            Channel::parse(origin, origin, "", ""),
+            Ok(Channel::Automatic)
+        );
+        assert_eq!(Channel::parse(origin, origin, "1", ""), Ok(Channel::Public));
+        assert_eq!(Channel::parse(origin, remote, "1", ""), Ok(Channel::Public));
+        assert_eq!(
+            Channel::parse(origin, origin, "", "8443"),
+            Ok(Channel::Loopback(8443))
+        );
+        for (entry, public, port) in [
+            (origin, "true", ""),
+            (origin, "0", ""),
+            (origin, "1", "8443"),
+            (local, "1", ""),
+            (remote, "", "8443"),
+            (origin, "", "0"),
+        ] {
+            assert!(Channel::parse(origin, entry, public, port).is_err());
+        }
+        assert!(Channel::parse(local, origin, "1", "").is_err());
+        let mut p = policy();
+        p.channel = Channel::Public;
+        let described = serde_json::to_value(&p).unwrap();
+        assert_eq!(described.as_object().unwrap().len(), 4);
+        assert!(described.get("channel").is_none());
     }
 
     #[test]

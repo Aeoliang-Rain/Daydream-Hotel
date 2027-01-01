@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type CloudManagePrompt, checkManagePrompt } from "../../../platform/sdk/src/privacy";
+import {
+  type CloudManagePrompt,
+  type CloudPrompt,
+  checkManagePrompt,
+} from "../../../platform/sdk/src/privacy";
 import { native, rpc } from "./connection";
 
 export type CloudManageTask = {
@@ -10,9 +14,32 @@ export type CloudManageTask = {
   popupBlocked?: boolean;
 };
 
-export async function presentCloudManage(reply: CloudManagePrompt, signal?: AbortSignal) {
+// A prompt URL is only a locator. Approval still requires the independent
+// identity session. Never offer a normal tab as a fallback for a container.
+export async function presentApproval(
+  kind: "manage" | "privacy",
+  reply: CloudManagePrompt | CloudPrompt,
+  signal?: AbortSignal,
+): Promise<CloudManageTask> {
   signal?.throwIfAborted();
-  if (reply.state !== "pending" || !reply.id || !reply.url) throw Error("PRIVACY_LOGIN_REQUIRED");
+  const { id, mode, expires, url } = reply;
+  if (
+    reply.state !== "pending" ||
+    (mode !== "external" && mode !== "internal") ||
+    !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) ||
+    !Number.isSafeInteger(expires) ||
+    expires <= Date.now() / 1000
+  )
+    throw Error("PRIVACY_LOGIN_REQUIRED");
+  const task = { id, mode, expires };
+  if (native && mode === "internal") {
+    if (url !== undefined) throw Error("PRIVACY_LOGIN_REQUIRED");
+    return task;
+  }
+  if (typeof url !== "string") throw Error("PRIVACY_LOGIN_REQUIRED");
+  const target = new URL(url);
+  if (target.protocol !== "https:" || url !== `${target.origin}/_ddh/${kind}/${id}`)
+    throw Error("PRIVACY_LOGIN_REQUIRED");
   let popupBlocked = false;
   if (!native) {
     const r = await fetch("./client/info", {
@@ -24,35 +51,29 @@ export async function presentCloudManage(reply: CloudManagePrompt, signal?: Abor
     if (!r.ok) throw Error("PRIVACY_LOGIN_REQUIRED");
     const info = await r.json();
     signal?.throwIfAborted();
-    const target = new URL(reply.url);
-    if (
-      !["external", "internal"].includes(reply.mode) ||
-      reply.transport !== "direct" ||
-      target.protocol !== "https:" ||
-      (target.origin === location.origin && info.webIsolation !== "firefox-container") ||
-      info.approvalOrigin !== target.origin ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(reply.id) ||
-      target.href !== `${target.origin}/_ddh/manage/${reply.id}`
-    )
+    if (info.approvalOrigin !== target.origin || expires <= Date.now() / 1000)
+      throw Error("PRIVACY_LOGIN_REQUIRED");
+    if (target.origin === location.origin) {
+      if (info.webIsolation !== "firefox-container") throw Error("PRIVACY_LOGIN_REQUIRED");
+      const login = await import("./web-login");
+      signal?.throwIfAborted();
+      await login.openIsolatedPrompt(target);
+      return task;
+    }
+    if (info.webIsolation !== "separate-origin" || target.hostname === location.hostname)
       throw Error("PRIVACY_LOGIN_REQUIRED");
     // With noopener the browser may return null even after a successful open.
     try {
-      if (target.origin === location.origin) {
-        const login = await import("./web-login");
-        signal?.throwIfAborted();
-        await login.openIsolatedPrompt(target);
-      } else window.open(target.href, "_blank", "noopener,noreferrer");
+      window.open(target.href, "_blank", "noopener,noreferrer");
     } catch {
       popupBlocked = true;
     }
   }
-  return {
-    id: reply.id,
-    url: !native || reply.mode === "external" ? reply.url : undefined,
-    mode: reply.mode,
-    expires: reply.expires,
-    popupBlocked,
-  } satisfies CloudManageTask;
+  return { ...task, url, popupBlocked };
+}
+
+export function presentCloudManage(reply: CloudManagePrompt, signal?: AbortSignal) {
+  return presentApproval("manage", reply, signal);
 }
 
 type Kind = "device" | "recovery" | "payment" | "outboundSend";

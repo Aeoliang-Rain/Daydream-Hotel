@@ -1,6 +1,6 @@
 # 白日梦酒店 Linux 部署与回退
 
-适用 x86_64 Linux、Python 3.11 以上和 PostgreSQL。应用服务只监听回环，经受信的 HTTPS 入口为三款产品提供服务。默认外置登录，网站按产品分别开启。Rauthy、可选 Forgejo、数据库、对象存储管理接口、酒店 RPC 和异机备份监听器均留在私有网络。单域名分流见本页和后端包内的 `identity.md`、`native-tunnel.conf`。
+适用 x86_64 Linux、Python 3.11 以上和 PostgreSQL。应用服务只监听回环，经受信的 HTTPS 入口为三款产品提供服务。默认外置登录，网站按产品分别开启。Rauthy、可选 Forgejo、数据库、对象存储管理接口、酒店 RPC 和异机备份监听器均留在私有网络。常规入口配置见本页和后端包内的 `identity.md`、`edge.conf`。
 
 ## 梦境构建服务
 
@@ -17,7 +17,7 @@ umask 077
 R=/srv/daydream/install
 A=/srv/daydream/incoming
 install -d -m 700 "$R"
-python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.2
+python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.3
 python3 -I release.py "$R" verify
 python3 -I release.py "$R" activate --expect empty --target "$RELEASE_ID"
 python3 -I release.py "$R" verify
@@ -61,31 +61,62 @@ openssl rand 32 | base64 | tr '+/' '-_' | tr -d '=\n'
 
 ## 三款产品的 HTTPS 入口
 
-先阅读后端包内 `identity.md`，分别配置酒店、Rust 身份网关、私有 Rauthy 及三个产品进程。`hotel.env.example` 的 `HOTEL_INITIAL_LOGIN_MODES=external` 只在第一次创建酒店行时生效。要启用内置登录，按实际部署改成 `internal` 或 `external,internal`。每个产品 `AUTH_METHODS` 与数据库当前策略取交集。管理员撤销后，重启不会恢复旧策略，登录时也会复核 `loginRevision`。请始终保留一条经验证的后台登录通路。
+### 常规部署
 
-1. 从同一部署工具包复制 `entry.example.json` 为 `entry.json`。用实际实例 UUID 和公开域名替换示例。`hotelPort` 和 `identityPort` 是本机私有端口，默认值分别为 4920 和 4935。`products` 中的 `port` 为产品本机端口，`methods` 按顺序对应 `AUTH_METHODS`。原生启用 `OIDC_NATIVE_CLIENT`，设置独立回环回调。所有产品默认关闭网站，`runtime` 填 `off`、`site` 填 `hotel`，`PUBLIC_PATH` 保持 `/`。
-2. 常规部署将 `mode` 改为 `direct`，`routeCookies` 清空为 `[]`。`PUBLIC_ORIGIN` 分别使用 `https://traveler.hotel.example.test:16090`、`https://studio.hotel.example.test:16090`、`https://admin.hotel.example.test:16090`。`IDENTITY_ORIGIN` 使用独立的 `https://auth.hotel.example.test:16090`。纯外置部署各产品只列 `external`。使用实际域名及 `publicPort`，HTTPS 默认端口 443 省略。
-3. 单域名示例使用 `mode=tunnel`。三个产品和认证共用 `https://hotel.example.test:16090`。原生从根路径的 `/client/` 进入。按账号设置请求头 `X-Hotel-Product`，值分别为 `traveler`、`studio` 或 `admin`。示例另要求 `Cookie: ddh_route=hotel`。可在 `routeCookies` 登记多个分流标签，例如 `["blue","green"]`，或清空列表以只检查产品头。路由标签只用于选路，不能替代账号身份。
-4. 任一产品开放原生内置登录时，设置该产品 `NATIVE_IDENTITY_TRANSPORT=tunnel`，在身份网关设置独立的 `IDENTITY_TLS_CHAIN`、`IDENTITY_TLS_KEY`。证书覆盖 `IDENTITY_ORIGIN` 的主机名。运行 `release.py` 的 `run identity` 子命令时会验证证书主机名与密钥。每个产品用自己的 `IDENTITY_KEY` 通过私有 `IDENTITY_GATEWAY` 访问网关。`HOTEL_VISIT_KEY` 只在酒店和网关间共享，网关的 `HOTEL_ENTRY` 或 `PRIVACY_HOTEL_ENTRY` 指向私有酒店服务。缺少必要的内层 TLS 时，不可改为直连或放宽校验。
-5. 用后端包内 `native-tunnel.conf` 作为专用 Nginx 的 `http` 段模板。准备边缘证书和私钥，替换模板中的文件路径。边缘转发到固定的回环 Rust 服务，身份提供方、Forgejo 及酒店业务接口不作公开目标。上游网络入口应保持 SNI、Host、Origin、分流条件、HTTP/1.1 升级和 101 响应，检查回源证书。不要记录查询串、凭据、请求头或正文。
+从同版部署工具包复制 `entry.example.json` 为 `entry.json`，替换酒店 UUID、公开域名和端口。默认 `mode=direct`，仅启用原生客户端和外置登录。保持 `routeCookies: []`、空 `extension`、每款产品的 `runtime=off`、`site=hotel` 和 `methods=["external"]`，不需要选路请求头、Cookie 或浏览器扩展。
 
-单域名原生部署建议只启用 `internal`。外置系统浏览器不会自动继承客户端的账号代理、头和 Cookie。原生同域云隐私审批需要独立的内层 TLS 隧道，不能以外置登录成功代替审批验证。
+| 服务 | 示例公开来源 | 私有回环端口 |
+| --- | --- | --- |
+| 旅者 | `https://traveler.hotel.example.test:16090` | 4931 |
+| 造梦空间 | `https://studio.hotel.example.test:16090` | 4932 |
+| 酒店后台 | `https://admin.hotel.example.test:16090` | 4933 |
+| 身份网关 | `https://auth.hotel.example.test:16090` | 4935 |
 
-为已经安装且只允许外置登录的酒店增开原生内置时，保留签发者、实例、密钥及外置回调。先为身份网关准备内层证书，把选定产品的 `AUTH_METHODS` 改为 `external,internal`，配置 `NATIVE_IDENTITY_TRANSPORT=tunnel` 并同步更新 `entry.json` 中的 `methods`。停写、排空并重启受管进程，重新生成入口。此时数据库原策略仍生效。验证外置登录和身份网关健康后，由管理员在后台开启内置，复查同一账号的真实业务访问。撤销后检查未完成的回调被拒，重启后不恢复旧策略。
-
-在各服务运行后，先从同机读取酒店当前策略和各产品 `/client/info`。生成器会核对实例、产品、运行方式、网站资产和登录能力。
+1. 按运行包内的 `identity.md` 配置私有 Rauthy、Rust 身份网关、酒店和三个产品。表中前三行对应各自的 `PUBLIC_ORIGIN`，最后一行对应 `IDENTITY_ORIGIN`。HTTPS 的 443 省略端口。设置各自的 `OIDC_NATIVE_CLIENT` 和精确回环回调。产品 `PUBLIC_PATH=/`，`AUTH_METHODS=external`。酒店端口 `hotelPort` 默认 4920，`identityPort` 必填。每个私有监听独占一个回环端口。
+2. 每个产品使用独立 `IDENTITY_KEY` 访问私有 `IDENTITY_GATEWAY`。`HOTEL_VISIT_KEY` 只交给酒店和身份网关。网关的 `HOTEL_ENTRY` 或 `PRIVACY_HOTEL_ENTRY` 指向私有酒店。外置浏览器必须能独立到达公开认证来源。
+3. 准备一套覆盖所有公开主机的受信 HTTPS 配置。把运行包内 `edge.conf` 作为专用 Nginx 的 `http` 段模板，替换证书、私钥和生成文件的路径。入口默认绑定本机回环，向外提供服务的受信前置代理须保留公开 Host 和 SNI，校验 HTTPS 回源证书。需要同机 HTTP 回源时见下文。私有 Rauthy、Forgejo、数据库和酒店 RPC 都不直接发布。
+4. 启动私有服务后在本机生成过滤规则。生成器会比对酒店、各产品的 `/client/info`、登录能力及已开启的网站资源。
 
 ```sh
+umask 077
 python3 -I -B routes.py entry.json > entry.new
 ```
 
-检查退出状态。生成成功后将 `entry.new` 引入隔离候选配置，用 `nginx -t -c /absolute/path/to/candidate-nginx.conf` 核对整个配置。校验成功后再原子更新 `/etc/daydream/nginx/entry.conf` 并重载。操作失败时保留原配置。专用入口只监听本机回环，端口不能与其他站点或上游重合。
+检查退出状态，把新文件引入独立候选配置，运行 `nginx -t -c /absolute/path/to/candidate-nginx.conf`。成功后再原子替换活动 include 并重载，失败保留原文件。限制配置、错误输出与临时目录的读取权限，禁记查询串、凭据、头及正文。对敏感操作关闭代理请求及响应落盘缓冲，临时文件使用受保护内存目录。勿将配置转储上传至工单或日志。
 
 ```sh
-python3 -I -B entry.py entry.json --edge-ca /path/to/edge-ca.pem --identity-ca /path/to/identity-ca.pem
+python3 -I -B entry.py entry.json --root "$R"
+python3 -I -B entry.py entry.json --root "$R" --public
 ```
 
-系统已信任证书时可省略对应参数。预检只连接本机回环，保留公开主机名，先核对匿名登录、外置跳转或隧道升级、内层 TLS 和授权跳转，然后取消。新酒店须先用后台发布协议和隐私说明，再加 `--require-published` 复查三款产品。另用两个独立的测试账号核对各自的代理、头和 Cookie，逐一完成真实登录、回调、本机确认、业务访问、切号和撤销。预检不会提交凭据、代办授权或代替上述验收。
+第一条在本机检查活动收据、构建标识、路由、匿名登录启动与取消。第二条还从实际公开 HTTPS 入口检查。可用 `--edge-ca /path/to/ca.pem` 补充公开 HTTPS 信任。后台发布酒店条款后加 `--require-published` 复验三款产品。预检不提交口令，不验证回调、用户授权或业务请求。另用两个独立测试账号分别完成连接、登录、回调、本机确认、首个业务请求、切换和撤销。
+
+### 可选内置登录
+
+登录方式独立于域名和回源方式。新酒店通过 `HOTEL_INITIAL_LOGIN_MODES` 设置初始策略，默认 `external`。在目标产品的 `AUTH_METHODS` 及同名产品的 `methods` 中按相同顺序列出允许的方式，例如 `external,internal` 对应 `["external","internal"]`。重启受管进程并重新生成入口。已安装酒店保留签发者、实例、密钥和外置回调。验证已有后台通路后，管理员再在后台启用内置。实际可用方式取产品配置与酒店策略的交集。撤销后旧回调应失效，重启不得恢复已撤销的策略。
+
+内置身份交互、回调和授权通过原产品 HTTPS 入口提交受限操作，私有身份服务不另配证书。客户端会检查登录策略版本、账号与受信来源。请先阅读 `identity.md` 中嵌入式认证的信任边界和标准差异。
+
+### 高级配置 · 单域名
+
+改用 `mode=single-origin` 时，三个产品和认证共用一个公开来源，如 `https://hotel.example.test:16090`。原生入口仍从根路径 `/client/` 进入。共享监听按账号指定 `X-Hotel-Product`，取 `traveler`、`studio` 或 `admin`。可选 `routeCookies` 列出允许的标签，非空时同时发送 `Cookie: ddh_route=blue` 等匹配值。没有标签要求时保留空数组。选路值不授予业务权限。切换到此模式不会自动启用内置登录。系统浏览器不继承账号的代理、请求头或路由 Cookie。
+
+### 高级配置 · 由同机网关终止 HTTPS
+
+仅在可隔离进程和端口、保护回环链路的同一主机上使用。公开来源、签发者、回调及安全 Cookie 仍按公开 HTTPS 地址配置。删除专用过滤入口模板的三条 `ssl_` 指令，给 `entry.json` 增加以下顶层字段。仅使用共享监听时省略 `productPorts`。固定产品监听仅适用于单域名模式。
+
+```json
+"gateway": {
+  "port": 18080,
+  "keyFile": "/etc/daydream/gateway.key",
+  "productPorts": { "traveler": 18081, "studio": 18082, "admin": 18083 }
+}
+```
+
+- 用安全随机源生成 32 字节，编码为 64 个小写十六进制字符。密钥使用专用常规文件，属主为 root 或生成器账号，权限 `0400` 或 `0600`。生成的 Nginx 配置含密钥，按同等敏感程度保管。轮换时同步更新两侧并复验。
+- 外层网关核准公开主机和端口，固定转发至受保护的本机过滤端口。重设公开 Host、覆盖 `X-Daydream-Gateway` 为上述密钥，清除外来转发元数据、代理凭据、仅用于外层的路由信息及伪造内部头。不得向客户端发放网关密钥。固定监听已选定产品，可省略产品头，冲突值仍会被拒绝。仅允许需要的 WebSocket 路径升级。
+- 以主机访问策略限制两端进程，核对监听归属。后端停止、端口被接管或来源无法确认时停止转发。密钥只校验请求方，无法保护被截获的明文或验证监听进程。跨机或无法约束本机进程时使用受验证的 HTTPS 回源。
+- 预检默认只走本机 HTTP，使用 `--public` 后才会另测公开 HTTPS。需要不同账号选路时可追加 `--accounts /private/routes.json`。文件为非空数组，各项含 `product`、与公开来源相同的 `entry`、`proxy`（空串或本机 HTTP 代理）和 `headers`。只用非敏感测试值，支持产品头、`X-Route-*`、`X-Public-*` 及选路 Cookie。不得放入登录会话或代理凭据。
 
 ## 可选浏览器入口
 
@@ -97,11 +128,13 @@ python3 -I -B entry.py entry.json --edge-ca /path/to/edge-ca.pem --identity-ca /
 - `WEB_SITE=hotel` 固定本酒店，`WEB_SITE=universal` 对应运营者准入目录中的一个产品和酒店条目。站点准入与运行位置分别配置。兼容性 Web 和通用站点默认不开放额外能力，运营者通过 `WEB_CAPABILITIES` 逐项限定后，旅者还须独立确认。浏览器内的本酒店站点未配置此项时由用户选择。可用 `WEB_CONNECTION_POLICY` 声明站点到酒店的 HTTPS 入口、代理、允许的请求头和 Cookie 名称。账号只在给定范围内选路，浏览器连接站点的地址固定。示例为 `{"entry":"https://studio.hotel.example.test:16090","proxies":[],"headers":["X-Route-Group"],"cookies":["ddh_route"]}`。
 - Rauthy 使用网站独立的授权码客户端 `OIDC_CLIENT` 和 S256。回调须精确等于产品 `PUBLIC_ORIGIN`、`PUBLIC_PATH` 和 `client/callback` 的拼接结果，并与身份网关 `IDENTITY_WEB_CALLBACK_TRAVELER`、`IDENTITY_WEB_CALLBACK_STUDIO` 或 `IDENTITY_WEB_CALLBACK_ADMIN` 一致。令牌和公钥接口只允许受信服务访问。
 
+启用网站后，入口预检必须另传 `--site-settings /private/sites.json`。按管理员核准的配置独立填写，不能用待验接口的响应充当预期。对象仅列已开启的产品。每项含 `connection`（完整的 `entry`、`headers`、`cookies`、`proxies`），`hotels`（每项含 `instance`、`entry`、`name`、`site`，包括本店），排好序的 `webCapabilities` 数组，以及 `webIsolation`（常规为 `separate-origin`，单域名为 `firefox-container`）。此文件和账号探测文件均须使用独立常规文件、绝对路径和 `0400` 或 `0600` 权限。仅保存非敏感的测试配置。
+
 ### 酒店自带入口
 
-在 `entry.json` 的目标产品中设置 `runtime` 为 `browser` 或 `compatibility`，`site` 与 `WEB_SITE` 保持一致。常规部署使用产品来源根路径。单域名部署使用 `/traveler/`、`/studio/` 或 `/admin/`，在 `extension` 填入 `firefox-container`，并在对应网站和身份网关同时设置 `WEB_ISOLATED_EXTENSION=firefox-container`。使用受信的配套浏览器扩展和隔离容器完成认证。不同路径不能建立独立来源。更改后重新生成并验证入口。登录和授权只走受控认证窗口，浏览器不能访问原生身份隧道来绕过容器要求。
+在 `entry.json` 的目标产品中设置 `runtime` 为 `browser` 或 `compatibility`，`site` 与 `WEB_SITE` 保持一致。常规部署使用产品来源根路径。单域名部署使用 `/traveler/`、`/studio/` 或 `/admin/`，在 `extension` 填入 `firefox-container`，并在对应网站和身份网关同时设置 `WEB_ISOLATED_EXTENSION=firefox-container`。使用受信的配套浏览器扩展和隔离容器完成认证。不同路径不能建立独立来源。更改后重新生成并验证入口。登录和授权只走受控认证窗口，原生认证操作不向浏览器提供通用代理。
 
-单域名已配置 `routeCookies`、网站的账号通道也指向本入口时，在每个已开通的产品进程设置 `WEB_CONNECTION_POLICY`，例如 `{"entry":"https://hotel.example.test:16090","cookies":["ddh_route"]}`。设置 `WEB_CHANNEL_LOOPBACK_PORT=16090`，使用本机边缘监听的实际端口，保留原 Host 和证书校验。若使用私有 CA，设置 `WEB_CHANNEL_CA` 为对应公有证书文件的受保护路径。这样无标签的新账号不能通过内部直连绕开入口。标签仅填写在站点到酒店的账号设置中。`entry.py` 会尝试缺失标签和前两个已登记标签，核对匿名连接取得的酒店、产品和登录策略。
+单域名已配置 `routeCookies`、网站的账号通道也指向本入口时，在每个已开通的产品进程设置 `WEB_CONNECTION_POLICY`，例如 `{"entry":"https://hotel.example.test:16090","cookies":["ddh_route"]}`。自管 HTTPS 可设置 `WEB_CHANNEL_LOOPBACK_PORT=16090`，使用本机 HTTPS 监听的实际端口，保留原 Host 和证书校验。由同机网关终止 HTTPS 时设置 `WEB_CHANNEL_PUBLIC=1`，确保站点可以经实际公开 HTTPS 来源回连。不要指向明文过滤端口。若使用私有 CA，设置 `WEB_CHANNEL_CA` 为对应公有证书文件的受保护路径。这样无标签的新账号不能通过内部直连绕开入口。标签仅填写在站点到酒店的账号设置中。`entry.py` 会尝试缺失标签和前两个已登记标签，核对匿名连接取得的酒店、产品和登录策略。
 
 常规部署还可为造梦空间网站启用独立的协作界面。按 `forgejo.md` 配置酒店和造梦空间的 `ENABLE_FORGEJO_WEB=1`，在 `entry.json` 顶层加入 `"community":{"origin":"https://code.example.test:16090","port":4942}`，设置造梦空间 `FORGEJO_WEB_ORIGIN` 与 `FORGEJO_WEB_BIND=127.0.0.1:4942`。使用独立域名及受信证书。边缘仅访问专门的 Rust 监听器。保持 Forgejo 不对外发布。
 

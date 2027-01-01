@@ -17,7 +17,7 @@ async fn active<'a>(
         "SELECT 1 FROM cloud_login
          WHERE operation=$1 AND actor=$2 AND bound=$3 AND expires>clock_timestamp()
            AND NOT ended FOR SHARE",
-        &[&sess.operation, &uid, &fingerprint(&auth["privacySession"])],
+        &[&sess.operation, &uid, &login_binding(auth)],
     )
     .await?
     .ok_or(SESSION)?;
@@ -65,19 +65,19 @@ pub(crate) async fn propose(
     }
     let row = t.query_one(
         "INSERT INTO cloud_manage_prompt
-         (actor, operation, product, mode, transport, focus, target_object, display,
+         (actor, operation, product, mode, web, focus, target_object, display,
           login_revision, expires, confirmation_binding)
          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,
                 LEAST(to_timestamp($10::bigint::double precision), clock_timestamp()+interval '90 seconds'),$11)
          RETURNING id, extract(epoch from expires)::bigint",
-        &[&uid, &sess.operation, &product, &sess.mode, &sess.transport, &kind, &target,
+        &[&uid, &sess.operation, &product, &sess.mode, &sess.web, &kind, &target,
           &display, &sess.revision, &sess.expires, &binding],
     ).await?;
     let id: Uuid = row.get(0);
     let expires: i64 = row.get(1);
     Ok(json!({
         "state":"pending", "id":id, "promptId":id, "expires":expires, "mode":sess.mode,
-        "transport":sess.transport, "url":format!("{}/_ddh/manage/{id}", sess.origin),
+        "url":format!("{}/_ddh/manage/{id}", sess.origin),
         "fallbackPollSupported":true,
     }))
 }

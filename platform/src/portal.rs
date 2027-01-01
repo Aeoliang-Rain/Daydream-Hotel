@@ -2,9 +2,9 @@
 //! password or session in its UI. A single form POST binds a new cookie
 //! jar to the activating Studio web login, without a ticket in any URL.
 use super::*;
-use axum::{body::Body, extract::Request, http::Method, response::Html};
-use hyper_util::rt::TokioIo;
-use reqwest::cookie::{CookieStore, Jar};
+use crate::forge::relay;
+use axum::{extract::Request, http::Method, response::Html};
+use reqwest::cookie::Jar;
 use std::net::SocketAddr;
 use tokio::time::timeout;
 const DENIED: Fault = Fault(403, "COMMUNITY_DENIED");
@@ -62,15 +62,7 @@ impl Portal {
         Ok((grant, session))
     }
     fn hotel(&self, s: &Site, session: &Session) -> Res<reqwest::RequestBuilder> {
-        let packed = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&(s.instance, &session.subject, session.expires))
-                .map_err(|_| DENIED)?,
-        );
-        Ok(s.http
-            .get(format!("{}/private/forge-ui", s.upstream))
-            .header("x-hotel-key", &s.key)
-            .header("x-hotel-community", packed)
-            .header("x-hotel-forge-site", &self.origin))
+        community::hotel(s, session, Some(&self.origin), Method::GET)
     }
 }
 fn independent(origin: &str, studio: &str, auth: &str) -> bool {
@@ -307,141 +299,43 @@ async fn forward(State(s): State<Shared>, mut request: Request) -> Res<Response>
     let key = digest(cookie(h, COOKIE)?.as_bytes());
     let (g, session) = p.current(&key, &s)?;
     let jar = g.jar.ok_or(DENIED)?;
-    let lease = session
-        .community
-        .acquire(Duration::from_secs(g.deadline.saturating_sub(now())))
-        .ok_or(Fault(429, "COMMUNITY_LIMIT"))?;
-    let socket = h.contains_key(header::UPGRADE);
-    if socket
-        && !h
-            .get(header::UPGRADE)
-            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
-    {
-        return Err(DENIED);
-    }
-    let incoming = socket.then(|| hyper::upgrade::on(&mut request));
-    let (mut parts, body) = request.into_parts();
-    let uri = parts.uri.path_and_query().ok_or(DENIED)?.as_str();
-    let url = web_url(&p.origin)?.join(uri).map_err(|_| DENIED)?;
-    if url.origin().ascii_serialization() != p.origin || url.path() != parts.uri.path() {
-        return Err(DENIED);
-    }
-    let mut headers = allowed_headers(&parts.headers);
-    if let Some(cookies) = jar.cookies(&url) {
-        headers.insert(header::COOKIE, cookies);
-    }
-    if socket {
-        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
-    }
-    parts.headers = headers;
-    parts.version = axum::http::Version::HTTP_11;
-    let body = timeout(
-        Duration::from_secs(20),
-        axum::body::to_bytes(body, 16 * 1024 * 1024),
-    )
-    .await
-    .map_err(|_| DENIED)?
-    .map_err(|_| Fault(413, "COMMUNITY_LIMIT"))?;
-    let outbound = p.hotel(&s, &session)?
-        .version(axum::http::Version::HTTP_11)
-        .header(header::CONNECTION, "Upgrade")
-        .header(header::UPGRADE, tls_channel::PROTOCOL);
-    let upgrade = web::execute(&s,session.web_route.as_ref(),outbound).await?;
-    if upgrade.status() != StatusCode::SWITCHING_PROTOCOLS || !tls_channel::accepts(upgrade.headers()) {
-        return Err(DENIED);
-    }
-    let stream = upgrade.upgrade().await.map_err(|_|DENIED)?;
-    p.current(&key, &s)?;
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| DENIED)?;
-    let (tx, rx) =
-        tokio::sync::oneshot::channel::<(hyper::upgrade::OnUpgrade, hyper::upgrade::OnUpgrade)>();
+    let lease = session.community.lease(g.deadline)?;
+    let socket = if h.contains_key(header::UPGRADE) {
+        Some(relay::Socket::take(&mut request)?)
+    } else {
+        None
+    };
+    *request.headers_mut() = allowed_headers(request.headers());
     let site = s.clone();
     let active = key.clone();
-    tokio::spawn(lease.run(async move {
-        let worker = async {
-            if connection.with_upgrades().await.is_ok()
-                && let Ok((a, b)) = rx.await
-                && let (Ok(a), Ok(b)) = tokio::join!(a, b)
-            {
-                let _ =
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
-            }
-        };
-        let ended = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                if !site
-                    .portal
-                    .as_ref()
-                    .is_some_and(|v| v.current(&active, &site).is_ok())
-                {
-                    return;
+    let monitor = async move {
+        lease
+            .run(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if !site
+                        .portal
+                        .as_ref()
+                        .is_some_and(|v| v.current(&active, &site).is_ok())
+                    {
+                        return;
+                    }
                 }
-            }
-        };
-        tokio::select! {_=worker=>{},_=ended=>{}}
-    }));
-    let mut response = timeout(
-        Duration::from_secs(20),
-        sender.send_request(Request::from_parts(parts, Body::from(body))),
-    )
+            })
+            .await;
+    };
+    relay::monitored(monitor, async {
+        let result =
+            community::forward(&s, &session, &p.origin, &jar, request, socket, false).await?;
+        p.current(&key, &s)?;
+        Ok(result)
+    })
     .await
-    .map_err(|_| DENIED)?
-    .map_err(|_| DENIED)?;
-    p.current(&key, &s)?;
-    jar.set_cookies(
-        &mut response.headers().get_all(header::SET_COOKIE).iter(),
-        &url,
-    );
-    let h = response.headers_mut();
-    h.remove(header::SET_COOKIE);
-    h.remove(header::TRANSFER_ENCODING);
-    h.insert(
-        "cross-origin-opener-policy",
-        HeaderValue::from_static("same-origin"),
-    );
-    h.insert(
-        "cross-origin-resource-policy",
-        HeaderValue::from_static("same-origin"),
-    );
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        tx.send((incoming.ok_or(DENIED)?, hyper::upgrade::on(&mut response)))
-            .map_err(|_| DENIED)?;
-    } else {
-        response.headers_mut().remove(header::CONNECTION);
-    }
-    Ok(response.map(Body::new))
 }
 fn allowed_headers(incoming: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (k, v) in incoming {
-        if matches!(
-            k.as_str(),
-            "host"
-                | "origin"
-                | "referer"
-                | "upgrade"
-                | "sec-websocket-key"
-                | "sec-websocket-version"
-                | "sec-websocket-protocol"
-                | "accept"
-                | "accept-language"
-                | "content-type"
-                | "user-agent"
-                | "range"
-                | "if-range"
-                | "if-none-match"
-                | "if-modified-since"
-                | "x-csrf-token"
-                | "x-csrf"
-                | "x-requested-with"
-                | "sec-fetch-site"
-                | "sec-fetch-mode"
-                | "sec-fetch-dest"
-                | "sec-fetch-user"
-        ) {
+        if forge::web::allowed_header(k.as_str()) {
             out.append(k, v.clone());
         }
     }

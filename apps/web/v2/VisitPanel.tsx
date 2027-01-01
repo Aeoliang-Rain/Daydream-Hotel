@@ -640,25 +640,30 @@ function AccountVisitPanel({ account }: { account: Account }) {
         if (res.url !== "./client/permissions") throw Error("LOCAL_UNAVAILABLE");
         const url = new URL(res.url, location.href);
         if (url.origin !== location.origin) throw Error("LOCAL_UNAVAILABLE");
-        showLocalPage(url.href);
-        try {
-          const info = await fetch("./client/info", {
-            signal: pending.signal,
-            redirect: "error",
-            credentials: "same-origin",
-            cache: "no-store",
-          });
-          if (!info.ok) throw Error("LOCAL_UNAVAILABLE");
-          const config = await info.json();
+        const info = await fetch("./client/info", {
+          signal: pending.signal,
+          redirect: "error",
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!info.ok) throw Error("LOCAL_UNAVAILABLE");
+        const config = await info.json();
+        pending.signal.throwIfAborted();
+        if (config.webIsolation === "firefox-container" && config.approvalOrigin === url.origin) {
+          const login = await import("./web-login");
           pending.signal.throwIfAborted();
-          if (config.webIsolation === "firefox-container") {
-            const login = await import("./web-login");
-            pending.signal.throwIfAborted();
-            await login.openIsolatedPrompt(url);
-          } else window.open(url.href, "_blank", "noopener,noreferrer");
-        } catch {
-          // The link below opens this same isolated, server-rendered page.
-        }
+          await login.openIsolatedPrompt(url);
+        } else if (
+          config.webIsolation === "separate-origin" &&
+          new URL(config.approvalOrigin).hostname !== url.hostname
+        ) {
+          showLocalPage(url.href);
+          try {
+            window.open(url.href, "_blank", "noopener,noreferrer");
+          } catch {
+            // The link below opens this same server-rendered page.
+          }
+        } else throw Error("LOCAL_UNAVAILABLE");
         const end = Date.now() + 120_000;
         while (!res.changed && (!res.state || res.state === "pending") && Date.now() < end) {
           await new Promise((resolve) => window.setTimeout(resolve, 1000));
@@ -850,12 +855,17 @@ function AccountVisitPanel({ account }: { account: Account }) {
           管理本机权限
         </Button>
         {localPage && (
-          <>
-            <a href={localPage} target="_blank" rel="noopener noreferrer">
-              重新打开本机权限页
-            </a>
-            <Button onClick={() => localPending.current?.abort()}>结束等待并刷新</Button>
-          </>
+          <a
+            href={localPage}
+            target="_blank"
+            rel="noopener noreferrer"
+            referrerPolicy="no-referrer"
+          >
+            重新打开本机权限页
+          </a>
+        )}
+        {localManaging && (
+          <Button onClick={() => localPending.current?.abort()}>结束等待并刷新</Button>
         )}
         {localManaging && (
           <output className={styles.inlineSpinner} aria-live="polite">

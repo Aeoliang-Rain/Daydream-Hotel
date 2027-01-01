@@ -790,7 +790,16 @@ const finishAccount = () => {
   byId("hint").textContent = "请关闭此窗口并返回客户端。使用酒店服务需要重新登录。";
 };
 async function accountRequest(payload) {
-  const r = await send("hotel/account", payload);
+  let request;
+  try {
+    request = send("hotel/account", payload);
+  } finally {
+    // send serializes synchronously. Retain only the non-secret operation
+    // description while waiting for the remote identity service.
+    if (typeof payload.password !== "boolean") delete payload.password;
+    delete payload.otp;
+  }
+  const r = await request;
   if (!r.ok) throw Error(String(r.status));
   return await r.json();
 }
@@ -930,7 +939,7 @@ byId("profileCommit").onclick = () => {
       accountMessage(
         e.message === "429"
           ? "操作频繁，请稍后重新核对。"
-          : payload.password
+          : !payload.names
             ? "未确认密码修改成功。请核对当前密码、酒店密码规则及会话状态，再重新登录。"
             : "请刷新并核对姓名和酒店要求，资料可能已变更。",
       );
@@ -1095,9 +1104,8 @@ byId("authorizeChange").onclick = () => {
     accountMessage("请再次输入账号密码。");
     return;
   }
-  void inAccount(async () =>
-    nextStep(await accountRequest({ action: "begin", name, task: edit.task, password })),
-  );
+  const request = { action: "begin", name, task: edit.task, password };
+  void inAccount(async () => nextStep(await accountRequest(request)));
 };
 byId("confirmEmail").onclick = () => {
   const otp = byId("checkCode").value.replace(/\s/g, "");

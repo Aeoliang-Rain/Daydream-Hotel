@@ -877,8 +877,6 @@ pub(super) async fn resolve_staged_decision(
     decision: Option<LocalLoginDecision>,
     now_secs: u64,
 ) -> HandshakeResolution {
-    #[cfg(windows)]
-    let mut auth_browser_to_close: Option<std::sync::Arc<crate::SpawnedBrowser>> = None;
     let (resolution, revoke_target, should_focus) = {
         let mut guard = s.connection.lock().await;
         let Some(current) = guard.as_mut() else {
@@ -939,10 +937,6 @@ pub(super) async fn resolve_staged_decision(
         match &resolution {
             HandshakeResolution::Confirmed { policy } => {
                 let staged = current.staged.take().unwrap();
-                #[cfg(windows)]
-                {
-                    auth_browser_to_close = staged.auth_browser;
-                }
                 #[cfg(any(windows, target_os = "android"))]
                 {
                     current.automation.complete_login(staged.tool);
@@ -959,14 +953,7 @@ pub(super) async fn resolve_staged_decision(
                 cloud_session_to_revoke,
                 ..
             } => {
-                #[cfg(windows)]
-                {
-                    auth_browser_to_close = current.staged.take().and_then(|st| st.auth_browser);
-                }
-                #[cfg(not(windows))]
-                {
-                    current.staged = None;
-                }
+                current.staged = None;
                 current.session = None;
                 current.visit = None;
                 current.privacy = None;
@@ -993,9 +980,6 @@ pub(super) async fn resolve_staged_decision(
     }
     #[cfg(windows)]
     {
-        if let Some(browser) = auth_browser_to_close {
-            browser.close();
-        }
         if should_focus {
             let _ = crate::system_verification::focus_window(s.port);
         }
@@ -2391,7 +2375,6 @@ Connection: close\r\n\r\n"
                 .args(crate::EDGE_UI_ARGS)
                 .arg(format!("--user-data-dir={}", profile.display()))
                 .arg(format!("--app={bootstrap_url}")),
-            None,
         )
         .map_err(|_| {
             let _ = std::fs::remove_dir_all(&profile);

@@ -2,6 +2,7 @@
 // gateway and the hotel. Initial choices never replace normal business
 // grants, the local module, an authenticated login, or personal approval.
 import { confirmWeb } from "./checks/web-confirm.mjs";
+import { callback, operation, unpack } from "./checks/native-interaction.mjs";
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import {
@@ -67,10 +68,12 @@ function rawHttp({ port, path, method = "GET", headers = {}, body = undefined })
     const req = httpRequest({ hostname: "127.0.0.1", port, path, method, headers }, async (res) => {
       const chunks = [];
       for await (const chunk of res) chunks.push(chunk);
-      const text = Buffer.concat(chunks).toString("utf8");
+      const bytes = Buffer.concat(chunks);
+      const text = bytes.toString("utf8");
       resolveReq({
         status: res.statusCode,
         headers: res.headers,
+        bytes,
         text,
         json: () => (text ? JSON.parse(text) : {}),
       });
@@ -78,6 +81,17 @@ function rawHttp({ port, path, method = "GET", headers = {}, body = undefined })
     req.on("error", rejectReq);
     req.end(body);
   });
+}
+
+async function nativePage(port, origin, route, credentials, path, options) {
+  const outer = await rawHttp({
+    port, path: route, ...operation(origin, credentials, path, options),
+  });
+  const result = await unpack(new Response(outer.bytes, { status: outer.status, headers: outer.headers }));
+  return {
+    ...result,
+    headers: { ...Object.fromEntries(result.headers), "set-cookie": result.headers.getSetCookie() },
+  };
 }
 
 function cookiePair(setCookieHeaders, prefix) {
@@ -346,6 +360,7 @@ async function runSuite() {
       KEY_ADMIN: hotelKeys.admin,
       KEY_STUDIO: hotelKeys.studio,
       KEY_TRAVELER: hotelKeys.traveler,
+      HOTEL_INITIAL_LOGIN_MODES: "external,internal",
     },
     "/ready",
   );
@@ -755,6 +770,7 @@ async function runSuite() {
     cloudAllowed = [],
     checkPrivateProvider = false,
     native = false,
+    internal = false,
     loginTool = undefined,
     email = "alice@example.test",
     dropIdentityReceipt = false,
@@ -767,6 +783,10 @@ async function runSuite() {
       "content-type": "application/json",
     };
     if (native) loginHeaders["x-loopback-port"] = "54321";
+    if (internal) {
+      assert(native);
+      loginHeaders["sec-daydream-native"] = "1";
+    }
     if (loginTool) {
       loginHeaders["x-hotel-login-tool"] = Buffer.from(JSON.stringify(loginTool)).toString(
         "base64url",
@@ -774,54 +794,48 @@ async function runSuite() {
     }
     const startRes = await rawHttp({
       port: clientPort,
-      path: "/client/login?mode=external",
+      path: "/client/login?mode=" + (internal ? "internal" : "external"),
       method: "POST",
       headers: loginHeaders,
       body: JSON.stringify({ legal }),
     });
-    assert.equal(startRes.status, 200, `login start failed: ${startRes.text}`);
+    assert.equal(startRes.status, 200);
     const pendingCookie = cookiePair(
       startRes.headers["set-cookie"],
       `__Host-ddh-${product}-pending=`,
     );
     assert(pendingCookie, "missing pending cookie");
-    const ticketUrl = new URL(startRes.json().authorize);
-
-    const launchRes = await rawHttp({
-      port: identityPort,
-      path: ticketUrl.pathname + ticketUrl.search,
-      method: "GET",
-      headers: { host: identityHost },
-    });
-    assert.equal(launchRes.status, 303, `identity launch failed: ${launchRes.text}`);
+    const { authorize, nativeProof, nativeState } = startRes.json();
+    if (internal) assert(/^[\w-]{43}$/.test(nativeProof));
+    else assert.equal(nativeProof, undefined);
+    const ticketUrl = new URL(authorize);
+    assert.equal(ticketUrl.origin, identityOrigin);
+    const identity = (path, headers = {}, data) => {
+      const options = data === undefined ? { headers } : {
+        method: "POST", headers: { ...headers, origin: identityOrigin, "x-hotel-identity": "1",
+          "content-type": "application/json" }, body: JSON.stringify(data),
+      };
+      return internal
+        ? nativePage(clientPort, origin, "/client/identity",
+          { cookie: pendingCookie, "x-hotel-interaction": nativeProof }, path, options)
+        : rawHttp({ port: identityPort, path, ...options, headers: { host: identityHost, ...options.headers } });
+    };
+    const launchRes = await identity(ticketUrl.pathname + ticketUrl.search);
+    assert.equal(launchRes.status, 303);
     const idCookie = cookiePair(launchRes.headers["set-cookie"], "__Host-ddh-identity=");
     assert(idCookie, "missing identity gate cookie");
     const authUrl = new URL(launchRes.headers.location);
 
-    const getAuthRes = await rawHttp({
-      port: identityPort,
-      path: authUrl.pathname + authUrl.search,
-      method: "GET",
-      headers: { host: identityHost, cookie: idCookie },
-    });
+    assert.equal(authUrl.origin, identityOrigin);
+    const getAuthRes = await identity(authUrl.pathname + authUrl.search, { cookie: idCookie });
     assert.equal(getAuthRes.status, 200, `identity GET authorize failed: ${getAuthRes.status}`);
 
     let cbUrl;
     let privacyCookie;
     if (checkPrivateProvider) {
-      const blocked = await rawHttp({
-        port: identityPort,
-        path: "/auth/v1/hotel/provider",
-        method: "POST",
-        headers: {
-          host: identityHost,
-          origin: identityOrigin,
-          cookie: idCookie,
-          "x-hotel-identity": "1",
-        },
-      });
+      const blocked = await identity("/auth/v1/hotel/provider", { cookie: idCookie }, {});
       assert.equal(blocked.status, 403);
-      assert.equal(blocked.headers["set-cookie"], undefined);
+      assert(!blocked.headers["set-cookie"]?.length);
       assert.equal(blocked.headers.location, undefined);
     }
     {
@@ -833,23 +847,17 @@ async function runSuite() {
         cloudAllowed,
       };
       if (cloudAllowed.includes("cloudPrivacyRead")) submitPayload.cloudPrivacy = true;
-      const postAuthRes = await rawHttp({
-        port: identityPort,
-        path: "/auth/v1/oidc/authorize",
-        method: "POST",
-        headers: {
-          host: identityHost,
-          origin: identityOrigin,
-          cookie: idCookie,
-          "x-hotel-identity": "1",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(submitPayload),
-      });
-      assert.equal(postAuthRes.status, 202, `identity POST authorize failed: ${postAuthRes.text}`);
+      const postAuthRes = await identity("/auth/v1/oidc/authorize", { cookie: idCookie }, submitPayload);
+      assert.equal(postAuthRes.status, 202);
       privacyCookie = cookiePair(postAuthRes.headers["set-cookie"], "__Host-ddh-privacy-");
-      assert(privacyCookie, "missing privacy browser cookie from identity");
+      if (internal) assert.equal(privacyCookie, undefined);
+      else assert(privacyCookie, "missing privacy browser cookie from identity");
       cbUrl = new URL(postAuthRes.json().callback);
+      if (native) {
+        assert.equal(cbUrl.origin, "http://127.0.0.1:54321");
+        assert.equal(cbUrl.pathname, "/client/callback");
+        assert(cbUrl.searchParams.get("state") === nativeState);
+      }
     }
     if (dropIdentityReceipt) {
       const handle = pendingCookie.split("=")[1];
@@ -869,13 +877,20 @@ async function runSuite() {
       );
     }
 
-    const cbRes = await rawHttp({
-      port: clientPort,
-      path: `/client/callback${cbUrl.search}`,
-      method: "GET",
-      headers: { cookie: pendingCookie },
+    const cbRes = await rawHttp(internal ? {
+      port: clientPort, path: "/client/native-callback",
+      ...callback(origin, pendingCookie, nativeProof, cbUrl.searchParams),
+    } : {
+      port: clientPort, path: `/client/callback${cbUrl.search}`, headers: { cookie: pendingCookie },
     });
-    assert.equal(cbRes.status, 303, `client callback failed: ${cbRes.text}`);
+    if (internal && dropIdentityReceipt) {
+      assert.equal(cbRes.status, 403);
+      assert(!cbRes.headers["x-hotel-visit"] && !cbRes.headers["x-hotel-privacy"]);
+      for (const phase of ["staged", "confirm", "session"])
+        assert(!cookiePair(cbRes.headers["set-cookie"], `__Host-ddh-${product}-${phase}=`));
+      return;
+    }
+    assert.equal(cbRes.status, 303);
     let sessionCookie = cookiePair(cbRes.headers["set-cookie"], `__Host-ddh-${product}-session=`);
     const visitGuard = cbRes.headers["x-hotel-visit"];
     const privacyGuard = cbRes.headers["x-hotel-privacy"];
@@ -893,7 +908,7 @@ async function runSuite() {
       if (privacyGuard) headers["x-hotel-privacy"] = privacyGuard;
       const next = (path) => rawHttp({ port: clientPort, path, method: "POST", headers });
       const summary = await next("/client/native-summary");
-      assert.equal(summary.status, 200, summary.text);
+      assert.equal(summary.status, 200);
       assert.equal(summary.json().product, product);
       headers.cookie = cookiePair(summary.headers["set-cookie"], `__Host-ddh-${product}-confirm=`);
       assert(headers.cookie, "missing local confirmation receipt");
@@ -940,8 +955,30 @@ async function runSuite() {
 
     async function decide(opened, fields, action = payActionName) {
       assert.equal(opened.state, "pending");
-      const managePath = new URL(opened.url).pathname;
-      const getRes = await rawHttp({
+      const target = new URL(opened.url);
+      assert.equal(target.origin, identityOrigin);
+      const managePath = target.pathname;
+      assert.equal(managePath, "/_ddh/manage/" + opened.id);
+      const credentials = {
+        cookie: sessionCookie, "x-hotel-privacy": privacyGuard, "x-hotel-prompt": opened.id,
+      };
+      const read = (proof) => rawHttp({
+        port: clientPort, path: "/client/privacy",
+        ...operation(origin, proof, managePath),
+      });
+      if (internal) {
+        assert.equal(opened.mode, "internal");
+        for (const proof of [
+          { cookie: sessionCookie, "x-hotel-prompt": opened.id },
+          { ...credentials, "x-hotel-privacy": visitGuard },
+          { ...credentials, "x-hotel-prompt": uuid() },
+        ]) assert.equal((await read(proof)).status, 403);
+        const direct = await rawHttp({ port: identityPort, path: managePath, headers: { host: identityHost } });
+        assert.equal(direct.status, 403);
+      }
+      const getRes = internal
+        ? await nativePage(clientPort, origin, "/client/privacy", credentials, managePath)
+        : await rawHttp({
         port: identityPort,
         path: managePath,
         method: "GET",
@@ -966,26 +1003,33 @@ async function runSuite() {
           assert(getRes.text.includes("10"));
         }
       }
-      const postRes = await rawHttp({
-        port: identityPort,
-        path: managePath,
+      const form = {
         method: "POST",
         headers: {
-          host: identityHost,
           origin: identityOrigin,
-          cookie: privacyCookie,
-          "sec-fetch-site": "same-origin",
-          "sec-fetch-dest": "document",
           "content-type": "application/x-www-form-urlencoded",
         },
         body: new URLSearchParams({
           csrf: csrfMatch[1],
           ...fields,
         }).toString(),
-      });
+      };
+      const postRes = internal
+        ? await nativePage(clientPort, origin, "/client/privacy", credentials, managePath, form)
+        : await rawHttp({
+            port: identityPort, path: managePath, ...form,
+            headers: { ...form.headers, host: identityHost, cookie: privacyCookie,
+              "sec-fetch-site": "same-origin", "sec-fetch-dest": "document" },
+          });
       assert.equal(postRes.status, 200, `POST /_ddh/manage failed: ${postRes.status}`);
       const checkRes = await rpc("checkManagePrompt", { prompt: opened.id }, 200);
       assert.equal(checkRes.state, fields.op === "cancel" ? "cancelled" : "completed");
+      if (internal) {
+        const duplicate = await rawHttp({
+          port: clientPort, path: "/client/privacy", ...operation(origin, credentials, managePath, form),
+        });
+        assert([403, 410].includes(duplicate.status), "used prompt was not rejected");
+      }
       return checkRes.actionTaken;
     }
 
@@ -1003,7 +1047,8 @@ async function runSuite() {
         method: "POST",
         headers: baseHeaders(false),
       });
-      assert.ok([200, 204].includes(res.status), `logout failed: ${res.status} ${res.text}`);
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.json(), { signedOut: true, revoked: true });
     }
 
     return { me, native, visitGuard, privacyGuard, rpc, decide, revokeOnManage, logout };
@@ -1379,6 +1424,26 @@ async function runSuite() {
   console.log("R1 Phase nativePresets OK: five cloud selections, business grants and native guards");
   await checkRevocation(true);
   console.log("R1 Phase nativeRevocation OK: scope and full revocation preserve independent grants");
+  // Keep the external login cases above. The internal client has no
+  // browser approval cookie and must use its own product for every page.
+  const embedded = await loginViaClient({
+    native: true, internal: true, preset: "custom", cloudAllowed: ["payment"],
+  });
+  assert.deepEqual(embedded.me.loginChoices.cloudAllowed, ["payment"]);
+  await requireLogin(embedded, { stripNativeHeaders: true });
+  const embeddedBook = await launch(embedded, payCtx);
+  await chargeOnce(embedded, embeddedBook, true);
+  assert.deepEqual(await embedded.revokeOnManage("payment"), []);
+  await chargeOnce(embedded, embeddedBook);
+  await embedded.logout();
+  await loginViaClient({ native: true, internal: true, dropIdentityReceipt: true });
+  const internalStudio = await loginViaClient({
+    product: "studio", native: true, internal: true, preset: "custom", cloudAllowed: ["studioPublish"],
+  });
+  assert.deepEqual(internalStudio.me.loginChoices.cloudAllowed, ["studioPublish"]);
+  assert.deepEqual(await internalStudio.revokeOnManage("studioPublish"), []);
+  await internalStudio.logout();
+  console.log("R1 Phase internalApproval OK: isolated traveler and studio decisions, replay, revoke and logout");
   await seed.logout();
 
   const publishData = (digest) => ({

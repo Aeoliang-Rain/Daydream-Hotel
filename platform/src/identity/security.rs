@@ -101,7 +101,7 @@ enum Action {
     Begin {
         task: String,
         name: Option<String>,
-        password: Option<String>,
+        password: Option<SecretText>,
     },
     Continue {
         id: String,
@@ -182,6 +182,9 @@ impl<'a> Caller<'a> {
     }
     async fn request(&self, method: Method, api: &str, payload: Option<Value>) -> Res<Value> {
         if now() >= self.l.expires {
+            if let Some(mut data) = payload {
+                access::clear(&mut data);
+            }
             return Err(bad());
         }
         let path = if matches!(
@@ -610,9 +613,9 @@ pub(super) async fn run(
             let password = password
                 .filter(|s| !s.is_empty() && s.chars().count() <= 1024)
                 .ok_or_else(bad)?;
-            return caller
-                .perform(account, task, json!({"password":password}))
-                .await;
+            let mut proof = json!({});
+            proof["password"] = password.into_field();
+            return caller.perform(account, task, proof).await;
         }
         if password.is_some() {
             return Err(failed());

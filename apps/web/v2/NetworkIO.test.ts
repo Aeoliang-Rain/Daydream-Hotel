@@ -15,7 +15,7 @@ const identity = {
   version: "0.1.0",
   digest: "digest",
   epoch: 4,
-  hostSdkVersion: "0.6.0",
+  hostSdkVersion: "0.7.0",
 };
 const binding = () => ({ session: "current", channel: "local-channel" });
 const address = "https://1.1.1.1/weather";

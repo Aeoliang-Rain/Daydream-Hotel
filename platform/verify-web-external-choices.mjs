@@ -5,8 +5,8 @@
 //    callers via `info_cache`).
 // 3. Unified 180s ticket TTL (`ticketExpiresAt`) and 300s login expiry (`loginExpiresAt`) on
 //    `/private/grant` and `/client/login`.
-// 4. Startup configuration diagnostics and explicit 503 error codes when `HOTEL_VISIT_KEY` lacks
-//    `PRIVACY_HOTEL_ENTRY`/`HOTEL_ENTRY` or `NATIVE_IDENTITY_TRANSPORT=tunnel` lacks identity TLS.
+// 4. Startup diagnostics and refusal of interactive approvals when `HOTEL_VISIT_KEY` lacks
+//    `PRIVACY_HOTEL_ENTRY`/`HOTEL_ENTRY`.
 import { confirmWeb, reviewLocal } from "./checks/web-confirm.mjs";
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
@@ -32,7 +32,7 @@ import { sourceFixture } from "./checks/verify-source.mjs";
 const dbUrl = process.env.TEST_DATABASE_URL;
 assert(
   /^postgres(?:ql)?:\/\/[^/]+@127\.0\.0\.1:\d+\/daydream_test$/.test(dbUrl ?? ""),
-  `TEST_DATABASE_URL must target local daydream_test: ${dbUrl}`,
+  "TEST_DATABASE_URL must target local daydream_test",
 );
 const binaries = resolve(process.argv[2]);
 const root = mkdtempSync(join(tmpdir(), "ddh-web-ext-"));
@@ -352,6 +352,13 @@ async function run() {
     IDENTITY_WEB_CALLBACK_TRAVELER: `${travelerOrigin}/client/callback`,
     IDENTITY_UI: "hotel",
   });
+  await registry.setup();
+  await db.query(
+    "insert into traveler(subject,name,operator,creator) values ('alice','Alice',true,true),('bob','Bob',false,false)",
+  );
+  const legal = agreement(await verifyLegal({ db, rpc: directRpc }));
+  await readyAccounts(db);
+
   await startBin(
     "traveler",
     travelerPort,
@@ -375,13 +382,6 @@ async function run() {
     "/client/info",
   );
 
-  await registry.setup();
-  await db.query(
-    "insert into traveler(subject,name,operator,creator) values ('alice','Alice',true,true),('bob','Bob',false,false)",
-  );
-  const legal = agreement(await verifyLegal({ db, rpc: directRpc }));
-  await readyAccounts(db);
-
   // 1. Cold unauthenticated /client/info reports authenticated=false, hasAccounts=false.
   const coldInfo = await rawHttp({ port: travelerPort, path: "/client/info" });
   assert.equal(coldInfo.status, 200);
@@ -403,6 +403,9 @@ async function run() {
   });
   assert.equal(startRes.status, 200, startRes.text);
   const startBody = startRes.json();
+  assert.equal(startBody.mode, "external");
+  assert.equal(startBody.loginRevision, coldInfo.json().loginRevision);
+  assert(!Object.hasOwn(startBody, "nativeProof") && !Object.hasOwn(startBody, "nativeState"));
   const ticketDelta = startBody.ticketExpiresAt - beforeStart;
   const loginDelta = startBody.loginExpiresAt - beforeStart;
   assert(
@@ -529,7 +532,15 @@ async function run() {
   const manage = await callRpc("openCloudManage", { kind: "login" }, me1.context);
   assert.equal(manage.state, "pending");
   assert.equal(manage.mode, "external");
+  assert.equal(manage.url, `${identityOrigin}/_ddh/manage/${manage.id}`);
+  assert(!Object.hasOwn(manage, "transport"));
   const managePath = new URL(manage.url).pathname;
+  const missingSession = await rawHttp({
+    port: identityPort,
+    path: managePath,
+    headers: { host: identityHost, "sec-fetch-dest": "document" },
+  });
+  assert.equal(missingSession.status, 403);
   const manageGet = await rawHttp({
     port: identityPort,
     path: managePath,
@@ -616,12 +627,11 @@ async function run() {
     origin: identityOrigin,
     product: "traveler",
     webCallback: `${travelerOrigin}/client/callback`,
-    tls: false,
     visitKeyConfigured: true,
     privacyEntryConfigured: true,
   });
 
-  // Misconfigured identity: HOTEL_VISIT_KEY set WITHOUT PRIVACY_HOTEL_ENTRY/HOTEL_ENTRY & NO TLS.
+  // A signing key alone does not configure the private approval service.
   const badId = await startBin(
     "identity",
     badIdentityPort,
@@ -649,7 +659,6 @@ async function run() {
     origin: badIdentityOrigin,
     product: "traveler",
     webCallback: null,
-    tls: false,
     visitKeyConfigured: true,
     privacyEntryConfigured: false,
   });
@@ -667,7 +676,7 @@ async function run() {
   assert.equal(unconfiguredManage.status, 503, unconfiguredManage.text);
   assert.equal(unconfiguredManage.json().error, "PRIVACY_HOTEL_ENTRY_UNCONFIGURED");
 
-  // Misconfigured traveler: NATIVE_IDENTITY_TRANSPORT=tunnel against identity without TLS.
+  // Native internal login must fail closed when cloud approval is unavailable.
   const badTraveler = await startBin(
     "traveler",
     badTravelerPort,
@@ -683,25 +692,15 @@ async function run() {
       OIDC_TOKEN: `http://127.0.0.1:${oidcPort}/token`,
       OIDC_JWKS: `http://127.0.0.1:${oidcPort}/jwks`,
       AUTH_METHODS: "internal,external",
-      NATIVE_IDENTITY_TRANSPORT: "tunnel",
     },
     "/client/info",
     true,
   );
-  // Wait briefly for the async startup readiness probe to emit both warnings.
+  // Wait briefly for the asynchronous startup readiness probe.
   for (let i = 0; i < 30; i++) {
-    if (
-      badTraveler.stderr().includes("IDENTITY_TLS_MISMATCH") &&
-      badTraveler.stderr().includes("IDENTITY_PRIVACY_ENTRY_MISSING")
-    ) {
-      break;
-    }
+    if (badTraveler.stderr().includes("IDENTITY_PRIVACY_ENTRY_MISSING")) break;
     await delay(100);
   }
-  assert(
-    badTraveler.stderr().includes("IDENTITY_TLS_MISMATCH"),
-    `expected IDENTITY_TLS_MISMATCH warning, got: ${badTraveler.stderr()}`,
-  );
   assert(
     badTraveler.stderr().includes("IDENTITY_PRIVACY_ENTRY_MISSING"),
     `expected IDENTITY_PRIVACY_ENTRY_MISSING warning, got: ${badTraveler.stderr()}`,
@@ -709,7 +708,7 @@ async function run() {
   const affected = await rawHttp({ port: badTravelerPort, path: "/client/info" });
   assert.equal(affected.status, 200);
   assert.deepEqual(affected.json().modes, ["external"]);
-  const tunnelStartFail = await rawHttp({
+  const unavailable = await rawHttp({
     port: badTravelerPort,
     path: "/client/login?mode=internal",
     method: "POST",
@@ -717,13 +716,14 @@ async function run() {
       origin: travelerOrigin,
       "x-daydream": "4",
       "x-loopback-port": "54321",
-      "x-identity-transport": "tunnel",
+      "sec-daydream-native": "1",
       "content-type": "application/json",
     },
     body: JSON.stringify({ legal }),
   });
-  assert.equal(tunnelStartFail.status, 503, tunnelStartFail.text);
-  assert.equal(tunnelStartFail.json().error, "IDENTITY_TLS_NOT_CONFIGURED");
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.json().error, "GATEWAY_UNAVAILABLE");
+  assert.equal(unavailable.headers["set-cookie"], undefined);
 
   console.log(
     "Web external custom+cloudPrivacyRead persistence, /client/info authenticated isolation, 180s ticket TTL, and B5 startup diagnostics passed",

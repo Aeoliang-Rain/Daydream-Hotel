@@ -11,7 +11,7 @@ const identity = {
   digest: "a".repeat(64),
   version: "0.1.0",
   epoch: 1,
-  hostSdkVersion: "0.6.0",
+  hostSdkVersion: "0.7.0",
 };
 const device = {
   instanceId: account.instance,

@@ -247,9 +247,9 @@ foreach ($format in 'msi', 'exe') {
                 preview = $preview
                 title = $label + $(if ($preview) { ' Preview' } else { '' })
                 dialog = $label + $(if ($preview) { ' · 预览' } else { '' })
-                product = $entry[0]; name = $name; version = "0.3.2$suffix"
+                product = $entry[0]; name = $name; version = "0.3.3$suffix"
                 home = $homeDir; exe = $entry[2] + $suffix + '.exe'
-                file = Join-Path $dist "$($entry[0])-win-x64-0.3.2$suffix.$format"
+                file = Join-Path $dist "$($entry[0])-win-x64-0.3.3$suffix.$format"
                 fixture = Join-Path $fixtures "$($entry[0])-win-x64-0.2.1$suffix.$format"
             }
         }
@@ -260,12 +260,12 @@ foreach ($format in 'msi', 'exe') {
         if ($before.Count -ne 1 -or $before[0].DisplayVersion -notlike '0.2.*') {
             throw "Upgrade fixture did not install for $($item.name)"
         }
-        if ((Get-Content -LiteralPath (Join-Path $item.home BUILD))[1] -ne $item.version.Replace('0.3.2', '0.2.1')) {
+        if ((Get-Content -LiteralPath (Join-Path $item.home BUILD))[1] -ne $item.version.Replace('0.3.3', '0.2.1')) {
             throw "Unexpected starting payload for $($item.name)"
         }
     }
     $expected = @{}
-    foreach ($item in $items) { $expected[$item.name] = $item.version.Replace('0.3.2', '0.2.1') }
+    foreach ($item in $items) { $expected[$item.name] = $item.version.Replace('0.3.3', '0.2.1') }
     foreach ($item in $items) {
         Install-PackageFile $item.file
         $expected[$item.name] = $item.version

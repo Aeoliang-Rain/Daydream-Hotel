@@ -161,7 +161,7 @@ export async function verifyRecords({ rpc, db, builder, instance }) {
     sdk: 5,
     protocolVersion: 5,
     manifestVersion: 1,
-    hostSdkVersion: "0.6.0",
+    hostSdkVersion: "0.7.0",
   };
   assert.equal((await rpc("catalog")).find((x) => x.id === dream).manifest.managedRecords, true);
   for (const u of ["alice", "bob"]) {

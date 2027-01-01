@@ -22,7 +22,8 @@ bash platform/device/build.sh
 check_android_jni() {
   local library="$1" report="$2" method
   llvm-readelf --wide --dyn-symbols "$library" > "$report"
-  for method in HotelActivity_start HotelActivity_stop HotelActivity_windowSession SystemVerification_nativeBind NetworkMonitor_networkChanged; do
+  for method in HotelActivity_start HotelActivity_stop HotelActivity_windowSession SystemVerification_nativeBind NetworkMonitor_networkChanged \
+      ProtectedChannel_status ProtectedChannel_exchange ProtectedChannel_release; do
     awk -v symbol="Java_org_daydream_nativeapp_$method" '
       $4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" && $8 == symbol { found = 1 }
       END { exit !found }
@@ -53,8 +54,8 @@ package_candidates() {
   # Both channels use the same Vite output directory. Leave preview assets last.
   for channel in stable preview; do
     for product in "${products[@]}"; do
-      version=0.3.2
-      if [[ "$channel" == preview ]]; then version=0.3.2-preview; fi
+      version=0.3.3
+      if [[ "$channel" == preview ]]; then version=0.3.3-preview; fi
       VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
       web="apps/web/v2/dist/$product"
       test -s "$web/device/program.worker.js"
@@ -100,7 +101,7 @@ if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "
   testdir="$RUNNER_TEMP/ddh-emulator"
   mkdir "$testdir"
   for product in traveler admin; do
-    python3 platform/package-android.py "$product" 0.3.2-preview "apps/web/v2/dist/$product" \
+    python3 platform/package-android.py "$product" 0.3.3-preview "apps/web/v2/dist/$product" \
         "$testdir/$product-emulator-unsigned.apk" "$emulator_library" --emulator
   done
   (cd "$testdir" && sha256sum *.apk > SHA256SUMS)

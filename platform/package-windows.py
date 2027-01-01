@@ -40,6 +40,8 @@ def package(product, version, web, out, cli, *, fixture=False):
     exe = release / (binary + ".exe")
     shutil.copyfile(target / "release/daydream.exe", exe)
     shutil.copytree(web, stage / "web")
+    notices = "WEBVIEW2-NOTICES.txt"
+    shutil.copyfile(ROOT / "platform/host/windows" / notices, stage / notices)
     if f'data-product="{product}"' not in (stage / "web/index.html").read_text("utf8"):
         raise ValueError("Wrong frontend")
     (stage / "product.txt").write_text(product + "\n", encoding="ascii")
@@ -61,7 +63,7 @@ def package(product, version, web, out, cli, *, fixture=False):
         "productName": name, "identifier": identifier, "version": windows_version,
         "bundle": {
             "active": True, "publisher": "daydream", "icon": ["whale.ico"],
-            "resources": ["product.txt", "BUILD", "whale.ico", "web/"],
+            "resources": ["product.txt", "BUILD", "whale.ico", notices, "web/"],
             "windows": {
                 "allowDowngrades": False,
                 "webviewInstallMode": {"type": "skip"},
@@ -91,10 +93,10 @@ def package(product, version, web, out, cli, *, fixture=False):
 if __name__ == "__main__":
     cli = [shutil.which("pnpm.cmd"), "dlx", "@tauri-apps/cli@2.10.0"]
     product, version, web, out = sys.argv[1], sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
-    if version not in ("0.3.2", "0.3.2-preview"):
+    if version not in ("0.3.3", "0.3.3-preview"):
         raise ValueError("Unexpected version")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         fixtures = Path(os.environ["RUNNER_TEMP"]) / "platform-install-fixtures"
         fixtures.mkdir(exist_ok=True)
-        package(product, version.replace("0.3.2", "0.2.1"), web, fixtures, cli, fixture=True)
+        package(product, version.replace("0.3.3", "0.2.1"), web, fixtures, cli, fixture=True)
     package(product, version, web, out, cli)

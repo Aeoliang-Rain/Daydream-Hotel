@@ -17,6 +17,7 @@ const FLAGS: &[(&str, &str)] = &[
 ];
 
 pub(super) struct Stage {
+    cleanup: retirement::Guard,
     attempt: String,
     claimed: std::sync::atomic::AtomicBool,
     browser: Option<String>,
@@ -154,86 +155,149 @@ fn clear_attempt(s: &Site, r: &mut Response) {
 }
 
 pub(in crate::client) fn stage(
-    s: &Site, handle: &str, pending: Pending, session: Session, id: Uuid,
-    name: String, me: Value,
+    s: &Site,
+    handle: &str,
+    pending: Pending,
+    session: Session,
+    id: Uuid,
+    name: String,
+    me: Value,
+    cleanup: retirement::Guard,
 ) -> Res<Response> {
     ensure_web(s)?;
-    if !pending.web { return Err(DENIED); }
+    if !pending.web {
+        return Err(DENIED);
+    }
     // Once the callback owns the connection, the probe must not keep another
     // copy of its sensitive settings alive or be reusable for a second login.
-    s.web.retire_candidate(session.web_route.as_ref().ok_or(DENIED)?);
-    if pending.web_profile.is_some_and(|expected| expected != id) { return Err(CHANGED); }
+    s.web
+        .retire_candidate(session.web_route.as_ref().ok_or(DENIED)?);
+    if pending.web_profile.is_some_and(|expected| expected != id) {
+        return Err(CHANGED);
+    }
     let start = now();
     let expires = pending.expires.min(session.expires).min(start + TTL);
-    if expires <= start { return Err(EXPIRED); }
+    if expires <= start {
+        return Err(EXPIRED);
+    }
     let preset = match me["loginChoices"].get("preset") {
         None => LoginPreset::Personal,
         Some(v) => serde_json::from_value(v.clone()).map_err(|_| DENIED)?,
     };
     let cloud = serde_json::from_value(
-        me["loginChoices"].get("cloudAllowed").cloned().unwrap_or_else(|| json!([]))
-    ).map_err(|_| DENIED)?;
-    let mut defaults = UnifiedLoginPolicy::for_local_review(preset, s.product, cloud)
-        .map_err(|_| DENIED)?;
-    defaults.local_allowed.retain(|p| access::for_permission(*p)
-        .is_some_and(|k| s.web.available.contains(k)));
+        me["loginChoices"]
+            .get("cloudAllowed")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )
+    .map_err(|_| DENIED)?;
+    let mut defaults =
+        UnifiedLoginPolicy::for_local_review(preset, s.product, cloud).map_err(|_| DENIED)?;
+    defaults
+        .local_allowed
+        .retain(|p| access::for_permission(*p).is_some_and(|k| s.web.available.contains(k)));
     defaults.validate().map_err(|_| DENIED)?;
     let raw = secret();
     let stage = Arc::new(Stage {
-        attempt: digest(handle.as_bytes()), browser:pending.browser, profile:pending.web_profile,
+        cleanup,
+        attempt: digest(handle.as_bytes()),
+        browser: pending.browser,
+        profile: pending.web_profile,
         claimed: std::sync::atomic::AtomicBool::new(false),
-        account: Account { id, name, auth:session }, defaults, csrf:secret(),
-        isolation:pending.web_isolation, mode:pending.method, revision:pending.policy_revision,
+        account: Account {
+            id,
+            name,
+            auth: session,
+        },
+        defaults,
+        csrf: secret(),
+        isolation: pending.web_isolation,
+        mode: pending.method,
+        revision: pending.policy_revision,
         expires,
     });
     let mut attempts = s.web.attempts.lock().unwrap();
-    if !attempts.remove(&stage.attempt).is_some_and(|expiry| expiry > start) { return Err(EXPIRED); }
+    if !attempts
+        .remove(&stage.attempt)
+        .is_some_and(|expiry| expiry > start)
+    {
+        return Err(EXPIRED);
+    }
     let mut stages = s.web.stages.lock().unwrap();
     stages.retain(|_, c| c.expires > start);
-    if stages.len() >= 1024 { return Err(LIMIT); }
+    if stages.len() >= 1024 {
+        return Err(LIMIT);
+    }
     stages.insert(digest(raw.as_bytes()), stage);
-    let mut r = Redirect::to(&format!("{}client/confirmation",s.web_prefix)).into_response();
+    let mut r = Redirect::to(&format!("{}client/confirmation", s.web_prefix)).into_response();
     challenge(s, &mut r, &raw, expires - start);
     Ok(r)
 }
 
 fn pending(s: &Site, h: &HeaderMap) -> Res<(String, Arc<Stage>)> {
     let key = challenge_id(s, h)?;
-    let stage = s.web.stages.lock().unwrap().get(&key)
-        .filter(|c| c.expires > now()).cloned().ok_or(EXPIRED)?;
-    verify_isolation(h,stage.isolation.as_deref())?;
-    Ok((key,stage))
+    let stage = s
+        .web
+        .stages
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|c| c.expires > now())
+        .cloned()
+        .ok_or(EXPIRED)?;
+    verify_isolation(h, stage.isolation.as_deref())?;
+    Ok((key, stage))
 }
 
 pub(in crate::client) async fn confirmation(
-    State(s): State<Shared>, h: HeaderMap,
+    State(s): State<Shared>,
+    h: HeaderMap,
 ) -> Res<Response> {
     top_level(&h)?;
     let (_, c) = pending(&s, &h)?;
-    let product = match s.product { "admin" => "酒店后台", "studio" => "造梦空间", _ => "旅者端" };
+    let product = match s.product {
+        "admin" => "酒店后台",
+        "studio" => "造梦空间",
+        _ => "旅者端",
+    };
     let runtime = if s.web.browser() {
         "本地模块在此浏览器运行。站点只负责转交云端请求，关闭浏览器可能结束临时会话。"
     } else {
         "兼容性 Web 的本地模块在站点服务器运行。发送给模块的内容将离开浏览器。仅支持获准的临时会话数据，切换账号或退出即结束，不支持持久本地库及离线运行。摄像、定位和剪贴板仍受此浏览器及系统控制，服务器不能访问你的设备。"
     };
-    let cloud = c.defaults.cloud_allowed.iter().map(|p| p.label_zh()).collect::<Vec<_>>().join("、");
+    let cloud = c
+        .defaults
+        .cloud_allowed
+        .iter()
+        .map(|p| p.label_zh())
+        .collect::<Vec<_>>()
+        .join("、");
     let mut form = format!(
         r#"<p><strong dir="auto">{}</strong> · {product}</p><small>{} · {}</small>
 <p>{runtime}</p><p>本次云端预允许已由酒店确认，在此无法增加权限。已选项目为{}。</p>
 <form action="confirm" method="post" autocomplete="off">
 <input type="hidden" name="csrf" value="{}">
 <fieldset><legend>账号与本地数据</legend>"#,
-        escape(&c.account.name), s.instance, escape(&s.web.policy.entry),
-        if cloud.is_empty() { "无" } else { &cloud }, c.csrf,
+        escape(&c.account.name),
+        s.instance,
+        escape(&s.web.policy.entry),
+        if cloud.is_empty() { "无" } else { &cloud },
+        c.csrf,
     );
     let initial = json!(c.defaults.retention);
-    for &(key,label) in FLAGS { form.push_str(&checkbox(key,label,initial[key] == true)); }
+    for &(key, label) in FLAGS {
+        form.push_str(&checkbox(key, label, initial[key] == true));
+    }
     form.push_str("<p>记住账号会在此站点保留账号名称和标识，最长 30 天。勾选保留本地数据时，站点也会记住这次连接的代理、请求头和路由 Cookie。未勾选时，这些参数只供本次登录使用。</p><p>保持登录需要记住账号，自动登录需要同时保持登录。无痕登录请关闭全部保留选项，本次使用临时设备密钥，不会替换已有账号。</p></fieldset>");
     form.push_str("<p>未保持登录时，关闭最后一页后有 10 秒可供刷新。浏览器异常退出、断网或后台挂起后，站点连续 3 分钟未收到页面活动就会结束会话。</p>");
     if !s.web.available.is_empty() {
         form.push_str("<fieldset><legend>允许本次登录使用的站点能力</legend><p>未选的能力在本次登录期间不可用。开启后仍需梦境授权及必要的逐次确认。</p>");
         for key in &s.web.available {
-            form.push_str(&checkbox(&format!("enable.{key}"), access::label(key), false));
+            form.push_str(&checkbox(
+                &format!("enable.{key}"),
+                access::label(key),
+                false,
+            ));
         }
         form.push_str("</fieldset>");
     } else {
@@ -330,6 +394,7 @@ fn install(s: &Shared, key: &str, c: &Stage, mut access: Access) -> Res<Response
     browser.active = Some(Account { id:c.account.id, name:c.account.name.clone(), auth });
     let mut response = Redirect::to(&s.web_prefix).into_response();
     browser.install(s, &mut sessions, &mut response);
+    c.cleanup.disarm();
     session_cookie(s, &mut response, "visit", &raw);
     clear_attempt(s, &mut response);
     Ok(response)
@@ -356,21 +421,37 @@ pub(in crate::client) async fn confirm(
         }
         value => value?,
     };
-    if c.claimed.swap(true,Ordering::AcqRel) { return Err(EXPIRED); }
-    let auth = &c.account.auth;
-    let (modes,revision,_,_) = policy_for(&s,auth.web_route.as_ref()).await?;
-    if c.revision != revision || !modes.contains(&c.mode) { return Err(Fault(403,"LOGIN_POLICY_CHANGED")); }
-    let active = s.confirmed_login(auth).await?;
-    if !active.status().is_success() { return Err(Fault(403,"NOT_AUTHORIZED")); }
-    let bytes = axum::body::to_bytes(active.into_body(), 128 * 1024).await.map_err(|_|DENIED)?;
-    let me:Value = serde_json::from_slice(&bytes).map_err(|_|DENIED)?;
-    let installed = if hotel::id(&me, "id").ok() == Some(c.account.id) {
-        install(&s, &key, &c, access)
-    } else { Err(CHANGED) };
-    if installed.is_err() && auth.interaction.is_some() {
-        let _ = s.rpc(auth, "endCloudLogin", Value::Null).await;
+    if c.claimed.swap(true, Ordering::AcqRel) {
+        return Err(EXPIRED);
     }
-    installed
+    // Once claimed, any rejection or dropped confirmation retires the
+    // original visit. A successful install transfers ownership to Browser.
+    struct Claim<'a>(&'a Stage, &'a Site, &'a str);
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            self.1.web.stages.lock().unwrap().remove(self.2);
+            self.0.cleanup.cancel();
+        }
+    }
+    let _claim = Claim(&c, &s, &key);
+    let auth = &c.account.auth;
+    let (modes, revision, _, _) = policy_for(&s, auth.web_route.as_ref()).await?;
+    if c.revision != revision || !modes.contains(&c.mode) {
+        return Err(Fault(403, "LOGIN_POLICY_CHANGED"));
+    }
+    c.cleanup.activating();
+    let active = s.confirmed_login(auth).await?;
+    if !active.status().is_success() {
+        return Err(Fault(403, "NOT_AUTHORIZED"));
+    }
+    let bytes = axum::body::to_bytes(active.into_body(), 128 * 1024)
+        .await
+        .map_err(|_| DENIED)?;
+    let me: Value = serde_json::from_slice(&bytes).map_err(|_| DENIED)?;
+    if hotel::id(&me, "id").ok() != Some(c.account.id) {
+        return Err(CHANGED);
+    }
+    install(&s, &key, &c, access)
 }
 
 // The detached confirmation window can be cancelled independently of its

@@ -305,7 +305,7 @@ pub(crate) fn valid(raw: &[u8]) -> bool {
             let has_bindings = s.bindings.is_some();
             s.format == "daydream.rust/1"
                 && s.lock == LOCK
-                && s.sdk == "0.6.0"
+                && s.sdk == "0.7.0"
                 && s.toolchain == "1.100.1"
                 && !s.lib.is_empty()
                 && !s.lib.contains('\0')
@@ -511,7 +511,7 @@ mod tests {
         let mut obj = json!({
             "format": "daydream.rust/1",
             "lock": LOCK,
-            "sdk": "0.6.0",
+            "sdk": "0.7.0",
             "toolchain": "1.100.1",
             "lib": lib,
         });

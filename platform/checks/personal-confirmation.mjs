@@ -29,8 +29,8 @@ export async function personalSession({ rpc, hotel, instance, visitKey }, subjec
     .digest("base64url");
   const privacySession = {
     issued, expires: issued + 3600, mode, operation, origin, client, web: false,
-    revision: policy.loginRevision, transport: "direct",
-    proof: sign("login", [instance, product, operation, mode, origin, false, issued, client]),
+    revision: policy.loginRevision,
+    proof: sign("login", [instance, product, operation, mode, origin, false, issued, client, policy.loginRevision]),
   };
   const common = { privacySession, visit: operation, authenticated: issued };
   const me = await rpc("me", { legal }, product, 200, subject,
@@ -63,7 +63,7 @@ export async function personalSession({ rpc, hotel, instance, visitKey }, subjec
     assert.equal(shown.display.confirmation, kind);
     assert.equal(shown.display.request, request);
     assert.equal(shown.display.actor, me.id);
-    const result = await gateway({ action: "manage_apply", operation, op, id });
+    const result = await gateway({ action: "manage_apply", operation, op, id, review: shown.review });
     assert.equal(result.saved, true);
     const polled = await call("checkManagePrompt", { prompt: id });
     if (op === "cancel") assert.equal(polled.state, "cancelled");

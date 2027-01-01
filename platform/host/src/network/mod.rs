@@ -75,7 +75,7 @@ struct Gate {
     services: profiles::trust::Services,
     endpoint: String,
     cookie: HeaderValue,
-    http: reqwest::Client,
+    http: crate::AccountHttp,
     probe: Value,
 }
 impl Gate {
@@ -202,7 +202,7 @@ fn legal_withdraw_stops_the_matching_streams() {
             services: profiles::trust::Services::initial("https://example.invalid"),
             endpoint: "https://example.invalid".into(),
             cookie: HeaderValue::from_static("test"),
-            http: reqwest::Client::new(),
+            http: crate::AccountHttp::fixture("https://example.invalid"),
             probe: json!({"dream":name}),
         });
         sessions

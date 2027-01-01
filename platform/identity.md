@@ -38,7 +38,7 @@ COMMIT;
 
 | 配置 | 示例 | 用途 |
 | --- | --- | --- |
-| `HOTEL_ENROLL_ISSUER` | `https://hotel.example/auth/v1/` | 与本实例 Rauthy 签发地址逐字一致，包括端口及末尾斜线 |
+| `HOTEL_ENROLL_ISSUER` | `https://auth.hotel.example.test/auth/v1/` | 与本实例 Rauthy 签发地址逐字一致，包括端口及末尾斜线 |
 | `HOTEL_ENROLL_CLIENTS` | `ddh-native-traveler,ddh-traveler` | 允许自助入店的旅者客户端 ID。只开放原生客户端时仅填写第一个 |
 
 两项均不设置时关闭自助入店。只设一项或格式不合法会阻止酒店启动。实例内所有客户端后端必须使用同一可信签发者。不能把现有酒店直接改指另一个身份库，不同签发者可能使用相同的用户 ID。此类变更须先停用登录并完成身份映射与数据迁移。
@@ -76,11 +76,11 @@ Windows 与 Android 收到回调后，先核对授权码、酒店、产品、旅
 
 ## 最小部署
 
-1. 私有 Rauthy 配置唯一的 HTTPS 签发方，例如 `https://hotel.example/auth/v1/`。保留末尾斜线。只让受信的 Rust 服务访问上游。给每款软件分别注册公共客户端，启用授权码、openid 和 S256。原生回调注册 `http://127.0.0.1/client/callback`，运行时在同一路径使用随机回环端口。Web 回调按该产品的公共 HTTPS 来源、完整路径前缀和 `client/callback` 注册。两者分别使用自己的客户端 ID。
-2. 运行同一发布包内的 `identity`，默认监听 `127.0.0.1:4935`。设置 `IDENTITY_ORIGIN=https://hotel.example` 与 `IDENTITY_UPSTREAM=http://127.0.0.1:端口`。前者只填浏览器所见的认证来源，后者只填私有代理或 Rauthy 的来源，不带路径或末尾斜线。若私有代理按请求头分流，设置 `IDENTITY_ROUTE_HEADER` 与 `IDENTITY_ROUTE_VALUE`。不从浏览器接收该路由值。上游只允许名单内的登录接口，禁止跟随未知来源跳转。
+1. 私有 Rauthy 配置唯一的 HTTPS 签发方，例如 `https://auth.hotel.example.test/auth/v1/`。保留末尾斜线。只让受信的 Rust 服务访问上游。给每款软件分别注册公共客户端，启用授权码、openid 和 S256。原生回调注册 `http://127.0.0.1/client/callback`，运行时在同一路径使用随机回环端口。Web 回调按该产品的公共 HTTPS 来源、完整路径前缀和 `client/callback` 注册。两者分别使用自己的客户端 ID。
+2. 运行同一发布包内的 `identity`，默认监听 `127.0.0.1:4935`。设置 `IDENTITY_ORIGIN=https://auth.hotel.example.test` 与 `IDENTITY_UPSTREAM=http://127.0.0.1:端口`。前者只填浏览器所见的认证来源，后者只填私有代理或 Rauthy 的来源，不带路径或末尾斜线。若私有代理按请求头分流，设置 `IDENTITY_ROUTE_HEADER` 与 `IDENTITY_ROUTE_VALUE`。不从浏览器接收该路由值。上游只允许名单内的登录接口，禁止跟随未知来源跳转。
 3. 每个启用的产品各生成一个独立的至少 32 字节随机密钥。为 `identity` 注入 `IDENTITY_KEY_TRAVELER`、`IDENTITY_KEY_STUDIO` 或 `IDENTITY_KEY_ADMIN`。只给对应的客户端后端注入其自身的 `IDENTITY_KEY`。Web 启用时，每款产品分别指定完整的 `IDENTITY_WEB_CALLBACK_TRAVELER`、`IDENTITY_WEB_CALLBACK_STUDIO`、`IDENTITY_WEB_CALLBACK_ADMIN`，例如 `https://stay.example.test/hotel/client/callback`。该值等于对应 `PUBLIC_ORIGIN` 加 `PUBLIC_PATH` 加 `client/callback`，必须与 Rauthy 注册地址精确一致。通常每个 Web 产品使用独立的 HTTPS 主机。若显式使用 Firefox 隔离容器，同一公开入口下各产品须分别注册准确的产品前缀。没有配置回调的产品拒绝 Web 登录，不影响原生回环回调。不得与酒店 RPC 密钥、数据库口令或路由值共用。让进程管理器从受保护的配置读取，禁止写进前端构建、命令行、仓库或访问日志。
-4. 在对应的 Rust 客户端后端上配置 `IDENTITY_GATEWAY=http://127.0.0.1:4935`、`OIDC_ISSUER=https://hotel.example/auth/v1/`、`OIDC_AUTHORIZE=https://hotel.example/auth/v1/oidc/authorize`。令牌和公钥地址仍是后端可访问的私有 `OIDC_TOKEN` 和 `OIDC_JWKS`。设置 `OIDC_NATIVE_CLIENT` 或 Web 的 `OIDC_CLIENT`。酒店服务 `hotel` 除按 README 配置数据库、实例标识、产品 RPC 密钥与 `HOTEL_VISIT_KEY` 外，还须配置独立的 32 字节无填充 Base64URL `HOTEL_SYNC_KEY`（见上文）以启用自动同步。每个监听器只绑定回环地址。
-5. `AUTH_METHODS` 设置产品进程具备的方式，支持 `internal`、`external` 或以逗号分隔的两者。省略时仅外部。酒店进程的 `HOTEL_INITIAL_LOGIN_MODES` 只在首次写入实例策略时生效，默认 `external`。单域名内置部署设 `internal`，两个入口都可达时可设 `external,internal`。已初始化的实例从白日梦酒店后台调整登录方式。修改要求近期认证，记录修订与操作者，旧请求须重新发起。最终可选项取实例许可和产品可用能力的交集，原生端读取 `/client/info` 的 `nativeModes`。调整前至少保留一个可用的后台入口。
+4. 在对应的 Rust 客户端后端上配置 `IDENTITY_GATEWAY=http://127.0.0.1:4935`、`OIDC_ISSUER=https://auth.hotel.example.test/auth/v1/`、`OIDC_AUTHORIZE=https://auth.hotel.example.test/auth/v1/oidc/authorize`。令牌和公钥地址仍是后端可访问的私有 `OIDC_TOKEN` 和 `OIDC_JWKS`。设置 `OIDC_NATIVE_CLIENT` 或 Web 的 `OIDC_CLIENT`。酒店服务 `hotel` 除按 README 配置数据库、实例标识、产品 RPC 密钥与 `HOTEL_VISIT_KEY` 外，还须配置独立的 32 字节无填充 Base64URL `HOTEL_SYNC_KEY`（见上文）以启用自动同步。每个监听器只绑定回环地址。
+5. `AUTH_METHODS` 设置产品进程具备的方式，支持 `internal`、`external` 或以逗号分隔的两者。省略时仅外部。酒店进程的 `HOTEL_INITIAL_LOGIN_MODES` 只在首次写入实例策略时生效，默认 `external`。只提供内置方式时设 `internal`，提供两种方式时可设 `external,internal`。已初始化的实例从白日梦酒店后台调整登录方式。修改要求近期认证，记录修订与操作者，旧请求须重新发起。最终可选项取实例许可和产品可用能力的交集，原生端读取 `/client/info` 的 `nativeModes`。调整前至少保留一个可用的后台入口。
 6. 无 Web 业务页面的原生入口可与认证窗口使用同一域名。Web 部署默认将业务与认证放在不同 HTTPS 主机，禁止共享业务脚本、Service Worker 或登录文档。只有按[单域名隔离容器](web-container/README.md)显式启用独立 Firefox 容器时才能共用公开主机。单独改变路径或端口不能隔离登录。不要在认证来源托管不受信的内容。
 
 ## 独立认证界面
@@ -97,32 +97,32 @@ Windows 与 Android 收到回调后，先核对授权码、酒店、产品、旅
 
 接口和许可参考 [Rauthy 接口说明](https://sebadob.github.io/rauthy/swagger.html)、[对应版本接口清单](https://github.com/sebadob/rauthy/blob/v0.38.3/src/api/src/openapi.rs)及 [spow 浏览器模块](https://github.com/sebadob/spow/tree/f0dc9ede0e9013ae07e97fcbf21ffab16ce53282/prebuilt/browser/wasm)。实现依赖随包分发，生产不需要对外开放接口文档。
 
-## Windows 和 Android 的单域名与账号代理
+## 原生认证与账号连接
 
-Windows 和 Android 内置认证始终使用受限 TLS 通道。在“高级连接设置”填写入口、代理、分流头和 Cookie，也可以先审阅[连接邀请与预填](connection-invites.md)。这些配置按账号独立保存，贯穿入口发现、内置身份窗口、云端授权、回调转交、本地确认、取消和业务请求。系统浏览器不会继承这些参数。只有浏览器本身能到达受保护认证入口时才同时发布 `external`。
+默认使用系统浏览器。酒店和产品同时允许 `internal` 时，官方客户端也可在酒店本地后端控制的应用内窗口完成交互。Windows 使用独立的 WebView2 InPrivate 环境，Android 使用不可导出的认证、授权和本机确认 Activity。酒店业务前端（包括宿主）与梦境各层均不能取得认证文档、口令、上游 Cookie、可兑换回调或操作凭据。业务页面只发起、取消和查询进度，再接收已批准的结果。
 
-| 进程 | 设置 |
-| --- | --- |
-| 三款 Windows 和两款 Android 应用对应的产品后端 | `NATIVE_IDENTITY_TRANSPORT=tunnel`、`AUTH_METHODS=internal`、`PUBLIC_ORIGIN=https://hotel.example.test:16090`，分别设置 `OIDC_NATIVE_CLIENT`，按上文配置实例、产品和身份密钥。仅供原生端时不设置 `ENABLE_WEB`。 |
-| 身份网关 | `IDENTITY_ORIGIN=https://hotel.example.test:16090`。配置独立的 `IDENTITY_TLS_CHAIN` PEM 证书链和 `IDENTITY_TLS_KEY` PEM 私钥，文件只允许网关服务账号读取。证书须覆盖认证域名且由终端信任。启用 `HOTEL_VISIT_KEY` 时同时配置私有 `HOTEL_ENTRY` 或 `PRIVACY_HOTEL_ENTRY`。更换证书时重启网关，重新发起未完成的认证。 |
-| Rauthy 和产品 OIDC 配置 | 保持同一个签发地址 `https://hotel.example.test:16090/auth/v1/`，对应的授权地址为 `https://hotel.example.test:16090/auth/v1/oidc/authorize`。令牌、公钥、产品控制接口和 Rauthy 均保持私有。 |
-| HTTPS 入口 | 在 [Nginx 示例](native-tunnel.conf) 的 `http` 配置内引用生成的 `entry.conf`。按产品转发 `/client/native-summary`、`/client/native-confirm` 等业务请求。`/client/identity-tunnel` 和 `/client/privacy-tunnel` 全链路支持 HTTP/1.1 Upgrade 协议 `ddh-identity-tls-v1` 并透传 Origin。调整代理空闲超时以容纳完整交互。仅开启原生内置时无需公开 `/_ddh/start/` 和 `/auth/v1/`。 |
+**信任选择。** [RFC 8252 第 8.12 节](https://www.rfc-editor.org/rfc/rfc8252.html#section-8.12) 要求原生 OAuth 客户端不得使用嵌入式用户代理。这里显式启用的内置方式偏离这项最佳实践。隔离视图和 PKCE 无法防止恶意客户端仿冒输入界面。使用内置方式前须信任官方应用、实际 HTTPS 终止方、产品服务和身份网关。需要由浏览器独立处理凭据时请使用外置登录。外置浏览器须能独立到达认证入口，不能依靠应用替它转交代理口令、附加请求头或 Cookie。
 
-按实际域名、端口和产品修改入口示例，在部署目录运行 `python3 -I routes.py entry.example.json` 生成路由，发布后用 `python3 -I entry.py entry.example.json --require-published` 复核。外层 HTTPS 和内层身份 TLS 都要独立验证。下表演示客户端分流配置，实际键值以部署生成的入口为准。路由值只选择产品，权限由后端核验。
+### 从发起到激活
 
-| 产品 | 自定义请求头与 Cookie |
-| --- | --- |
-| 白日梦酒店 | `{"X-Hotel-Product":"traveler","Cookie":"ddh_route=hotel"}` |
-| 造梦空间 | `{"X-Hotel-Product":"studio","Cookie":"ddh_route=hotel"}` |
-| 白日梦酒店后台 | `{"X-Hotel-Product":"admin","Cookie":"ddh_route=hotel"}` |
+1. 常规配置只填写产品入口 URL。高级连接按账号设置代理、请求头和选路 Cookie，也可先在离线状态审阅[连接邀请](connection-invites.md)。核对入口、产品、实例、签发者、登录方式及策略版本。用户首次选择入口时也要验证实际域名和软件来源。已开始的操作不借用其他账号的配置。
+2. 客户端通过 `/client/login` 创建一次登录。内置模式在本次待登录凭据之外还要求专用短期证明，服务端核对产品、用途和事务。产品头、会话 Cookie、公开状态或提示编号单独均不能授权。受控窗口按名单把资源请求和表单交给本地 Rust 组件，由同一账号连接发送到 `/client/identity`。请求不能指定上游主机。产品服务通过私有服务认证转交身份网关。网关单独管理 Rauthy 会话、挑战和防伪令牌。
+3. 维持授权码、PKCE S256、state、nonce、签发者和精确回调检查。内置窗口拦截本次回环回调，把参数用 POST 正文送回 `/client/native-callback`。公开回环 GET 不能替内置窗口完成认证。外置登录保留系统浏览器的回环回跳，浏览器链接不可用于内置登录。
+4. 本地后端领取一次摘要，独立询问本机授权，通过 `/client/native-confirm` 确认。只有本次会话的第一个 `me` 请求能激活业务访问。本机确认最长 120 秒，交付后首次激活最长 30 秒。取消、断线、超时和切换账号会阻止迟到结果生效。清理暂时未获服务端确认时保持本机不可用，直至撤销或到期。未发布条款的后台也要能退出。
+5. 内置会话的云端隐私确认另用 `/client/privacy`。独立窗口核对具体授权，提交绑定本次会话和提示的选择。外置和 Web 会话走对应的独立浏览器授权入口。客户端不把登录窗口的权限交给社区或梦境，也不会在失败后自动改走另一登录方式。
 
-原生认证窗口通过现有的回环监听端口向本机内核请求 [HTTP CONNECT](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6)。内核仅在本次内置登录有效时接受指定的认证域名和端口，不按浏览器传入的目标建立任意外连。外层 HTTP 请求由相应账号的连接发送给既定酒店产品。内层 TLS 由独立的 Edge 或 Android WebView 进程和 Rust 身份网关建立。业务界面不会得到启动票据或密码。网关为内层 TLS 单独挂载登录路由，登录票据及认证 Cookie 绑定同一个产品和本次登录。取消、完成或超时使通道失效。每次最多同时打开八条浏览器连接，有效期最多五分钟。
+### 设备与凭据保护
 
-测试时应同时验证无代理、错误分流、不同账号、错误证书、取消、重放与超时。禁止在认证窗口关闭证书校验。外层代理要限制请求速率和并发数，日志排除登录路径、URL 参数、凭据及正文。示例为避免记录敏感内容关闭了该服务的访问和错误日志，部署时另设脱敏指标和告警。
+- Windows 仅在后端创建的临时视图中加载允许的来源，禁用宿主对象、网页消息、扩展、开发者工具和默认联网路径。限制导航、新窗口和资源请求，验证 WebView2 运行时和隔离配置。参考 [WebView2 安全建议](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security)。
+- Android 的 `:login` 与 `:approval` 进程使用各自的 WebView 数据目录，与主应用共享 UID。禁用普通网络加载、文件访问、内容访问、调试、截图及不需要的存储。要求 [AndroidX WebKit](https://developer.android.com/reference/androidx/webkit/WebViewCompat) 支持文档启动脚本、限定来源的消息和二进制消息。仅精确来源的顶层文档可请求审批或指定身份动作。系统组件缺失时停止并提示升级，不改用任意网址或通用接口。
+- 只在本次操作所需的时间内处理敏感值，避免写入命令行、剪贴板、共享文件、历史记录、缓存、诊断或业务日志。主动清理可控缓冲区，关闭窗口时撤销访问并清理临时资料。应用、渲染引擎及系统网络栈均可能持有短时内存副本，不能保证抵御有权直接读取进程内存的对手。保护终端、应用更新、系统输入法和管理员权限。
+- 通行密钥必须验证实际认证来源与 [RP ID](https://www.w3.org/TR/webauthn-3/#relying-party-identifier)。Android 还需核实[应用与网站关联](https://developer.android.com/identity/credential-manager/prerequisites)、签名和系统验证器。分别测试注册、登录与 MFA。所需因子不可用时中止，不能绕过挑战或代替用户同意。需离开认证来源的外部身份提供者使用独立可达的外置流程。
 
-Android 的内置登录和云端授权分别使用不可导出的 `:login` 和 `:approval` 进程。每个进程使用[独立的 WebView 数据目录](https://developer.android.com/reference/android/webkit/WebView#setDataDirectorySuffix(java.lang.String))，关闭文件访问、第三方 Cookie、内容访问及截图，不向网页注入接口。登录只放行身份域和指定回环回调，授权页禁用脚本。进程仍属于同一应用 UID。内置认证要求旅者信任整个官方客户端。需要独立于客户端的认证环境时请启用系统浏览器。
+### 高级配置 · 单域名与回源
 
-通道要求系统 WebView 支持 [AndroidX 代理覆盖](https://developer.android.com/reference/androidx/webkit/ProxyController)。客户端等代理设置生效后加载页面，证书不可信时终止。原生设备不会在通道失败时自动切换到外部登录。外部登录另须提供浏览器可达的认证路由。
+单域名模式下三款产品可以共用一个 HTTPS 来源。共享监听按请求头 `X-Hotel-Product` 取 `traveler`、`studio` 或 `admin`，按需再核对选路 Cookie。若受信网关将请求送到固定产品监听，则可省略产品头，显式冲突仍拒绝。每次登录及后续业务请求沿用发起账号配置。标签只能选路。
+
+公开 HTTPS 可由边缘自己提供，也可由同机受信网关终止，后者只向受保护的回环 HTTP 过滤入口转发。内置登录和原生社区不要求额外的服务证书。公开 Host、Origin、签发者和 Cookie 安全属性始终按真实公开来源处理。代理须清除外部伪造的内部头，验证本机对端，保护敏感缓冲和日志。详见 [RFC 9700 第 4.13 节](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.13) 和 [部署说明](compose/README.md)。
 
 ### 账号重连与服务变更
 
@@ -134,7 +134,7 @@ Android 的内置登录和云端授权分别使用不可导出的 `:login` 和 `
 
 - `business` 控制业务入口，其他服务依赖它。`identity` 涵盖登录与独立授权，`delivery` 涵盖通知与推送，`repository` 涵盖代码仓库。每项 `ttlSeconds` 默认 900，允许 30 到 86400 秒。`trustRevision` 默认 1，须为安全范围内的正整数。`revoked` 默认关闭，开启后停止对应访问。
 - 本地后端通过该账号的原入口定期重读配置。普通期限、登录选项和法律文本更新不会覆盖用户填写的代理、请求头或 Cookie。发现请求不携带业务会话和仓库凭据。临时不可达不会延长旧配置的有效期。
-- 认证来源、签发者、原生客户端标识、传输方式或相应信任修订变化时，暂停受影响的服务。请在账号设置核对新旧目标，并通过系统窗口确认。超期或被撤销的配置不可通过点击确认恢复，须等酒店重新发布有效配置。发现结果不得把入口改指其他地址，酒店实例和产品变更也不会自动接管保存的账号。
+- 认证来源、签发者、原生客户端标识、服务策略或相应信任修订变化时，暂停受影响的服务。请在账号设置核对新旧目标，并通过系统窗口确认。超期或被撤销的配置不可通过点击确认恢复，须等酒店重新发布有效配置。发现结果不得把入口改指其他地址，酒店实例和产品变更也不会自动接管保存的账号。
 
 ## 账号与验证方式
 
@@ -183,9 +183,9 @@ Android 的内置登录和云端授权分别使用不可导出的 `:login` 和 `
 
 | 请求 | 入口行为 |
 | --- | --- |
-| `/client/` | 按旅者配置的请求头及 Cookie 选择对应的 Rust 产品后端。固定外部 Host 与 TLS 来源，清除调用者的内部鉴权标头。不要把原始路由密钥传给身份服务。 |
+| `/client/` | 由已确认的产品来源、固定监听或受信选路规则选择相应 Rust 产品后端。固定外部 Host 与 TLS 来源，清除调用者的内部鉴权标头。不要把原始路由密钥传给身份服务。 |
 | `/_ddh/start/` 加一次性随机串 | 独立转到 `identity`。禁止访问日志、缓存、埋点与 Referer 传播。服务只接受未消费且未过期的登录请求。 |
-| `/auth/v1/` | 只将酒店认证页、配套资源、指定动作和第三方回跳转到 `identity`。网关要求有效窗口票据，并按发行方式核对容器凭据或认证隧道。按真实外部域名传递 Host 和 Origin。禁止向 Rauthy 直接代理。 |
+| `/auth/v1/` | 只将酒店认证页、配套资源、指定动作和第三方回跳转到 `identity`。网关核对有效窗口票据，必要时核对独立容器凭据。内置事务不能从此公开路径继续。按真实外部域名传递 Host 和 Origin。禁止向 Rauthy 直接代理。 |
 | `/auth/v1/providers/callback` | 仅接受当前窗口等待的外部提供者导航回跳。浏览器后续的酒店确认请求才触发网关向私有提供者接口提交。禁用回跳与查询日志。 |
 | `/private/` 及其它未声明路径 | 拒绝。签发与撤销接口只允许相应 Rust 客户端后端私下访问。 |
 
@@ -193,7 +193,7 @@ Android 的内置登录和云端授权分别使用不可导出的 `:login` 和 `
 
 ## 隔离与验收
 
-- 外部认证保留系统浏览器导航。内置认证在 Windows 使用独立的 Edge 进程和临时 InPrivate 配置，Android 使用仅处理认证的隔离 WebView 进程，Web 使用断开 opener 的另一来源，或由受信 Firefox 扩展建立新的隔离容器。不得退回业务 WebView 收集口令。参见 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html#section-8.12)。
+- 外部认证保留系统浏览器导航。内置认证在 Windows 使用受控的 WebView2 和临时 InPrivate 配置，Android 使用仅处理认证的隔离 WebView 进程，Web 使用断开 opener 的另一来源，或由受信 Firefox 扩展建立新的隔离容器。不得退回业务 WebView 收集口令。参见 [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html#section-8.12)。
 - 网关为每次登录分配独立 Cookie 容器，认证请求随服务端授权码事务一起失效。客户端后端校验回调、签发人、受众、签名、随机数和有效期。转发服务终止上游连接时能看到认证内容，因此须信任该服务，不记录请求正文、Query、标头和凭据。任何登录页面都不得接入业务调试工具。
 - 在每次升级后逐端核对正常登录、错误密码、多因素、取消、超时、重复访问、跨账号并发、退出和策略变更。另测恶意来源、链接拦截、浏览器不可达与回调端口被占。公开上线前仍需完成原生实机、完整 Rauthy 功能与身份管理界面、绕过路径和独立复核。
 

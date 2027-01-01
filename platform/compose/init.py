@@ -1,5 +1,7 @@
 """Explicit, offline first installation. No automatic repair or secret regeneration."""
 import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -15,6 +17,10 @@ from urllib.parse import urlsplit
 import uuid
 
 PRODUCTS = {"traveler": 4931, "studio": 4932, "admin": 4933}
+GATEWAY_PORT = 18080
+PRODUCT_PORTS = {"traveler": 18081, "studio": 18082, "admin": 18083}
+GATEWAY_KEY = "/run/gateway/key"
+CHANNEL_CA = Path("/run/channel/ca.pem")
 OWNERS = {"hotel": 11001, "identity": 11002, "builder": 11003,
           "traveler": 11004, "studio": 11005, "admin": 11006,
           "compile": 11007, "files": 11001, "auth": 10001,
@@ -131,6 +137,7 @@ GRANT CONNECT ON DATABASE forgejo TO forgejo;
 RUN_MODE = prod
 [server]
 APP_DATA_PATH = /data/app
+PROTOCOL = http
 HTTP_ADDR = 127.0.0.1
 HTTP_PORT = 3000
 ROOT_URL = {origin or "http://127.0.0.1:3000"}/
@@ -182,7 +189,7 @@ def channel_origin(value, *, proxy=False):
         raise ValueError("invalid connection origin")
     url = urlsplit(value)
     host = url.hostname or ""
-    if url.scheme != "https" and not (url.scheme == "http" and host == "127.0.0.1"):
+    if url.scheme != "https" and not (proxy and url.scheme == "http" and host == "127.0.0.1"):
         raise ValueError("use HTTPS for remote connections")
     try:
         ip = ipaddress.ip_address(host)
@@ -203,8 +210,15 @@ def channel_origin(value, *, proxy=False):
     return origin
 
 
+def unique_keys(items):
+    obj = dict(items)
+    if len(obj) != len(items):
+        raise ValueError("duplicate configuration key")
+    return obj
+
+
 def connection_policy(value):
-    policy = json.loads(value)
+    policy = json.loads(value, object_pairs_hook=unique_keys)
     if (not isinstance(policy, dict) or "entry" not in policy
             or not policy.keys() <= {"entry", "headers", "cookies", "proxies"}):
         raise ValueError("invalid web connection policy")
@@ -242,7 +256,7 @@ def connection_policy(value):
 
 
 def directory(value, site):
-    hotels = json.loads(value)
+    hotels = json.loads(value, object_pairs_hook=unique_keys)
     if site["site"] != "universal" or not isinstance(hotels, list) or len(hotels) > 64:
         raise ValueError("invalid Web hotel list")
     entry = json.loads(site.get("WEB_CONNECTION_POLICY", "{}")).get("entry", site["origin"])
@@ -278,15 +292,49 @@ def directory(value, site):
     return json.dumps(hotels, separators=(",", ":"), ensure_ascii=False)
 
 
+def port_number(value):
+    if (not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,4}", value)
+            or int(value) > 65535):
+        raise ValueError("invalid port")
+    return int(value)
+
+
+def published_ports(env):
+    """Target ports inside the shared namespace are never operator-supplied."""
+    mode = env.get("DDH_GATEWAY", "")
+    if mode not in ("", "shared", "products"):
+        raise ValueError("invalid gateway selection")
+    if mode == "products" and env["DDH_SITE_MODE"] != "single-origin":
+        raise ValueError("fixed gateway ports require single-origin")
+    if not mode:
+        return {8443: port_number(env.get("DDH_PORT", "18443"))}
+    if env.get("DDH_EDGE_CERT"):
+        raise ValueError("choose one HTTPS termination point")
+    ports = {GATEWAY_PORT: port_number(env.get("DDH_GATEWAY_PORT"))}
+    if mode == "products":
+        for product, port in PRODUCT_PORTS.items():
+            ports[port] = port_number(env.get("DDH_" + product.upper() + "_GATEWAY_PORT"))
+    if len(set(ports.values())) != len(ports):
+        raise ValueError("gateway ports must be distinct")
+    return ports
+
+
 def configuration(env, instance):
     mode = env["DDH_SITE_MODE"]
     routes = env.get("DDH_ROUTE_COOKIES", "")
-    if not re.fullmatch(r"[1-9][0-9]{0,4}", env["DDH_PUBLIC_PORT"]):
-        raise ValueError("invalid public HTTPS port")
+    ports = published_ports(env)
+    if any(env.get(key, "") not in ("", "mounted") for key in ("DDH_EDGE_CERT", "DDH_WEB_CA")):
+        raise ValueError("invalid certificate selection")
+    if env.get("DDH_FORGEJO", "0") not in ("0", "1"):
+        raise ValueError("invalid Forgejo selection")
     config = dict(mode=mode, hotel=instance, domain=env["DDH_DOMAIN"],
-                  publicPort=int(env["DDH_PUBLIC_PORT"]), identityPort=4935, products={},
+                  publicPort=port_number(env["DDH_PUBLIC_PORT"]), identityPort=4935, products={},
                   extension=env.get("DDH_WEB_ISOLATED_EXTENSION", ""),
                   routeCookies=routes.split(",") if routes else [])
+    if GATEWAY_PORT in ports:
+        config["gateway"] = dict(port=GATEWAY_PORT, keyFile=GATEWAY_KEY)
+        if env["DDH_GATEWAY"] == "products":
+            config["gateway"]["productPorts"] = PRODUCT_PORTS.copy()
     for name, port in PRODUCTS.items():
         prefix = "DDH_" + name.upper() + "_"
         config["products"][name] = dict(
@@ -296,8 +344,6 @@ def configuration(env, instance):
             methods=(env.get(prefix + "LOGIN") or "external").split(","),
         )
     community = env.get("DDH_FORGEJO_UI_DOMAIN")
-    if env.get("DDH_FORGEJO_CERT") and not community:
-        raise ValueError("configure the private Forgejo UI before its TLS certificate")
     public = env.get("DDH_FORGEJO_WEB", "0")
     if public not in ("0", "1") or (public == "1" and not community):
         raise ValueError("Web community requires a dedicated domain")
@@ -342,54 +388,24 @@ def configuration(env, instance):
                         raise ValueError(f"invalid {name} web capability list")
                     value = ",".join(names)
                 site["WEB_" + key] = value
-    if env.get("DDH_IDENTITY_CERT") and not needs_tunnel(sites):
-        raise ValueError("gateway certificate requires an internal login product")
     return config, sites
 
 
-def needs_tunnel(sites):
-    return any("internal" in site["methods"] for site in sites.values())
-
-
-def identity_transport(identity, *, provision):
-    mounted = os.getenv("DDH_IDENTITY_CERT") == "mounted"
-    folder = "/run/tls" if mounted else "/run/role"
-    files = dict(IDENTITY_TLS_CHAIN=folder + "/chain.pem", IDENTITY_TLS_KEY=folder + "/key.pem")
-    configured = any(k in identity for k in files)
-    if configured and any(identity.get(k) != path for k, path in files.items()):
-        raise SystemExit("cannot change an installed identity certificate source")
-    if not mounted:
-        root = ROOT / "identity"
-        paths = {k: str(root / Path(path).name) for k, path in files.items()}
-        if configured or any(os.path.lexists(p) for p in paths.values()):
-            # A retry can reuse the completed pair. Never regenerate over an
-            # installed key, an incomplete write or an untrusted link.
-            for path in paths.values():
-                read_installation_file("identity", Path(path).name)
-            ROUTES["identity_tls"]({**identity, **paths})
-        elif provision:
-            local_certificate("identity", {ROUTES["listen"](identity["IDENTITY_ORIGIN"])[0]})
-            ROUTES["identity_tls"]({**identity, **paths})
-    if provision:
-        identity.update(files)
-
-
-def local_certificate(folder, hosts):
-    # Never share either private key with the other TLS endpoint. No CA
-    # certificate is created. These disposable leaves are only for tests.
+def local_certificate(hosts):
+    # One disposable outer HTTPS leaf for an isolated test installation.
     names = ",".join("DNS:" + h for h in sorted(hosts))
-    target = ROOT / folder
+    target = ROOT / "edge"
     run("req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "90",
         "-subj", "/CN=Daydream loopback", "-addext", f"subjectAltName={names}",
         "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "extendedKeyUsage=serverAuth",
         "-keyout", target / "key.pem", "-out", target / "chain.pem")
     for name in ("chain.pem", "key.pem"):
-        os.chown(target / name, OWNERS[folder], OWNERS[folder])
+        os.chown(target / name, OWNERS["edge"], OWNERS["edge"])
         os.chmod(target / name, 0o400)
 
 
 def channel_ca(path):
-    if not path.is_file() or not 0 < path.stat().st_size < 65536:
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size < 65536:
         raise ValueError("expected a public Web channel CA certificate")
     data = path.read_text(encoding="ascii").strip()
     if not re.fullmatch(r"-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----", data):
@@ -400,9 +416,9 @@ def channel_ca(path):
 
 def prepare_edge(config, sites):
     if os.getenv("DDH_WEB_CA") == "mounted":
-        if os.getenv("DDH_EDGE_CERT") != "mounted":
-            raise ValueError("configure an external edge certificate before supplying a private channel CA")
-        channel_ca(Path("/run/channel/ca.pem"))
+        if "gateway" not in config and os.getenv("DDH_EDGE_CERT") != "mounted":
+            raise ValueError("the local test leaf needs no additional CA")
+        channel_ca(CHANNEL_CA)
     receipt = json.loads((ARTIFACT / "RECEIPT").read_bytes())
     scripts = {}
     for product, site in sites.items():
@@ -413,28 +429,99 @@ def prepare_edge(config, sites):
             scripts[product] = ROUTES["device_imports"](loader)
             if any(f"{product}/{name}" not in receipt["files"] for name in scripts[product]):
                 raise ValueError("missing device dependency")
+    if "gateway" in config:
+        key = ROUTES["gateway_key"](config)
+        return ROUTES["render_installation"](config, sites, scripts,
+                                             bind=str(GATEWAY_PORT), gateway_key=key)
     return ROUTES["render_installation"](config, sites, scripts, bind="8443")
 
 
-def edge(sites, server_text):
+def edge_template(config):
     template = (HERE / "nginx.conf").read_text(encoding="utf8")
-    if os.getenv("DDH_EDGE_CERT") == "mounted":
-        template = template.replace("/run/edge/chain.pem", "/run/edge-tls/chain.pem")
-        template = template.replace("/run/edge/key.pem", "/run/edge-tls/key.pem")
-    else:
+    transport = ""
+    if "gateway" not in config:
+        path = "/run/edge-tls" if os.getenv("DDH_EDGE_CERT") == "mounted" else "/run/edge"
+        transport = (f"ssl_protocols TLSv1.2 TLSv1.3;\n"
+                     f"    ssl_certificate {path}/chain.pem;\n"
+                     f"    ssl_certificate_key {path}/key.pem;")
+    return template.replace("# edge transport", transport)
+
+
+def settings_digest(config, sites):
+    # Only a digest of the effective site limits is needed at startup.
+    # Private product settings and service credentials stay on their own volumes.
+    ca = channel_ca(CHANNEL_CA) if os.getenv("DDH_WEB_CA") == "mounted" else None
+    # Method limits are kept in deployment.json and may be extended separately.
+    limits = {name: {k: v for k, v in site.items() if k != "methods"}
+              for name, site in sites.items()}
+    key = ROUTES["gateway_key"](config) if "gateway" in config else None
+    settings = [limits, os.getenv("DDH_FORGEJO") == "1", ca, key]
+    return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
+def edge(config, sites):
+    if "gateway" not in config and os.getenv("DDH_EDGE_CERT") != "mounted":
         hosts = {ROUTES["listen"](s["origin"])[0] for s in sites.values()}
         hosts.add(ROUTES["listen"](sites["admin"]["approval"])[0])
         if "community" in sites["studio"]:
             hosts.add(ROUTES["listen"](sites["studio"]["community"])[0])
-        local_certificate("edge", hosts)
-    save("edge", "nginx.conf", template)
-    save("edge", "sites.conf", server_text)
+        local_certificate(hosts)
+    save("edge", "nginx.conf", edge_template(config))
+    save("edge", "settings", settings_digest(config, sites))
+    save("edge", "deployment.json", json.dumps(config))
+    # A failed first installation must not leave a working proxy.
+    save("edge", "sites.conf", closed_sites(config))
+
+
+def closed_sites(config):
+    if "gateway" in config:
+        return ROUTES["defaults"]([], bind=str(GATEWAY_PORT), gateway=config["gateway"])
+    return ROUTES["defaults"]([], bind="8443")
+
+
+def startup(mounts):
+    """Offline, read-only check of the mounted entry and current Compose overlays."""
+    if str(ROOT / "edge") not in mounts:
+        raise SystemExit("missing edge volume")
+    installed = json.loads(read_installation_file("edge", "deployment.json"))
+    config, sites = configuration(os.environ, installed["hotel"])
+    if "gateway" in config or os.getenv("DDH_EDGE_CERT") == "mounted":
+        if any(os.path.lexists(ROOT / "edge" / name) for name in ("chain.pem", "key.pem")):
+            raise SystemExit("unexpected local edge certificate")
+    if (installed != config or read_installation_file("edge", "nginx.conf") != edge_template(config).encode()
+            or not hmac.compare_digest(read_installation_file("edge", "settings"),
+                                       settings_digest(config, sites).encode())
+            or not hmac.compare_digest(read_installation_file("edge", "sites.conf"),
+                                       prepare_edge(config, sites).encode())):
+        raise SystemExit("installed entry does not match the selected configuration")
+
+
+def provision_gateway(stream, mounts):
+    """One-way import into a fresh volume. Never print or replace a gateway credential."""
+    path = Path(GATEWAY_KEY)
+    if str(path.parent) not in mounts or any(path.parent.iterdir()) or path.parent.resolve() != path.parent:
+        raise SystemExit("expected an empty, dedicated gateway key volume")
+    raw = stream.read(67)
+    if not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", raw):
+        raise SystemExit("expected one 32-byte gateway key in lowercase hexadecimal")
+    os.chmod(path.parent, 0o700)
+    with path.open("xb") as output:
+        os.fchmod(output.fileno(), 0o400)
+        output.write(raw[:64])
+        output.flush()
+        os.fsync(output.fileno())
 
 
 def main():
     os.umask(0o077)
     operation = sys.argv[1] if len(sys.argv) > 1 else "init"
     mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+    if operation == "gateway-key":
+        if sys.stdin.isatty():
+            raise SystemExit("provide a private gateway key file on standard input")
+        return provision_gateway(sys.stdin.buffer, mounts)
+    if operation == "startup":
+        return startup(mounts)
     if operation in ("site-plan", "sites", "login-plan", "logins"):
         return update_sites(mounts, operation in ("sites", "logins"),
                             logins=operation in ("login-plan", "logins"))
@@ -460,8 +547,7 @@ def install(config, sites, server_text, mounts):
         os.chown(folder, uid, uid)
     os.chown(ROOT / "compile", 11007, 11003)
     os.chmod(ROOT / "compile", 0o750)
-    edge(sites, server_text)
-    save("edge", "deployment.json", json.dumps(config))
+    edge(config, sites)
     save("files", "daydream.volume", instance)
     key = run("genpkey", "-algorithm", "ED25519", "-outform", "DER")
     pub = run("pkey", "-inform", "DER", "-pubout", "-outform", "DER", data=key)
@@ -497,13 +583,7 @@ GRANT CONNECT ON DATABASE rauthy TO rauthy;
         builder.update(source)
         hotel.update(source)
         if community:
-            if os.getenv("DDH_FORGEJO_CERT") != "mounted":
-                local_certificate("hotel", {ROUTES["listen"](community)[0]})
-                folder = "/run/role"
-            else:
-                folder = "/run/forge-tls"
-            hotel.update(FORGEJO_UI_ORIGIN=community, FORGEJO_UI_CHAIN=folder + "/chain.pem",
-                         FORGEJO_UI_KEY=folder + "/key.pem")
+            hotel["FORGEJO_UI_ORIGIN"] = community
         if "community" in sites["studio"]:
             hotel["ENABLE_FORGEJO_WEB"] = "1"
     save("builder", "builder.json", json.dumps(builder))
@@ -515,8 +595,6 @@ GRANT CONNECT ON DATABASE rauthy TO rauthy;
                     HOTEL_ENTRY=entry, HOTEL_VISIT_KEY=visit)
     initial = [m for m in ("external", "internal") if any(m in s["methods"] for s in sites.values())]
     hotel["HOTEL_INITIAL_LOGIN_MODES"] = ",".join(initial)
-    if needs_tunnel(sites):
-        identity_transport(identity, provision=True)
     for product, node in sites.items():
         site = node["origin"]
         rpc = secrets.token_urlsafe(32)
@@ -530,8 +608,6 @@ GRANT CONNECT ON DATABASE rauthy TO rauthy;
                       OIDC_NATIVE_CLIENT="ddh-native-" + product,
                       OIDC_TOKEN=provider_url + "/auth/v1/oidc/token",
                       OIDC_JWKS=provider_url + "/auth/v1/oidc/certs")
-        if "internal" in node["methods"]:
-            client["NATIVE_IDENTITY_TRANSPORT"] = "tunnel"
         ca = web_settings(client, identity, node, config)
         if ca:
             save(product, "edge.crt", ca)
@@ -539,6 +615,7 @@ GRANT CONNECT ON DATABASE rauthy TO rauthy;
     save("hotel", "hotel.json", json.dumps(hotel))
     save("identity", "identity.json", json.dumps(identity))
     provider(sites, auth)
+    save("edge", "sites.conf", server_text, replace=True)
     print("Initialized new hotel", instance)
     for product, node in sites.items():
         print(product, node["origin"], "Web:", node["runtime"], node["path"])
@@ -554,7 +631,7 @@ def web_settings(client, identity, node, config):
         identity.pop("WEB_ISOLATED_EXTENSION", None)
     for key in ("ENABLE_WEB", "WEB_ROOT", "WEB_RUNTIME", "WEB_SITE", "PUBLIC_PATH", "OIDC_CLIENT",
                 "WEB_CONNECTION_POLICY", "WEB_CAPABILITIES", "WEB_HOTELS", "WEB_CHANNEL_LOOPBACK_PORT",
-                "WEB_CHANNEL_CA", "WEB_ISOLATED_EXTENSION", "ENABLE_FORGEJO_WEB",
+                "WEB_CHANNEL_CA", "WEB_CHANNEL_PUBLIC", "WEB_ISOLATED_EXTENSION", "ENABLE_FORGEJO_WEB",
                 "FORGEJO_WEB_ORIGIN", "FORGEJO_WEB_BIND"):
         client.pop(key, None)
     if node["runtime"] == "off":
@@ -571,14 +648,22 @@ def web_settings(client, identity, node, config):
     if "community" in node:
         client.update(ENABLE_FORGEJO_WEB="1", FORGEJO_WEB_ORIGIN=node["community"],
                       FORGEJO_WEB_BIND="127.0.0.1:4942")
-    if "WEB_CONNECTION_POLICY" in node and json.loads(node["WEB_CONNECTION_POLICY"])["entry"] == node["origin"]:
+    policy = json.loads(node.get("WEB_CONNECTION_POLICY", "{}"))
+    if "gateway" in config:
+        # Even an empty account draft must cross the real HTTPS gateway.
+        # Never resolve it to the private listener or bypass a chosen proxy.
+        client["WEB_CHANNEL_PUBLIC"] = "1"
+        if os.getenv("DDH_WEB_CA") == "mounted" and policy.get("entry", node["origin"]) == node["origin"]:
+            client["WEB_CHANNEL_CA"] = "/run/role/edge.crt"
+            return channel_ca(CHANNEL_CA)
+    elif policy.get("entry") == node["origin"]:
         client["WEB_CHANNEL_LOOPBACK_PORT"] = "8443"
         if os.getenv("DDH_EDGE_CERT") != "mounted":
             client["WEB_CHANNEL_CA"] = "/run/role/edge.crt"
             return (ROOT / "edge/chain.pem").read_bytes()
         if os.getenv("DDH_WEB_CA") == "mounted":
             client["WEB_CHANNEL_CA"] = "/run/role/edge.crt"
-            return channel_ca(Path("/run/channel/ca.pem"))
+            return channel_ca(CHANNEL_CA)
     return None
 
 
@@ -592,7 +677,7 @@ def read_installation_file(role, name):
 
 
 def update_sites(mounts, apply, *, logins=False):
-    """Offline opt-in. No changes to the database, provider or existing keys."""
+    """Offline opt-in. No changes to the database, provider or service keys."""
     for role in ("hotel", "identity", "edge", "files", *PRODUCTS):
         if str(ROOT / role) not in mounts:
             raise SystemExit("missing role volume")
@@ -601,8 +686,12 @@ def update_sites(mounts, apply, *, logins=False):
     if read_installation_file("files", "daydream.volume").decode().strip() != instance:
         raise SystemExit("attachment volume mismatch")
     config, sites = configuration(os.environ, instance)
+    previous = json.loads(read_installation_file("edge", "deployment.json"))
+    if (any(config.get(k) != previous.get(k) for k in
+            ("hotel", "mode", "domain", "publicPort", "identityPort", "gateway"))
+            or ("FORGEJO_SERVICE_ID" in hotel) != (os.getenv("DDH_FORGEJO") == "1")):
+        raise SystemExit("entry, gateway or repository selection changed")
     if logins:
-        previous = json.loads(read_installation_file("edge", "deployment.json"))
         for product, node in sites.items():
             old = previous["products"][product]
             if old["methods"] != node["methods"] and not (
@@ -610,12 +699,16 @@ def update_sites(mounts, apply, *, logins=False):
             ):
                 raise SystemExit("keep every existing login and only append internal")
             old["methods"] = node["methods"]
-        if config != previous or not needs_tunnel(sites):
+        if (config != previous or not any("internal" in s["methods"] for s in sites.values())
+                or not hmac.compare_digest(read_installation_file("edge", "settings"),
+                                           settings_digest(config, sites).encode())):
             raise SystemExit("login opt-in must preserve sites, routing and the instance")
+    elif any(n["methods"] != previous["products"][p]["methods"] for p, n in sites.items()):
+        raise SystemExit("use the login operation for login changes")
     server_text = prepare_edge(config, sites)
     identity = json.loads(read_installation_file("identity", "identity.json"))
     template = read_installation_file("edge", "nginx.conf")
-    if ((b"/run/edge-tls/" in template) != (os.getenv("DDH_EDGE_CERT") == "mounted")
+    if (template != edge_template(config).encode()
             or identity["IDENTITY_ORIGIN"] != sites["admin"]["approval"]
             or identity["HOTEL_VISIT_KEY"] != hotel["HOTEL_VISIT_KEY"]
             or hotel.get("FORGEJO_UI_ORIGIN") != sites["studio"].get("forgeUI")
@@ -626,7 +719,7 @@ def update_sites(mounts, apply, *, logins=False):
         role = json.loads(read_installation_file(product, product + ".json"))
         if logins:
             # Compare the entire effective Web configuration, including
-            # route and capability limits, before enabling a new transport.
+            # route and capability limits, before adding a login method.
             candidate, gateway = role.copy(), identity.copy()
             ca = web_settings(candidate, gateway, node, config)
             if candidate != role or gateway != identity:
@@ -635,7 +728,7 @@ def update_sites(mounts, apply, *, logins=False):
                     ca.encode() if isinstance(ca, str) else ca):
                 raise SystemExit("login opt-in cannot change the channel trust root")
             if role["AUTH_METHODS"] == "external" and node["methods"] == ["external", "internal"]:
-                role.update(AUTH_METHODS="external,internal", NATIVE_IDENTITY_TRANSPORT="tunnel")
+                role["AUTH_METHODS"] = "external,internal"
         if (role["HOTEL_ID"] != instance or role["PUBLIC_ORIGIN"] != node["origin"]
                 or role["CLIENT_KEY"] != hotel["KEY_" + product.upper()]
                 or role["IDENTITY_KEY"] != identity["IDENTITY_KEY_" + product.upper()]
@@ -644,27 +737,22 @@ def update_sites(mounts, apply, *, logins=False):
         ca = None if logins else web_settings(role, identity, node, config)
         clients[product] = role, ca
         if logins:
-            print(product, "transport capacity", role["AUTH_METHODS"], "database policy unchanged")
+            print(product, "login methods", role["AUTH_METHODS"], "database policy unchanged")
         else:
             callback = identity.get("IDENTITY_WEB_CALLBACK_" + product.upper(), "disabled")
             print("ddh-" + product, node["runtime"], callback)
-    if needs_tunnel(sites):
-        if not logins and not identity.get("IDENTITY_TLS_CHAIN"):
-            raise SystemExit("use login-plan and logins to provision the identity transport")
-        identity_transport(identity, provision=False)
     if not apply:
         return
     # Keep all external traffic closed if an interrupted replacement leaves
     # a partial set of role files. Re-running this command is idempotent.
-    save("edge", "sites.conf", ROUTES["defaults"]([], bind="8443"), replace=True)
-    if logins:
-        identity_transport(identity, provision=True)
+    save("edge", "sites.conf", closed_sites(config), replace=True)
     for product, (role, ca) in clients.items():
         if ca:
             save(product, "edge.crt", ca, replace=True)
         save(product, product + ".json", json.dumps(role), replace=True)
     save("identity", "identity.json", json.dumps(identity), replace=True)
     save("edge", "deployment.json", json.dumps(config), replace=True)
+    save("edge", "settings", settings_digest(config, sites), replace=True)
     save("edge", "sites.conf", server_text, replace=True)
 
 

@@ -123,7 +123,7 @@ test("encrypted upload approval covers the exact selection, staging and version,
     digest: "a".repeat(64),
     epoch: 1,
     version: "0.1.0",
-    hostSdkVersion: "0.6.0",
+    hostSdkVersion: "0.7.0",
   };
   const device = { deviceId: id(), userId: actor.id, instanceId: actor.instance };
   const resource = {

@@ -17,7 +17,7 @@ assert options in ([], ["--emulator"])
 emulator = bool(options)
 abi = "x86_64" if emulator else "arm64-v8a"
 assert product in ("traveler", "admin")
-assert version in ("0.3.2", "0.3.2-preview")
+assert version in ("0.3.3", "0.3.3-preview")
 preview = version.endswith("-preview")
 package = "top.aeoliang.hotel" + (".admin" if product == "admin" else "") + (".preview" if preview else "")
 label = ("白日梦酒店后台" if product == "admin" else "白日梦酒店") + (" Preview" if preview else "")
@@ -72,7 +72,7 @@ def download_webkit(url, checksum, attempts=5, initial_delay=2.0, opener=urlopen
 
 def webkit(directory):
     # Only the system WebView engine is used. AndroidX exposes its supported
-    # per-process proxy API without reflection into hidden Android internals.
+    # origin-restricted document messaging and application credential APIs.
     checksum = "265604786ea1c9679e3f860f7f13072375c141f46db9092ed8ef5ecd599a516d"
     url = "https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.14.0/webkit-1.14.0.aar"
     aar = Path(os.environ["RUNNER_TEMP"]) / f"webkit-{checksum}.aar"
@@ -127,7 +127,8 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
         short = activity.get(ns + "name", "").removeprefix(".")
         if short not in activities or short in found or activity.get(ns + "exported") != activities[short]:
             raise ValueError("Unexpected or duplicate activity declaration")
-        if short != "HotelActivity" and (activity.get(ns + "process") != ":" + short.removesuffix("Activity").lower()
+        if short != "HotelActivity" and (activity.get(ns + "excludeFromRecents") != "true"
+                or activity.get(ns + "process") != ":" + short.removesuffix("Activity").lower()
                 or activity.find("intent-filter") is not None):
             raise ValueError("Approval requires a private isolated activity")
         found.add(short)
@@ -183,11 +184,15 @@ with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
     for permission in private_permissions:
         assert (permission.encode() in tree) == (product == "traveler"), permission
     assert b"android.permission.ACCESS_BACKGROUND_LOCATION" not in tree
+    assert b"android.permission.HIDE_OVERLAY_WINDOWS" in tree
     with ZipFile(output) as archive:
         dex = archive.read("classes.dex")
         for short in activities:
             name = (namespace + short).encode()
             assert name in tree and b"L" + name.replace(b".", b"/") + b";" in dex
+        for short in ("ProtectedActivity", "ProtectedChannel"):
+            assert b"L" + (namespace + short).replace(".", "/").encode() + b";" in dex
+        assert archive.read("res/raw/protected_operations.js") == (source / "res/raw/protected_operations.js").read_bytes()
         assert archive.testzip() is None
         assert archive.read("assets/notice.json") == (Path(web) / "notice.json").read_bytes()
         assert archive.read("assets/index.html") == (Path(web) / "index.html").read_bytes()

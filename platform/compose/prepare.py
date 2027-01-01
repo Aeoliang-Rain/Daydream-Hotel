@@ -22,7 +22,8 @@ def prepare(source, pin, channel, candidate, context, products=()):
     suffix = "-candidate" if candidate else ""
     web = version + ("-preview" if preview else "")
     archive = f"daydream-linux-x64-{channel}-{version}{suffix}.tar.gz"
-    names = [archive] + [f"{p}-web-{web}{suffix}.tar.gz" for p in products]
+    tools = f"daydream-deploy-linux-{version}{suffix}.tar.gz"
+    names = [archive, tools] + [f"{p}-web-{web}{suffix}.tar.gz" for p in products]
     incoming = context / "incoming"
     incoming.mkdir()
     manifest = source / "SHA256SUMS"

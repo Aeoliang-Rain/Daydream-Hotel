@@ -52,6 +52,7 @@ try {
       body: JSON.stringify({
         instance,
         web: true,
+        policyRevision: 0,
         handle: id(),
         mode: "external",
         authorize: `${issuer}oidc/authorize?${q}`,

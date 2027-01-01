@@ -1,6 +1,7 @@
 //! Optional loopback Forgejo upstream. Pin each repository by service, numeric
 //! ID and canonical path. Read credentials are assigned to one hotel subject.
 pub(crate) mod git;
+pub(crate) mod relay;
 pub(crate) mod web;
 use super::*;
 use base64::engine::general_purpose::STANDARD;

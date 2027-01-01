@@ -694,7 +694,7 @@ export async function verifyFunctions(loginArgs) {
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,
-      hostSdkVersion: "0.6.0",
+      hostSdkVersion: "0.7.0",
     };
     let listing;
     for (let offset = 0; !listing; offset += 24) {

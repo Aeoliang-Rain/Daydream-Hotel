@@ -35,7 +35,7 @@ def synthetic_run(case="N01", phase="self", attempt=1):
     manifest = synthetic_manifest()
     seed = [case, phase, attempt]
     data = {
-        "schema": 1,
+        "schema": 2,
         "case": case,
         "candidate": fingerprint(manifest),
         "phase": phase,
@@ -79,6 +79,19 @@ def synthetic_run(case="N01", phase="self", attempt=1):
                 trace=traces.setdefault(step.flow, index),
                 route=[actor, actor + 2, actor + 4],
             )
+        if step.access:
+            event["requests"] = [
+                {
+                    "id": index,
+                    "scope": step.access,
+                    "trace": event["trace"],
+                    "account": event["account"],
+                    "route": event["route"].copy(),
+                    "generation": actor + 20,
+                    "transport": "entry-https-only",
+                    "decision": "authorized",
+                }
+            ]
         if step.marker:
             event.update(owner=step.actor, marker=actor + 10)
         if step.release:
@@ -110,6 +123,19 @@ class Trials(unittest.TestCase):
         for case in CASES:
             keys = [step.key for step in steps(case)]
             self.assertEqual(len(set(keys)), len(keys))
+        defaults = {step.key: step.result for step in steps("defaults")}
+        for product in ("traveler", "studio", "admin"):
+            for key, result in (
+                ("direct", "separate-https-origins"),
+                ("url-only", "public-config"),
+                ("default-internal", "disabled"),
+                ("default-site", "disabled"),
+                ("default-external", "external-session"),
+                ("external-failure", "no-fallback"),
+                ("selected-site", "only-selected"),
+                ("restart", "settings-kept"),
+            ):
+                self.assertEqual(defaults[f"{product}.{key}"], result)
         for case, cell in CELLS.items():
             keys = {step.key for step in steps(case)}
             for method in ("invite", "manual"):
@@ -117,6 +143,25 @@ class Trials(unittest.TestCase):
                     flow = f"{method}.{actor}"
                     for name in ("probe", "identity", "cloud", "callback", "local", "activate"):
                         self.assertIn(f"{flow}.{name}", keys)
+                for name in (
+                    "wrong-product",
+                    "missing-route",
+                    "wrong-proxy",
+                    "bad-certificate",
+                    "wrong-origin",
+                    "invalid-identity",
+                    "cancel-login",
+                    "expired-callback",
+                    "stale-callback",
+                    "local-cancel",
+                    "local-timeout",
+                    "local-disconnect",
+                    "cross-account",
+                    "target-change",
+                    "reconnect",
+                    "no-replay",
+                ):
+                    self.assertIn(f"{method}.{name}", keys)
             self.assertEqual("invite.active-only" in keys, cell.runtime == "android")
             self.assertEqual("invite.window-second" in keys, cell.runtime == "windows")
             self.assertEqual("invite.other-tab" in keys, case.startswith("W"))
@@ -126,6 +171,128 @@ class Trials(unittest.TestCase):
             self.assertEqual(
                 "invite.A.remote-takeover" in keys, cell.product == "admin" and case != "N04"
             )
+
+    def test_native_access_for_both_accounts_including_publishers(self):
+        for case in (*CELLS, *CREATORS):
+            with self.subTest(case=case):
+                plan = {step.key: step for step in steps(case)}
+                for step in plan.values():
+                    if not step.key.endswith(".identity"):
+                        continue
+                    native = (
+                        target(case).site == "native"
+                        or case in CREATORS
+                        and step.product == "studio"
+                    )
+                    start = f"{step.flow}.native-access"
+                    self.assertEqual(start in plan, native)
+                    if not native:
+                        self.assertFalse(step.access)
+                        continue
+                    self.assertEqual(plan[start].result, "in-app-without-inner-certificate")
+                    for key, scope in (
+                        ("native-access", "start"),
+                        ("identity", "identity"),
+                        ("cloud", "cloud"),
+                        ("callback", "callback"),
+                        ("summary", "summary"),
+                        ("local", "confirm"),
+                        ("activate", "activate"),
+                    ):
+                        self.assertEqual(plan[f"{step.flow}.{key}"].access, scope)
+                    self.assertTrue(
+                        any(
+                            item.flow == step.flow and item.access in ("business", "publish")
+                            for item in plan.values()
+                        )
+                    )
+                if case not in CREATORS and target(case).site == "native":
+                    for method in ("invite", "manual"):
+                        for key in (
+                            "missing-proof",
+                            "foreign-proof",
+                            "wrong-purpose",
+                            "revoked-proof",
+                            "proof-replay",
+                            "policy-change",
+                            "early-business",
+                            "delivery-timeout",
+                        ):
+                            self.assertEqual(plan[f"{method}.{key}"].result, "no-session")
+                        self.assertEqual(
+                            plan[f"{method}.credential-isolation"].result, "trusted-ui-only"
+                        )
+                        for scope in ("background", "reconnect"):
+                            self.assertEqual(plan[f"{method}.{scope}"].access, scope)
+
+    def test_reject_obsolete_observations_even_if_schema_is_relabelled(self):
+        for case in CASES:
+            data = synthetic_run(case)
+            self.assertRaises(Invalid, evaluate, {**data, "schema": 1}, self.manifest)
+        data = synthetic_run()
+        for key in ("invite.native-channel", "invite.no-channel"):
+            stale = deepcopy(data)
+            observed(stale, "invite.missing-proof")["step"] = key
+            self.assertRaises(Invalid, evaluate, stale, self.manifest)
+        observed(data, "invite.A.native-access")["result"] = "account-tunnel"
+        self.assertRaises(Invalid, evaluate, data, self.manifest)
+        data = synthetic_run()
+        del observed(data, "invite.B.cloud")["requests"]
+        self.assertRaises(Invalid, evaluate, data, self.manifest)
+
+    def test_every_protected_request_needs_its_own_account_and_authorization(self):
+        for name, value in (
+            ("account", 2),
+            ("trace", 999),
+            ("route", [2, 4, 6]),
+            ("generation", 999),
+            ("scope", "identity"),
+            ("scope", "public"),
+            ("decision", "skipped"),
+            ("decision", "denied"),
+            ("transport", "unverified"),
+            ("transport", "plaintext"),
+            ("transport", "nested-tls"),
+        ):
+            with self.subTest(field=name, value=value):
+                data = synthetic_run()
+                requests = observed(data, "invite.A.callback")["requests"]
+                requests.append({**requests[0], "id": 300})
+                self.assertEqual(evaluate(data, self.manifest)["status"], "recorded")
+                requests[1][name] = value
+                result = evaluate(data, self.manifest)
+                self.assertEqual(result["status"], "failed")
+                self.assertTrue(any(s.startswith("invite.A.callback/") for s in result["failed"]))
+        for key in ("invite.B.identity", "manual.B.claim-repeat", "manual.reconnect"):
+            data = synthetic_run()
+            observed(data, key)["requests"] = []
+            self.assertIn(key + "/missing-request", evaluate(data, self.manifest)["failed"])
+        data = synthetic_run("creators-W01")
+        observed(data, "first.publish")["requests"][0]["id"] = observed(
+            data, "studio.invite.A.cloud"
+        )["requests"][0]["id"]
+        self.assertIn("first.publish/reused-request", evaluate(data, self.manifest)["failed"])
+
+    def test_request_shape_disallows_raw_data_and_non_native_substitution(self):
+        for key, value in (
+            ("proof", "example"),
+            ("id", True),
+            ("generation", 0),
+            ("account", 65536),
+            ("route", [True, 3, 5]),
+            ("route", [1, 2, "cookie"]),
+            ("decision", "passed"),
+            ("scope", "example"),
+            ("transport", "https://example.invalid"),
+        ):
+            data = synthetic_run()
+            observed(data, "invite.A.cloud")["requests"][0][key] = value
+            self.assertRaises(Invalid, evaluate, data, self.manifest)
+        data = synthetic_run("creators-W01")
+        observed(data, "traveler.invite.A.cloud")["requests"] = observed(
+            data, "studio.invite.A.cloud"
+        )["requests"]
+        self.assertRaises(Invalid, evaluate, data, self.manifest)
 
     def test_every_case_and_phase_separate(self):
         report = inventory(self.manifest, [])
@@ -152,6 +319,9 @@ class Trials(unittest.TestCase):
         self.assertEqual(evaluate(data, self.manifest)["status"], "limited")
 
     def test_missing_proof_remains_unverified(self):
+        defaults = synthetic_run("defaults")
+        defaults["services"]["route"] = "unused"
+        self.assertEqual(evaluate(defaults, self.manifest)["status"], "unverified")
         for key in ("evidence", "device", "source", "metrics", "artifacts"):
             data = synthetic_run("creators-N01")
             if key == "source":
@@ -279,8 +449,13 @@ class Trials(unittest.TestCase):
             if key not in ("artifacts", "events", "architecture", "site")
         }
         helper.update(
-            case="support", tool="native-tunnel", result="observed", run=fingerprint("helper")
+            case="support", tool="native-access", result="observed", run=fingerprint("helper")
         )
+        self.assertRaises(Invalid, evaluate, {**helper, "tool": "native-tunnel"}, self.manifest)
+        for tool in ("native-access", "web-invite-login", "web-invite-container", "linux-install"):
+            report = inventory(self.manifest, [{**helper, "tool": tool}])
+            self.assertEqual(report["support"][0]["status"], "support-only")
+            self.assertEqual(len(report["outstanding"]), 48)
         for pair in ([helper, data], [data, helper]):
             self.assertRaises(Invalid, inventory, self.manifest, pair)
 

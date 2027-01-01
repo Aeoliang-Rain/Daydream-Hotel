@@ -170,7 +170,7 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
     "daydream.dream": { protocols: [protocolVersion], manifestVersion },
   });
   assert.deepEqual(defaultProtocols, [protocolVersion]);
-  assert.equal(sdkVersion, "0.6.0");
+  assert.equal(sdkVersion, "0.7.0");
   assert.equal(protocolVersion, 5);
   assert.equal(manifestVersion, 1);
 });
@@ -268,7 +268,6 @@ test("SEC-04 & REQ-07: renderer never caches or forwards raw syncKey and exposes
         state: "pending",
         id: "11111111-1111-4111-8111-111111111111",
         mode: "external",
-        transport: "direct",
         url: "https://id.example/_ddh/manage/11111111-1111-4111-8111-111111111111",
         expires: 9999999999,
       };
@@ -641,6 +640,65 @@ test("PERF-13: attachment upload avoids double Blob read, bounds concurrency, an
   assert.equal(progressAfterFail, 0);
 });
 
+test("cloud prompts distinguish local waiting from external navigation", async () => {
+  const id = "22222222-2222-4222-8222-222222222222";
+  const context = {
+    dream: "33333333-3333-4333-8333-333333333333",
+    digest: "b".repeat(64),
+    version: "0.1.0",
+    epoch: 1,
+    hostSdkVersion: sdkVersion,
+    issuingModule: "bridge",
+  };
+  const url = `https://auth.example.test/_ddh/privacy/${id}`;
+  for (const [mode, address, valid] of [
+    ["internal", undefined, true],
+    ["internal", url, true],
+    ["external", url, true],
+    ["external", undefined, false],
+    ["internal", url.replace("https:", "http:"), false],
+    ["internal", `${url}?next=unexpected`, false],
+    ["external", url.replace(id, "another"), false],
+    ["untrusted", url, false],
+  ]) {
+    const shown = [];
+    const cancelled = [];
+    const request = async (cmd, body) => {
+      if (cmd === "startPrivacyRun") return { run: "bound" };
+      if (cmd === "privacyRead") {
+        if (body.prompt === id) return { state: "approved", value: "visible" };
+        return {
+          state: "pending",
+          mode,
+          id,
+          expires: Math.floor(Date.now() / 1000) + 30,
+          ...(address === undefined ? {} : { url: address }),
+        };
+      }
+      if (cmd === "cancelPrivacy") return cancelled.push(body.prompt);
+      if (cmd === "endPrivacyRun") return;
+      assert.fail(cmd);
+    };
+    const session = await startCloudSession(request, context, "main", async (prompt) => {
+      shown.push(prompt.url);
+    });
+    try {
+      const read = session.request("diary", { kind: "list" });
+      if (valid) {
+        assert.equal(await read, "visible");
+        assert.deepEqual(shown, [address]);
+        assert.deepEqual(cancelled, []);
+      } else {
+        await assert.rejects(read, /PRIVACY_CONTEXT_CHANGED/);
+        assert.deepEqual(shown, []);
+        assert.deepEqual(cancelled, [id]);
+      }
+    } finally {
+      await session.close();
+    }
+  }
+});
+
 test("startCloudSession handles prompt approval, abort cancellation, close guard, and manage polling", async () => {
   const promptId = "33333333-3333-4333-8333-333333333333";
   const calls = [];
@@ -654,7 +712,6 @@ test("startCloudSession handles prompt approval, abort cancellation, close guard
           state: "pending",
           id: promptId,
           mode: "internal",
-          transport: "tunnel",
           url: `https://id.example/_ddh/privacy/${promptId}`,
           expires: Math.floor(Date.now() / 1000) + 120,
         };
@@ -665,7 +722,6 @@ test("startCloudSession handles prompt approval, abort cancellation, close guard
           state: "pending",
           id: promptId,
           mode: "internal",
-          transport: "tunnel",
           url: `https://id.example/_ddh/privacy/${promptId}`,
           expires: Math.floor(Date.now() / 1000) + 120,
         };

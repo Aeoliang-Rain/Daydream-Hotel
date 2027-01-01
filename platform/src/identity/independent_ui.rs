@@ -52,7 +52,30 @@ struct Confirmation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Password {
-    password: String,
+    password: SecretText,
+}
+
+// Deserialization and subsequent validation can fail at any field. Avoid
+// deriving Debug or Clone, and wipe the owned input even on an early return.
+#[derive(Deserialize, PartialEq)]
+#[serde(transparent)]
+struct SecretText(String);
+impl std::ops::Deref for SecretText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl Drop for SecretText {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+impl SecretText {
+    fn into_field(mut self) -> serde_json::Value {
+        // Move the allocation directly into the protected upstream encoder.
+        serde_json::Value::String(std::mem::take(&mut self.0))
+    }
 }
 struct Reset {
     endpoint: String,
@@ -85,7 +108,7 @@ struct Session {
 #[serde(deny_unknown_fields)]
 struct Credentials {
     email: String,
-    password: Option<String>,
+    password: Option<SecretText>,
     passwordless: Option<bool>,
     pow: String,
     consent: Option<String>,
@@ -209,7 +232,9 @@ async fn send(
         req = req.header(header::CONTENT_LENGTH, "0");
     }
     if let Some(v) = data {
-        req = req.json(&v);
+        req = req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(access::encode_json(v)?);
     }
     let r = req.send().await?;
     l.jar
@@ -350,7 +375,8 @@ async fn change_password(
     }
     let value = ui.reset.as_mut().ok_or_else(deny)?;
     value.challenge = None;
-    let mut request = json!({"password":input.password,"magic_link_id":value.magic_link_id});
+    let mut request = json!({"magic_link_id":value.magic_link_id});
+    request["password"] = input.password.into_field();
     if let Some(proof) = value.mfa.take() {
         request["mfa_code"] = json!(proof);
     }
@@ -643,14 +669,14 @@ pub(super) async fn handle(
     let (mut payload, enrollment) = login_request(g, l)?;
     payload["email"] = json!(input.email);
     payload["pow"] = json!(input.pow);
-    if let Some(v) = input.password {
-        payload["password"] = json!(v)
-    }
     let subject = format!("email:{}", input.email);
     ui.factor.attach(&mut payload, &subject, input.consent.as_deref())?;
     set_choices(l, &mut ui, input.manage.unwrap_or(false), input.preset.as_deref(),
         input.cloud_allowed.as_deref(), input.cloud == Some(true))?;
     ui.passwordless = passwordless;
+    if let Some(password) = input.password {
+        payload["password"] = password.into_field();
+    }
     let r = send(g, l, Method::POST, AUTH, h, Some(payload), Some(&token)).await?;
     login_result(g, l, h, &mut ui, r, Some(subject), enrollment).await
 }
@@ -774,6 +800,20 @@ async fn login_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_input_moves_to_the_wire_without_a_second_string() {
+        let input: Password = serde_json::from_str(r#"{"password":"one\u0020value"}"#).unwrap();
+        let storage = input.password.as_ptr();
+        let field = input.password.into_field();
+        assert_eq!(field.as_str().unwrap().as_ptr(), storage);
+        let mut body = json!({});
+        body["password"] = field;
+        let encoded = access::encode_json(body).unwrap();
+        assert!(encoded.as_ref() == br#"{"password":"one value"}"#);
+        assert!(serde_json::from_str::<Password>(r#"{"password":"test","extra":true}"#).is_err());
+        assert!(serde_json::from_str::<Password>(r#"{"password":false}"#).is_err());
+    }
+
     #[test]
     fn confirmation_requires_exact_origin_user_and_one_time_link() {
         let origin = "https://auth.example.test:16090";

@@ -29,8 +29,9 @@ export async function verifyStorage(args) {
     ).rows[0].member;
     async function client(peer) {
       const attested = session();
-      const { legalSequence } = await attested.send("me", {}, 200, name, { interactive: true });
-      const extra = { pushSession: uuid(), legalSequence, visitExpires: attested.auth.expires };
+      const pushSession = uuid();
+      const { legalSequence } = await attested.send("me", {}, 200, name, { interactive: true, pushSession });
+      const extra = { pushSession, legalSequence, visitExpires: attested.auth.expires };
       const consent = (descriptor) => attested.send("consentUpload", descriptor, null, name, extra);
       let upload;
       const connect = () =>

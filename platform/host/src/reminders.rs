@@ -408,13 +408,13 @@ mod permission_tests {
             binding,
             #[cfg(windows)]
             surfaces: None,
+            http: crate::AccountHttp::fixture("http://127.0.0.1:1"),
             entry: "http://127.0.0.1:1".into(),
             routing: String::new(),
             instance: Uuid::new_v4().to_string(),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
             pending: None,
             staged: None,
-            tunnel: false,
+            login_revision: 1,
             session: Some("hotel=local".into()),
             modes: vec![],
             legal: Value::Null,
@@ -477,13 +477,14 @@ mod permission_tests {
         let runs={
             let mut lock=host.connection.lock().await;
             let c=lock.as_mut().unwrap();
+            c.http = crate::AccountHttp::fixture(&entry);
             c.entry=entry;
             c.runs.clone()
         };
         let mut req=json!({"op":"instant","dream":Uuid::new_v4().to_string(),
             "category":"timer","version":"0.1.0","digest":"a".repeat(64),
             "epoch":1,"sdk":5,"protocolVersion":5,"manifestVersion":1,
-            "hostSdkVersion":"0.6.0","source":"main","decision":"login",
+            "hostSdkVersion":"0.7.0","source":"main","decision":"login",
             "request":Uuid::new_v4().to_string(),"receipt":Uuid::new_v4().to_string()});
         for (index,(decision,forward)) in [("login",false),("once",true),("login",true),("login",false),("once",true)]
             .into_iter().enumerate() {

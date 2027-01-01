@@ -5,6 +5,7 @@ import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import {
   createHash,
+  createHmac,
   generateKeyPairSync,
   randomBytes,
   sign,
@@ -21,6 +22,7 @@ import { packageDigest, notebook } from "./checks/program-fixture.mjs";
 import { workspaceSamples } from "./checks/workspace-samples.mjs";
 import { recoveryProgram, exerciseFiles } from "./checks/check-files.mjs";
 import { nativeRoute, routeCertificate } from "./checks/native-route.mjs";
+import { callback as nativeCallback } from "./checks/native-interaction.mjs";
 import { testPort } from "./transfer/test-port.mjs";
 import { agreement, readyAccounts, verifyLegal, verifyRights } from "./verify-legal.mjs";
 import { fixtureSource, sourceFixture } from "./checks/verify-source.mjs";
@@ -110,7 +112,7 @@ const oidc = createServer(async (req, res) => {
   if (req.url === "/private/status") {
     assert.equal(req.headers["x-identity-key"], visitGate);
     return res.end(JSON.stringify({
-      tls: true, origin: new URL(trusted).origin, product: selected,
+      origin: new URL(trusted).origin, product: selected,
       webCallback: mockedCallback, visitKeyConfigured: true, privacyEntryConfigured: true,
     }));
   }
@@ -125,9 +127,14 @@ const oidc = createServer(async (req, res) => {
       assert.equal(url.origin + url.pathname, trusted + "oidc/authorize");
       const ticket = randomBytes(32).toString("base64url");
       assert(!grants.has(request.handle));
-      grants.set(request.handle, { ticket, params: url.searchParams, choice: confirm });
+      assert(Number.isSafeInteger(request.policyRevision) && request.policyRevision >= 0);
+      grants.set(request.handle, {
+        ticket, params: url.searchParams, choice: confirm, revision: request.policyRevision,
+        native: !request.web && request.mode === "internal",
+      });
       starts.set(ticket, request.handle);
-      return res.end(JSON.stringify({ ticket, tunnel: request.tunnel }));
+      const now = Date.now();
+      return res.end(JSON.stringify({ ticket, ticketExpiresAt: now + 180_000, loginExpiresAt: now + 300_000 }));
     }
     const grant = grants.get(request.handle);
     if (!grant) return res.writeHead(404).end();
@@ -146,9 +153,16 @@ const oidc = createServer(async (req, res) => {
       .digest("hex");
     if (grant.choice === "accept") visitProof = visitReceipt(visitKey, op);
     const receipt = grant.choice === "empty" ? visitReceipt(visitKey, op, "", "") : visitProof;
-    return res
-      .writeHead(204, grant.choice === "skip" ? {} : { "x-hotel-cloud-receipt": receipt })
-      .end();
+    if (grant.choice === "skip") return res.writeHead(204).end();
+    if (grant.native) {
+      const issued = Math.floor(Date.now() / 1000);
+      const scope = [instance, selected, op, "internal", new URL(trusted).origin, false,
+        issued, grant.params.get("client_id"), grant.revision];
+      const proof = createHmac("sha256", visitKey)
+        .update(JSON.stringify(["ddh-cloud-privacy-v1", "login", scope])).digest("base64url");
+      res.setHeader("x-hotel-interaction", issued + "." + proof);
+    }
+    return res.writeHead(204, { "x-hotel-cloud-receipt": receipt }).end();
   }
   if (preview && req.url.startsWith("/_ddh/start/")) {
     const ticket = req.url.slice("/_ddh/start/".length);
@@ -400,7 +414,7 @@ async function runSuite() {
   }
   const data = {
     dream, version, sdk: 5, digest, epoch: 1,
-    protocolVersion: 5, manifestVersion: 1, hostSdkVersion: "0.6.0",
+    protocolVersion: 5, manifestVersion: 1, hostSdkVersion: "0.7.0",
   };
   const notes = notebook(rpc, data);
   const entry = { key: "book", value: "A", request: uuid() };
@@ -411,7 +425,7 @@ async function runSuite() {
   assert.deepEqual(health.protocols, [5]);
   assert.equal(health.manifestVersion, 1);
   assert.equal(health.protocolVersion, 5);
-  assert.equal((await rpc("me")).version, "0.3.2");
+  assert.equal((await rpc("me")).version, "0.3.3");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [5]);
   const { verifyProtocol } = await import("./checks/verify-protocol.mjs");
   await verifyProtocol({ rpc, db, hotel, data });
@@ -757,7 +771,7 @@ async function runSuite() {
       sdk: 5,
       protocolVersion: 5,
       manifestVersion: 1,
-      hostSdkVersion: "0.6.0",
+      hostSdkVersion: "0.7.0",
     };
     const media = {
       dream: radio.dream,
@@ -877,7 +891,7 @@ async function runSuite() {
       digest: sum,
       version: pkg.version,
       sdk: 5,
-      hostSdkVersion: "0.6.0",
+      hostSdkVersion: "0.7.0",
       protocolVersion: 5,
       manifestVersion: 1,
     };
@@ -1238,7 +1252,7 @@ async function runSuite() {
       IDENTITY_KEY: visitGate,
       AUTH_METHODS: "external,internal",
     };
-    await run("traveler", nativeBase, { ...direct, NATIVE_IDENTITY_TRANSPORT: "tunnel" }, "/client/info");
+    await run("traveler", nativeBase, direct, "/client/info");
     nativeIngress = await nativeRoute(
       publicEndpoint,
       nativeBase,
@@ -1247,7 +1261,6 @@ async function runSuite() {
     const discovery = await (await nativeIngress.send("/client/info")).json();
     assert.equal(discovery.publicOrigin, publicEndpoint);
     assert.equal(discovery.approvalOrigin, publicEndpoint);
-    assert.equal(discovery.nativeIdentityTransport, "tunnel");
     assert(discovery.nativeModes.includes("internal"));
     const localPost = (path, headers = {}, body = {}) =>
       nativeIngress.send("/client/" + path, {
@@ -1269,7 +1282,6 @@ async function runSuite() {
         PUBLIC_ORIGIN: endpoint,
         HOTEL_ENTRY: hotel,
         OIDC_CLIENT: "demo",
-        OIDC_NATIVE_CLIENT: "demo",
         OIDC_ISSUER: trusted,
         OIDC_AUTHORIZE: `${trusted}oidc/authorize`,
         OIDC_TOKEN: `${issuer}/visit/token`,
@@ -1294,11 +1306,10 @@ async function runSuite() {
       });
     const directInternal = await browserPost(
       "login?mode=internal",
-      { "x-loopback-port": "54321" },
+      { "x-loopback-port": "54321", "sec-daydream-native": "1", "sec-fetch-site": "same-origin" },
       { legal },
     );
     assert.equal(directInternal.status, 403);
-    assert.equal((await directInternal.json()).error, "IDENTITY_TRANSPORT_UNAVAILABLE");
     assert.equal(directInternal.headers.get("set-cookie"), null);
     const invoke = browserPost;
     const enter = async (mode, choice, local = false) => {
@@ -1308,23 +1319,33 @@ async function runSuite() {
       const first = await invoke(
         `login?mode=${mode}`,
         local
-          ? { "x-loopback-port": "54321", ...(mode === "internal" ? { "x-identity-transport": "tunnel" } : {}) }
+          ? { "x-loopback-port": "54321", ...(mode === "internal" ? { "sec-daydream-native": "1" } : {}) }
           : {},
         { cloudPrivacy: true, legal },
       );
+      const proof = (await first.clone().json()).nativeProof;
+      if (local && mode === "internal") assert(/^[\w-]{43}$/.test(proof));
+      else assert.equal(proof, undefined);
       auth = await loginParams(first);
+      const params = new URLSearchParams({ state: auth.get("state"), code: "synthetic" });
       const resume = () => {
-        const path = "/client/callback?state=" + auth.get("state") + "&code=synthetic";
+        if (proof) return nativeIngress.send("/client/native-callback",
+          nativeCallback(publicEndpoint, jar(first), proof, params));
+        const path = "/client/callback?" + params;
         const options = { headers: { cookie: jar(first) }, redirect: "manual" };
         return local ? nativeIngress.send(path, options) : fetch(endpoint + path, options);
       };
       const callback = await resume();
       assert.equal(callback.status, 303);
-      assert.equal((await resume()).status, 401);
+      assert.equal((await resume()).status, proof ? 403 : 401);
       const headers = { cookie: local ? jar(callback) : await confirmWeb(endpoint, callback) };
       const guard = callback.headers.get("x-hotel-visit");
       if (!local) assert.equal(guard, null);
       if (guard) headers["x-hotel-visit"] = guard;
+      if (proof) {
+        headers["x-hotel-privacy"] = callback.headers.get("x-hotel-privacy");
+        assert([headers["x-hotel-privacy"], guard].every((token) => /^[\w-]{43}$/.test(token)));
+      }
       if (local) {
         assert.match(headers.cookie, /^__Host-ddh-traveler-staged=/);
         assert.equal((await invoke("rpc", headers, { command: "me" })).status, 401);

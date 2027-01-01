@@ -2,6 +2,7 @@
 // certificate trusted by these test clients. Neither DNS nor OS trust changes.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { request as forward } from "node:http";
@@ -51,9 +52,12 @@ export async function nativeRoute(origin, upstream, credential) {
     return s.address().port;
   };
   const paths = { a: [], b: [] };
+  const proxyAuth = {};
   const proxies = {};
   for (const lane of ["a", "b"]) {
+    proxyAuth[lane] = "Basic " + Buffer.from(lane + ":" + randomBytes(16).toString("hex")).toString("base64");
     const allowed = (req) => {
+      assert(!req.headers["proxy-authorization"], "proxy credentials reached the product origin");
       const route = (req.headers.cookie ?? "").split(/;\s*/).filter((v) => v.startsWith("route="));
       if (req.headers.host !== site.host || req.headers["x-route"] !== lane ||
           route.length !== 1 || route[0] !== "route=" + lane ||
@@ -82,7 +86,8 @@ export async function nativeRoute(origin, upstream, credential) {
       req.pipe(out);
     });
     entry.on("upgrade", (req, socket, head) => {
-      if (!allowed(req)) return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      if (!allowed(req) || req.headers.upgrade?.toLowerCase() !== "websocket")
+        return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       const out = pass(req);
       out.once("error", () => socket.destroy());
       out.once("response", (r) => {
@@ -91,8 +96,9 @@ export async function nativeRoute(origin, upstream, credential) {
       });
       out.once("upgrade", (r, raw, first) => {
         track(raw);
-        socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " +
-          r.headers.upgrade + "\r\n\r\n");
+        assert.equal(r.headers.upgrade.toLowerCase(), "websocket");
+        socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+          "Sec-WebSocket-Accept: " + r.headers["sec-websocket-accept"] + "\r\n\r\n");
         if (head.length) raw.write(head);
         if (first.length) socket.write(first);
         raw.pipe(socket).pipe(raw);
@@ -102,6 +108,9 @@ export async function nativeRoute(origin, upstream, credential) {
     const port = await listen(entry);
     const proxy = createServer(server, (_, res) => res.writeHead(405).end());
     proxy.on("connect", (req, socket, first) => {
+      assert(!req.headers.cookie && !req.headers["x-route"] && !req.headers["x-hotel-interaction"]);
+      if (req.headers["proxy-authorization"] !== proxyAuth[lane])
+        return socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
       if (req.url !== site.hostname + ":" + (site.port || "443"))
         return socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
       const raw = dial(port, ip, () => {
@@ -114,20 +123,24 @@ export async function nativeRoute(origin, upstream, credential) {
     proxies[lane] = await listen(proxy);
   }
 
-  function agent(lane) {
+  function agent(lane, { servername = site.hostname, ca = server.cert, auth = proxyAuth[lane] } = {}) {
     const client = new Agent({ keepAlive: false });
     client.createConnection = (_, done) => {
       const connect = request({
         host: ip, port: proxies[lane], method: "CONNECT",
         path: site.hostname + ":" + (site.port || "443"),
-        ca: server.cert, servername: "proxy.test", agent: false,
+        headers: { "proxy-authorization": auth },
+        ca: server.cert, servername: "proxy.test", rejectUnauthorized: true, agent: false,
       });
       connect.once("error", done);
       connect.once("connect", (r, socket, head) => {
-        assert.equal(r.statusCode, 200);
+        if (r.statusCode !== 200) {
+          socket.destroy();
+          return done(Error("CONNECT failed: " + r.statusCode));
+        }
         assert.equal(head.length, 0);
         assert(socket.authorized);
-        const entry = secure({ socket, servername: site.hostname, ca: server.cert });
+        const entry = secure({ socket, servername, ca, rejectUnauthorized: true });
         entry.once("error", done);
         entry.once("secureConnect", () => {
           assert(entry.authorized);
@@ -140,14 +153,15 @@ export async function nativeRoute(origin, upstream, credential) {
     return client;
   }
 
-  function send(path, { method = "GET", headers = {}, body } = {}, lane = "a", via = lane) {
+  function send(path, { method = "GET", headers = {}, body } = {}, lane = "a", via = lane, options) {
+    assert(path.startsWith("/client/") && new URL(path, origin).origin === origin);
     return new Promise((resolve, reject) => {
       const h = {
         "x-route": lane,
         ...headers,
         cookie: ["route=" + lane, headers.cookie].filter(Boolean).join("; "),
       };
-      const req = request(origin + path, { method, headers: h, agent: agent(via) });
+      const req = request(origin + path, { method, headers: h, agent: agent(via, options) });
       req.once("error", reject);
       req.once("response", async (r) => {
         try {
@@ -164,8 +178,12 @@ export async function nativeRoute(origin, upstream, credential) {
         }
       });
       req.once("upgrade", (r, socket, head) => {
-        assert.equal(r.headers.upgrade, "ddh-identity-tls-v1");
-        assert.equal(head.length, 0);
+        assert.equal(path, "/client/forge-socket");
+        assert.equal(r.headers.upgrade.toLowerCase(), "websocket");
+        const accept = createHash("sha1")
+          .update(h["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+        assert(r.headers["sec-websocket-accept"] === accept);
+        if (head.length) socket.unshift(head);
         resolve(socket);
       });
       req.end(body);
@@ -174,6 +192,17 @@ export async function nativeRoute(origin, upstream, credential) {
   return {
     send,
     paths,
+    async rejectInvalidRoutes() {
+      const path = "/client/info";
+      const before = paths.a.length;
+      await assert.rejects(send(path, {}, "a", "a", { ca: [] }), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+      await assert.rejects(send(path, {}, "a", "a", { servername: "wrong.test" }),
+        { code: "ERR_TLS_CERT_ALTNAME_INVALID" });
+      await assert.rejects(send(path, {}, "a", "a", { auth: proxyAuth.b }), /CONNECT failed: 407/);
+      for (const headers of [{ "x-route": "b" }, { cookie: "route=b" }, { cookie: "route=a" }])
+        assert.equal((await send(path, { headers })).status, 403);
+      assert.equal(paths.a.length, before);
+    },
     close() {
       for (const listener of listeners) listener.close();
       for (const socket of sockets) socket.destroy();
