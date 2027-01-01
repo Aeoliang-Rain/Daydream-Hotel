@@ -78,14 +78,48 @@ function Test-InstalledFonts([string]$Web) {
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class InstalledHotelDialog {
+    private delegate bool Visitor(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Visitor visit, IntPtr data);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint id);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder text, int length);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool PostMessage(IntPtr window, uint message, UIntPtr w, IntPtr l);
-    public static bool Select(IntPtr window, uint process, bool stay) {
+
+    private static bool Matches(IntPtr window, uint process, string title) {
         uint owner;
         if (GetWindowThreadProcessId(window, out owner)==0 || owner!=process) return false;
+        // The tray also owns an invisible popup with the same caption.
+        var kind = new StringBuilder(32);
+        var text = new StringBuilder(title.Length+2);
+        return GetClassName(window, kind, kind.Capacity)>0 && kind.ToString()=="#32770"
+            && GetWindowText(window, text, text.Capacity)==title.Length && text.ToString()==title;
+    }
+
+    public static IntPtr Find(uint process, string title) {
+        IntPtr found = IntPtr.Zero;
+        int count = 0;
+        bool ok = EnumWindows((window, unused) => {
+            if (IsWindowVisible(window) && Matches(window, process, title)) {
+                found = window;
+                count++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return ok && count==1 ? found : IntPtr.Zero;
+    }
+
+    public static bool Select(IntPtr window, uint process, string title, bool stay) {
         // TDM_CLICK_BUTTON, IDs from desktop/tray.rs. Leave "remember" unchecked.
-        return PostMessage(window, 0x0400+102, (UIntPtr)(stay ? 101u : 102u), IntPtr.Zero);
+        return Matches(window, process, title) && IsWindowVisible(window)
+            && PostMessage(window, 0x0400+102, (UIntPtr)(stay ? 101u : 102u), IntPtr.Zero);
+    }
+
+    public static bool Closed(IntPtr window, uint process) {
+        uint owner;
+        return GetWindowThreadProcessId(window, out owner)==0 || owner!=process;
     }
 }
 "@
@@ -117,34 +151,44 @@ function Open-HotelManager($app) {
 }
 
 function Close-HotelWindows($app, [int]$Count, [bool]$Stay) {
-    foreach ($edge in @(Wait-HotelWindows $app $Count)) {
+    $edges = @(Wait-HotelWindows $app $Count)
+    foreach ($edge in $edges) {
         if (!$edge.CloseMainWindow()) { throw "Could not close $($app.item.name)" }
     }
     $end = [DateTime]::UtcNow.AddSeconds(45)
     do {
-        $app.process.Refresh()
         if ($app.process.HasExited) { throw "Missing last-window prompt for $($app.item.name)" }
-        if ($app.process.MainWindowTitle -eq $app.item.dialog -and
-            [InstalledHotelDialog]::Select($app.process.MainWindowHandle, $app.process.Id, $Stay)) {
-            if (!$Stay -and (!$app.process.WaitForExit(30000) -or $app.process.ExitCode -ne 0)) {
-                throw "Complete exit failed for $($app.item.name)"
+        # The coordinator checks actual child exit. Requesting WM_CLOSE is insufficient.
+        $remaining = @($edges | Where-Object { !$_.HasExited }).Count
+        if ($remaining -eq 0) {
+            $dialog = [InstalledHotelDialog]::Find($app.process.Id, $app.item.dialog)
+            if ($dialog -ne [IntPtr]::Zero -and
+                [InstalledHotelDialog]::Select($dialog, $app.process.Id, $app.item.dialog, $Stay)) {
+                while (![InstalledHotelDialog]::Closed($dialog, $app.process.Id)) {
+                    if ([DateTime]::UtcNow -ge $end) { throw "Prompt did not close for $($app.item.name), stay=$Stay" }
+                    Start-Sleep -Milliseconds 100
+                }
+                if ($Stay) {
+                    if ($app.process.WaitForExit(500)) { throw "Tray did not stay active for $($app.item.name)" }
+                } elseif (!$app.process.WaitForExit(30000) -or $app.process.ExitCode -ne 0) {
+                    throw "Complete exit failed for $($app.item.name)"
+                }
+                return
             }
-            if ($Stay) {
-                Start-Sleep -Milliseconds 500
-                if ($app.process.HasExited) { throw "Tray did not stay active for $($app.item.name)" }
-            }
-            return
         }
         Start-Sleep -Milliseconds 250
     } while ([DateTime]::UtcNow -lt $end)
-    throw "No last-window prompt for $($app.item.name)"
+    throw "No visible last-window prompt for $($app.item.name), stay=$Stay, Edge children still running=$remaining"
 }
 
 function Test-ProductWindows($Set) {
     $apps = [System.Collections.Generic.List[object]]::new()
     try {
         foreach ($item in $Set) {
-            $process = Start-Process -FilePath (Join-Path $item.home $item.exe) -PassThru -WindowStyle Hidden
+            # Only the interactive app under test on this disposable VM needs a visible
+            # first dialog. SW_HIDE also hides the host's first TaskDialog, even though
+            # the Edge windows are visible in separate processes.
+            $process = Start-Process -FilePath (Join-Path $item.home $item.exe) -PassThru -WindowStyle Normal
             $apps.Add([pscustomobject]@{process = $process; item = $item})
         }
         foreach ($app in $apps) { $null = Wait-HotelWindows $app 1 }
