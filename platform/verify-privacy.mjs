@@ -975,7 +975,7 @@ export async function verifyPrivacy({
     });
     assert.equal((await sdk.records("journal").kv.get(key)).value, "sample-secret");
     await sdk.close();
-    pkg.version = "0.3.3";
+    pkg.version = "0.3.4";
     pkg.resources[0].privacy.contents[1] = "写作日期记录";
     pkg.resources.at(-1).privacy.contents[1] = "填写日期";
     const initial = ctx;
@@ -1007,7 +1007,7 @@ export async function verifyPrivacy({
         }),
       )
     ).value.cursor;
-    pkg.version = "0.3.3";
+    pkg.version = "0.3.4";
     pkg.resources[0].privacy.revision = 2;
     pkg.resources[0].privacy.contents.push("日记心情标签");
     ctx = await publish("8e");

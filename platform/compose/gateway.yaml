@@ -6,12 +6,6 @@ services:
       DDH_GATEWAY: shared
       DDH_GATEWAY_PORT: ${DDH_GATEWAY_PORT:-18080}
       DDH_PUBLIC_PORT: ${DDH_PUBLIC_PORT:-443}
-    volumes:
-      - type: bind
-        source: ${DDH_GATEWAY_KEY:?set path to private gateway key file}
-        target: /run/gateway/key
-        read_only: true
-        bind: { create_host_path: false }
   startup: *gateway
   edge:
     ports: !override

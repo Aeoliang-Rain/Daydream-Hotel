@@ -1,13 +1,11 @@
 """Offline installation tests. All keys, roles and certificates are disposable."""
 
 import copy
-import io
 import json
 import os
 from pathlib import Path
 import re
 import runpy
-import secrets
 import shutil
 import ssl
 import subprocess
@@ -44,11 +42,9 @@ class Installation(unittest.TestCase):
             folder.mkdir()
             self.mounts.add(str(folder))
         self.state = INIT["install"].__globals__
-        self.key = self.root / "gateway.key"
         self.ca = self.root / "public.crt"
         clean = {k: v for k, v in os.environ.items() if not k.startswith("DDH_")}
-        for mock in (patch.dict(self.state, ROOT=self.root, ARTIFACT=self.artifact, CHANNEL_CA=self.ca,
-                                GATEWAY_KEY=str(self.key.resolve())),
+        for mock in (patch.dict(self.state, ROOT=self.root, ARTIFACT=self.artifact, CHANNEL_CA=self.ca),
                      patch.object(os, "chown", create=True), patch.object(os, "chmod"),
                      patch.dict(os.environ, clean, clear=True)):
             mock.start()
@@ -69,8 +65,6 @@ class Installation(unittest.TestCase):
         return (self.root / role / name).read_bytes()
 
     def gateway(self, *, fixed=False):
-        with os.fdopen(os.open(self.key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as f:
-            f.write(secrets.token_hex(32).encode() + b"\n")
         env = dict(DDH_GATEWAY="shared", DDH_GATEWAY_PORT="26901",
                    DDH_DOMAIN="hotel.example.test", DDH_PUBLIC_PORT="443")
         if fixed:
@@ -289,28 +283,30 @@ class Installation(unittest.TestCase):
             tls.load_cert_chain(chain, chain)
         self.assertEqual(self.provider["webauthn"]["rp_id"], "hotel.example.test")
 
-    @unittest.skipUnless(os.name == "posix", "Linux volume permissions")
-    def test_private_volume_import_validates_format_and_never_overwrites(self):
-        folder = self.root / "gateway-private"
-        folder.mkdir()
-        path = folder / "key"
-        mounts = {str(folder)}
-        secret = secrets.token_hex(32).encode()
-        prepare = INIT["provision_gateway"]
-        with patch.dict(prepare.__globals__, GATEWAY_KEY=str(path)):
+    def test_fixed_internal_install_keeps_services_private_and_web_off(self):
+        env = self.gateway(fixed=True)
+        with patch.dict(self.state, local_certificate=None):
+            self.provision(**env, DDH_TRAVELER_LOGIN="internal",
+                           DDH_ADMIN_LOGIN="internal", DDH_STUDIO_LOGIN="internal")
+        self.assertEqual(self.plan["gateway"], {
+            "port": 18080, "productPorts": {"traveler": 18081, "studio": 18082, "admin": 18083}})
+        self.assertFalse(list(self.root.rglob("*.pem")))
+        self.assertEqual(self.edge.count("location = /client/identity {"), 4)
+        self.assertNotIn("location ~ ^(?:/auth/v1/", self.edge)
+        self.assertNotIn("ssl_certificate", self.edge)
+        for name in RT["PRODUCTS"]:
+            role = self.config(name)
+            self.assertEqual(role["AUTH_METHODS"], "internal")
+            self.assertNotIn("ENABLE_WEB", role)
+            self.assertEqual(role["IDENTITY_KEY"], self.identity["IDENTITY_KEY_" + name.upper()])
+            self.assertNotIn(role["IDENTITY_KEY"], self.edge)
+            self.assertNotIn(role["CLIENT_KEY"], self.edge)
+        with patch.dict(self.state, read_installation_file=self.read):
+            INIT["startup"](self.mounts)
+            path = self.root / "edge/sites.conf"
+            path.write_bytes(path.read_bytes().replace(b"listen 18083;", b"listen 18084;"))
             with self.assertRaises(SystemExit):
-                prepare(io.BytesIO(secret), set())
-            for raw in (secret[:-1], secret + b"1", b"X" * 64, secret + b"\n\n", secret + b"\nmore"):
-                with self.assertRaises(SystemExit):
-                    prepare(io.BytesIO(raw), mounts)
-                self.assertFalse(path.exists())
-            prepare(io.BytesIO(secret + b"\r\n"), mounts)
-            self.assertEqual(path.stat().st_mode & 0o777, 0o400)
-            spec = {"gateway": {"keyFile": str(path)}}
-            self.assertEqual(RT["gateway_key"](spec).encode(), secret)
-            with self.assertRaises(SystemExit):
-                prepare(io.BytesIO(secrets.token_hex(32).encode()), mounts)
-            self.assertEqual(path.read_bytes(), secret)
+                INIT["startup"](self.mounts)
 
     def test_gateway_owns_only_the_filtered_http_listener(self):
         env = self.gateway()
@@ -339,10 +335,7 @@ class Installation(unittest.TestCase):
         for p in RT["PRODUCTS"]:
             self.assertEqual(self.config(p)["PUBLIC_ORIGIN"], f"https://{p}.hotel.example.test")
             self.assertEqual(self.config(p)["OIDC_ISSUER"], "https://auth.hotel.example.test/auth/v1/")
-        key = self.key.read_bytes().strip()
-        copies = [p.relative_to(self.root).as_posix() for p in self.root.rglob("*")
-                  if p.is_file() and key in p.read_bytes()]
-        self.assertCountEqual(copies, ["gateway.key", "edge/sites.conf"])
+        self.assertEqual(self.plan["gateway"], {"port": 18080})
         with patch.dict(self.state, read_installation_file=self.read):
             INIT["startup"](self.mounts)
             for changed in ({"DDH_DOMAIN": "changed.example.test"}, {"DDH_TRAVELER_WEB": "off"},
@@ -353,7 +346,7 @@ class Installation(unittest.TestCase):
                     INIT["startup"](self.mounts)
             with patch.dict(os.environ, DDH_GATEWAY=""), self.assertRaises(SystemExit):
                 INIT["update_sites"](self.mounts, True)
-            self.key.write_bytes(secrets.token_hex(32).encode())
+            (self.root / "edge/settings").write_bytes(b"changed")
             with self.assertRaises(SystemExit):
                 INIT["startup"](self.mounts)
             with self.assertRaises(SystemExit):
@@ -361,7 +354,7 @@ class Installation(unittest.TestCase):
             with patch("builtins.print"):
                 INIT["update_sites"](self.mounts, True)
             INIT["startup"](self.mounts)
-            self.assertFalse(key in self.read("edge", "sites.conf"))
+            self.assertEqual(self.edge.encode(), self.read("edge", "sites.conf"))
             (self.root / "edge/key.pem").write_bytes(b"unexpected")
             with self.assertRaises(SystemExit):
                 INIT["startup"](self.mounts)
@@ -399,7 +392,7 @@ class Installation(unittest.TestCase):
             self.assertEqual(self.config("hotel")["HOTEL_INITIAL_LOGIN_MODES"], "external")
             self.assertFalse(list(self.root.rglob("*.pem")))
 
-    def test_gateway_rejects_bad_ports_or_key_before_installation(self):
+    def test_gateway_rejects_bad_ports_or_mixed_transport_before_installation(self):
         env = self.gateway(fixed=True)
         for changes in (dict(DDH_GATEWAY="automatic"), dict(DDH_SITE_MODE="direct"),
                         dict(DDH_EDGE_CERT="mounted"), dict(DDH_GATEWAY_PORT="0"),
@@ -407,13 +400,6 @@ class Installation(unittest.TestCase):
                         dict(DDH_GATEWAY_PORT="192.0.2.7:1234"), dict(DDH_GATEWAY_PORT="20001-20002")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 configuration(**{**env, **changes})
-        for data in (b"", b"abc", b"0" * 65, b"A" * 64, b"0" * 64 + b"\n\n"):
-            self.key.write_bytes(data)
-            with self.assertRaises(ValueError):
-                INIT["prepare_edge"](*configuration(**env))
-        self.key.unlink()
-        with self.assertRaises(OSError):
-            INIT["prepare_edge"](*configuration(**env))
         self.assertTrue(all(not list((self.root / n).iterdir()) for n in INIT["OWNERS"]))
 
     def test_external_ca_only_applies_to_matching_public_web_entry(self):
@@ -722,7 +708,7 @@ class ProjectSettings(unittest.TestCase):
             env_file.touch()
             env = {k: v for k, v in os.environ.items() if not k.startswith(("DDH_", "COMPOSE_", "DOCKER_"))}
             env.update(DOCKER_CONFIG=name, DDH_IMAGE="example.invalid/daydream:test",
-                       DDH_GATEWAY_KEY=str(root / "gateway.key"), DDH_EDGE_KEY=str(root / "edge.key"),
+                       DDH_EDGE_KEY=str(root / "edge.key"),
                        DDH_EDGE_CHAIN=str(root / "edge.crt"), DDH_WEB_CA_FILE=str(root / "ca.crt"), **options)
             args = ["docker", "compose", "--env-file", str(env_file), "--project-name", "daydream-config-check",
                     "--profile", "setup", "--project-directory", name, "-f", str(HERE.parent.parent / "compose.yaml")]
@@ -737,8 +723,8 @@ class ProjectSettings(unittest.TestCase):
             ((), {}, {8443: 18443}),
             (("certificates", "channel-ca"), {"DDH_PORT": "28443"}, {8443: 28443}),
             (("gateway", "forgejo", "channel-ca"), {"DDH_GATEWAY_PORT": "28080"}, {18080: 28080}),
-            (("gateway-volume", "forgejo"), {}, {18080: 18080}),
-            (("gateway-volume", "gateway-products"), {"DDH_SITE_MODE": "single-origin"},
+            (("gateway", "forgejo"), {}, {18080: 18080}),
+            (("gateway", "gateway-products"), {"DDH_SITE_MODE": "single-origin"},
              {18080: 18080, 18081: 18081, 18082: 18082, 18083: 18083}),
             (("gateway", "gateway-products"), {"DDH_SITE_MODE": "single-origin",
                                                "DDH_ADMIN_GATEWAY_PORT": "28083"},
@@ -746,24 +732,17 @@ class ProjectSettings(unittest.TestCase):
         ):
             with self.subTest(overlays=overlays):
                 services = self.settings(*overlays, **options)
-                ports, gateway = VERIFY["check_settings"](services)
+                ports = VERIFY["check_settings"](services)
                 self.assertEqual(ports, expected)
-                self.assertEqual(bool(gateway), "gateway" in overlays or "gateway-volume" in overlays)
-                if "gateway-volume" in overlays:
-                    self.assertEqual(gateway, "gateway-key")
-                    with patch.dict(services["gateway-key"], network_mode="host"), self.assertRaises(RuntimeError):
-                        VERIFY["check_settings"](services)
-                    with patch.dict(services["gateway-key"], logging={"driver": "json-file"}), self.assertRaises(RuntimeError):
-                        VERIFY["check_settings"](services)
-                    leaked = dict(source=gateway, target="/tmp/leak", type="volume", read_only=True)
-                    with patch.dict(services["hotel"], volumes=[leaked]), self.assertRaises(RuntimeError):
-                        VERIFY["check_settings"](services)
+                inputs = {m["target"] for m in services["startup"]["volumes"]}
+                self.assertEqual(inputs, {"/install/edge", "/run/channel/ca.pem"}
+                                 if "channel-ca" in overlays else {"/install/edge"})
                 self.assertEqual(services["compiler"]["network_mode"], "none")
                 config, nodes = INIT["configuration"](services["init"]["environment"], INSTANCE)
                 self.assertTrue(all(n["runtime"] == "off" and n["methods"] == ["external"] for n in nodes.values()))
                 if not overlays:
                     self.assertEqual((config, nodes), configuration())
-                if gateway:
+                if "gateway" in overlays:
                     self.assertNotIn(8443, ports)
                     self.assertEqual(config["publicPort"], 443)
                     self.assertEqual([m["target"] for m in services["edge"]["volumes"]], ["/run/edge"])
@@ -776,7 +755,7 @@ class ProjectSettings(unittest.TestCase):
             ("edge", {"ports": [dict(target=18080, published="18080", host_ip="0.0.0.0")]}),
             ("edge", {"ports": [dict(target=18080, published="18080", host_ip="::")]}),
             ("identity", {"ports": [dict(target=4935, published="4935", host_ip="127.0.0.1")]}),
-            ("hotel", {"volumes": [{"target": INIT["GATEWAY_KEY"]}]}),
+            ("hotel", {"volumes": [{"source": "edge", "target": "/tmp/other"}]}),
             ("startup", {"network_mode": "host"}),
         ):
             altered = copy.deepcopy(services)

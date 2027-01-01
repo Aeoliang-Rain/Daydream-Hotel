@@ -457,10 +457,10 @@ mod tests {
             "FILE_S3_ACCESS_KEY",
             "IDENTITY_KEY_TRAVELER",
             "IDENTITY_ROUTE_VALUE",
-            "DDH_GATEWAY_KEY",
-            "ddh_gateway_key",
+            "DDH_GATEWAY_PORT",
+            "ddh_gateway_port",
             "identity_route_value",
-            "DDH_GATEWAY_KEY_FILE",
+            "DDH_GATEWAY",
             "CLIENT_KEY",
         ] {
             assert!(forbidden_env_name(key), "missing forbidden env: {key}");

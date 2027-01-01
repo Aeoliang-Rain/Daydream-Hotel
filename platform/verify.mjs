@@ -425,7 +425,7 @@ async function runSuite() {
   assert.deepEqual(health.protocols, [5]);
   assert.equal(health.manifestVersion, 1);
   assert.equal(health.protocolVersion, 5);
-  assert.equal((await rpc("me")).version, "0.3.3");
+  assert.equal((await rpc("me")).version, "0.3.4");
   assert.deepEqual((await rpc("catalog"))[0].protocols, [5]);
   const { verifyProtocol } = await import("./checks/verify-protocol.mjs");
   await verifyProtocol({ rpc, db, hotel, data });

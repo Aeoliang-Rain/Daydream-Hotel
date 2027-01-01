@@ -13,14 +13,14 @@
 | 通道 | 构建输入 | 用途 |
 | --- | --- | --- |
 | `development` | 同仓 `dev` 推送做轻量检查。指定完整提交手动运行 [ci.yml](../.github/workflows/ci.yml) 和 [desktop-ci.yml](../.github/workflows/desktop-ci.yml) 取得里程碑候选 | 开发通道后端，配同批预览网站和客户端 |
-| `preview` | 从同一份已核验的 `dev` 提交选择预览原件，独立签验后由维护者创建预发布 | 标签可用 `0.3.3-preview`、`0.3.3-preview.2` 等形式，批次、安装构建号和实际包内版本分别核对 |
+| `preview` | 从同一份已核验的 `dev` 提交选择预览原件，独立签验后由维护者创建预发布 | 标签可用 `0.3.4-preview`、`0.3.4-preview.2` 等形式，批次、安装构建号和实际包内版本分别核对 |
 | `stable` | 受保护的 `main` 接收经审查的合入结果，以最终 SHA 的推送构建为输入 | 获授权维护者按审批创建受保护的 `vX.Y.Z` 标签，在 `release-signing` 授权签发 |
 
 软件版、安装构建号、SDK、模板和通信协议分别编号。预发布标签后缀不决定安装顺序。换版时按[版本规则](../platform/versions.md)复查工作流、安装器和候选清单。
 
 ## 准备预发布
 
-下面以软件 `0.3.3`、预览 `0.3.3-preview`、SDK `0.7.0` 与模板 `0.1.1` 为例。清单适用于本仓库的[离线准备工具](../platform/release/prepare_preview.py)。已发布批次请查该批实际附件。
+下面以软件 `0.3.4`、预览 `0.3.4-preview`、SDK `0.7.0` 与模板 `0.1.1` 为例。清单适用于本仓库的[离线准备工具](../platform/release/prepare_preview.py)。已发布批次请查该批实际附件。
 
 1. 固定 `dev` 完整 SHA。按 [CI 取证流程](../platform/ci.md#取证和本地核对)核对轻量检查、平台与原生构建的运行和尝试编号、原始 ZIP、内部清单、候选身份和构建号。Windows 与 Android 均从同一次 Desktop 运行的同一次尝试取件。列明已验与未验范围。
 2. 核对 Windows 安装器通道、升级家族和安装版本。由获授权的预览签发者用预览通道密钥签名两份 Android APK，分别验签并记录已签文件摘要。保留 Windows 原件。测试凭据和测试专用包不得进入分发目录。
@@ -32,7 +32,7 @@
 | 服务器 | 5 | Linux x64 开发通道后端、部署工具、三个产品的 Web 预览包 |
 | 开发工具 | 4 | `daydream-sdk-0.7.0.tgz`、`daydream-guest-0.7.0.zip`、Linux Rust 节点、Windows 造梦空间 Rust 工具 |
 | 基础模板 | 1 | `daydream-templates-0.1.1.zip` |
-| 说明和许可 | 3 | `README-0.3.3-preview.md`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
+| 说明和许可 | 3 | `README-0.3.4-preview.md`、`LICENSE`、`THIRD-PARTY-NOTICES.txt` |
 
 在仓库根目录用 Python 3.11 或更高版本执行。
 
@@ -45,7 +45,7 @@ python -I -B platform/release/prepare_preview.py --source "$SOURCE" --pin "$PIN"
 | 输出 | 内容 |
 | --- | --- |
 | 8 个客户端附件 | 按 `Daydream-Hotel`、`Daydream-Studio`、`Daydream-Admin` 和平台命名，保留已核对的文件字节 |
-| `Daydream-Server-0.3.3-preview-linux-x64.tar.gz` | 5 个服务器及网站包，附说明、许可和内层 `SHA256SUMS` |
+| `Daydream-Server-0.3.4-preview-linux-x64.tar.gz` | 5 个服务器及网站包，附说明、许可和内层 `SHA256SUMS` |
 | `Daydream-SDK-0.7.0.zip` | 4 个开发工具包。其中 `daydream-guest` 提供公开 Rust SDK 和文档。附说明、许可和内层 `SHA256SUMS` |
 | `Daydream-Templates-0.1.1.zip` | 独立模板包，保留原文件字节 |
 | `SHA256SUMS` | 覆盖上述 11 件附件 |

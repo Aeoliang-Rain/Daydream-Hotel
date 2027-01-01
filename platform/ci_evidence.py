@@ -18,7 +18,7 @@ FINAL = {
     WEB: "Web external custom+cloudPrivacyRead persistence,",
     ANDROID: ANDROID + ": all assertions passed",
 }
-VERSIONS = ("0.3.3", "0.3.3-preview")
+VERSIONS = ("0.3.4", "0.3.4-preview")
 GATES = {
     # key, display name, event, API job name -> receipt job name, expected artifact stems
     "dev": ("Development", "push", {"dev": "dev"}, ()),
@@ -175,12 +175,12 @@ def expected_files(stem):
     require(stem == "platform-candidates", "Unrecognized package group")
     names = {"daydream-sdk-0.7.0.tgz", "daydream-guest-0.7.0.zip", "daydream-guest-0.7.0.json",
              "daydream-templates-0.1.1.zip", "runtime-dependencies.txt",
-             "daydream-deploy-linux-0.3.3-candidate.tar.gz",
+             "daydream-deploy-linux-0.3.4-candidate.tar.gz",
              "daydream-rust-node-linux-x64-0.7.0-candidate.tar.gz",
              "daydream-studio-rust-windows-x64-0.7.0.zip"}
     names.update(f"{p}-web-{v}-candidate.tar.gz" for p in products for v in VERSIONS)
     for channel in ("development", "stable"):
-        names.add(f"daydream-linux-x64-{channel}-0.3.3-candidate.tar.gz")
+        names.add(f"daydream-linux-x64-{channel}-0.3.4-candidate.tar.gz")
         names.update(f"{channel}-{binary}.ldd"
                      for binary in (*products, "hotel", "identity", "hotel-transfer"))
     return names

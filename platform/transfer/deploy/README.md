@@ -17,7 +17,7 @@ umask 077
 R=/srv/daydream/install
 A=/srv/daydream/incoming
 install -d -m 700 "$R"
-python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.3
+python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel stable --version 0.3.4
 python3 -I release.py "$R" verify
 python3 -I release.py "$R" activate --expect empty --target "$RELEASE_ID"
 python3 -I release.py "$R" verify
@@ -103,19 +103,17 @@ python3 -I -B entry.py entry.json --root "$R" --public
 
 ### 高级配置 · 由同机网关终止 HTTPS
 
-仅在可隔离进程和端口、保护回环链路的同一主机上使用。公开来源、签发者、回调及安全 Cookie 仍按公开 HTTPS 地址配置。删除专用过滤入口模板的三条 `ssl_` 指令，给 `entry.json` 增加以下顶层字段。仅使用共享监听时省略 `productPorts`。固定产品监听仅适用于单域名模式。
+仅在可隔离进程和端口、保护回环链路的同一主机上使用。公开来源、签发者、回调及安全 Cookie 仍按公开 HTTPS 地址配置。删除专用过滤入口模板的三条 `ssl_` 指令，给 `entry.json` 增加顶层字段 `"gateway": { "port": 18080 }`。如需额外启用固定产品监听，仅在单域名模式下改用以下配置。
 
 ```json
 "gateway": {
   "port": 18080,
-  "keyFile": "/etc/daydream/gateway.key",
   "productPorts": { "traveler": 18081, "studio": 18082, "admin": 18083 }
 }
 ```
 
-- 用安全随机源生成 32 字节，编码为 64 个小写十六进制字符。密钥使用专用常规文件，属主为 root 或生成器账号，权限 `0400` 或 `0600`。生成的 Nginx 配置含密钥，按同等敏感程度保管。轮换时同步更新两侧并复验。
-- 外层网关核准公开主机和端口，固定转发至受保护的本机过滤端口。重设公开 Host、覆盖 `X-Daydream-Gateway` 为上述密钥，清除外来转发元数据、代理凭据、仅用于外层的路由信息及伪造内部头。不得向客户端发放网关密钥。固定监听已选定产品，可省略产品头，冲突值仍会被拒绝。仅允许需要的 WebSocket 路径升级。
-- 以主机访问策略限制两端进程，核对监听归属。后端停止、端口被接管或来源无法确认时停止转发。密钥只校验请求方，无法保护被截获的明文或验证监听进程。跨机或无法约束本机进程时使用受验证的 HTTPS 回源。
+- 外层网关核准公开主机和端口，固定转发至受保护的本机过滤端口。重设公开 Host，清除外来转发元数据、代理凭据、仅用于外层的路由信息及伪造内部头。固定监听已选定产品，可省略产品头，冲突值仍会被拒绝。仅允许需要的 WebSocket 路径升级。
+- 本机进程也能向回环地址发请求。入口按公开 Host 和产品选路，业务仍执行身份与权限校验。以主机访问策略限制两端进程，核对监听归属。后端停止或端口被接管时停止转发。跨机或无法约束本机进程时使用受验证的 HTTPS 回源。
 - 预检默认只走本机 HTTP，使用 `--public` 后才会另测公开 HTTPS。需要不同账号选路时可追加 `--accounts /private/routes.json`。文件为非空数组，各项含 `product`、与公开来源相同的 `entry`、`proxy`（空串或本机 HTTP 代理）和 `headers`。只用非敏感测试值，支持产品头、`X-Route-*`、`X-Public-*` 及选路 Cookie。不得放入登录会话或代理凭据。
 
 ## 可选浏览器入口

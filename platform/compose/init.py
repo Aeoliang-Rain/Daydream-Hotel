@@ -19,7 +19,6 @@ import uuid
 PRODUCTS = {"traveler": 4931, "studio": 4932, "admin": 4933}
 GATEWAY_PORT = 18080
 PRODUCT_PORTS = {"traveler": 18081, "studio": 18082, "admin": 18083}
-GATEWAY_KEY = "/run/gateway/key"
 CHANNEL_CA = Path("/run/channel/ca.pem")
 OWNERS = {"hotel": 11001, "identity": 11002, "builder": 11003,
           "traveler": 11004, "studio": 11005, "admin": 11006,
@@ -332,7 +331,7 @@ def configuration(env, instance):
                   extension=env.get("DDH_WEB_ISOLATED_EXTENSION", ""),
                   routeCookies=routes.split(",") if routes else [])
     if GATEWAY_PORT in ports:
-        config["gateway"] = dict(port=GATEWAY_PORT, keyFile=GATEWAY_KEY)
+        config["gateway"] = dict(port=GATEWAY_PORT)
         if env["DDH_GATEWAY"] == "products":
             config["gateway"]["productPorts"] = PRODUCT_PORTS.copy()
     for name, port in PRODUCTS.items():
@@ -429,11 +428,8 @@ def prepare_edge(config, sites):
             scripts[product] = ROUTES["device_imports"](loader)
             if any(f"{product}/{name}" not in receipt["files"] for name in scripts[product]):
                 raise ValueError("missing device dependency")
-    if "gateway" in config:
-        key = ROUTES["gateway_key"](config)
-        return ROUTES["render_installation"](config, sites, scripts,
-                                             bind=str(GATEWAY_PORT), gateway_key=key)
-    return ROUTES["render_installation"](config, sites, scripts, bind="8443")
+    bind = str(GATEWAY_PORT) if "gateway" in config else "8443"
+    return ROUTES["render_installation"](config, sites, scripts, bind=bind)
 
 
 def edge_template(config):
@@ -454,8 +450,7 @@ def settings_digest(config, sites):
     # Method limits are kept in deployment.json and may be extended separately.
     limits = {name: {k: v for k, v in site.items() if k != "methods"}
               for name, site in sites.items()}
-    key = ROUTES["gateway_key"](config) if "gateway" in config else None
-    settings = [limits, os.getenv("DDH_FORGEJO") == "1", ca, key]
+    settings = [limits, os.getenv("DDH_FORGEJO") == "1", ca]
     return hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
 
 
@@ -496,30 +491,10 @@ def startup(mounts):
         raise SystemExit("installed entry does not match the selected configuration")
 
 
-def provision_gateway(stream, mounts):
-    """One-way import into a fresh volume. Never print or replace a gateway credential."""
-    path = Path(GATEWAY_KEY)
-    if str(path.parent) not in mounts or any(path.parent.iterdir()) or path.parent.resolve() != path.parent:
-        raise SystemExit("expected an empty, dedicated gateway key volume")
-    raw = stream.read(67)
-    if not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", raw):
-        raise SystemExit("expected one 32-byte gateway key in lowercase hexadecimal")
-    os.chmod(path.parent, 0o700)
-    with path.open("xb") as output:
-        os.fchmod(output.fileno(), 0o400)
-        output.write(raw[:64])
-        output.flush()
-        os.fsync(output.fileno())
-
-
 def main():
     os.umask(0o077)
     operation = sys.argv[1] if len(sys.argv) > 1 else "init"
     mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
-    if operation == "gateway-key":
-        if sys.stdin.isatty():
-            raise SystemExit("provide a private gateway key file on standard input")
-        return provision_gateway(sys.stdin.buffer, mounts)
     if operation == "startup":
         return startup(mounts)
     if operation in ("site-plan", "sites", "login-plan", "logins"):

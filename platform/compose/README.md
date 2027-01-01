@@ -71,7 +71,7 @@ DDH_ADMIN_WEB=off
 已有酒店可保留实例、账号、产品来源和外置方式，先为指定产品增加受控登录方式，再由管理员决定何时开放。以下操作用于原本只有 `external` 的产品。不要重跑首次初始化，也不要把站点变更放进同一次操作。
 
 1. 在隔离副本核对备份和回退点，暂停入口流量并等待写入完成。执行 `docker compose down`，保留全部命名卷。保持原有网站、产品、域名、路由、镜像和其他环境配置。
-2. 例如给旅者增开通路，将 `DDH_TRAVELER_LOGIN` 改为 `external,internal`。其他产品同理。保持原公开来源、回源方式和入口密钥不变。
+2. 例如给旅者增开通路，将 `DDH_TRAVELER_LOGIN` 改为 `external,internal`。其他产品同理。保持原公开来源和回源方式不变。
 3. 先运行第一行，核对每个产品允许的登录方式上限。确认无误后再执行其余命令。
 
 ```sh
@@ -98,14 +98,19 @@ DDH_PUBLIC_PORT=443
 
 ## 高级配置 · 同机网关终止 HTTPS
 
-仅用于可信的同机回源。网关负责公开证书和私钥，过滤入口只向宿主回环发布 HTTP。按实际外层地址指定 `DDH_DOMAIN` 和 `DDH_PUBLIC_PORT`（此模式默认 443）。不要同时使用 `certificates.yaml`。不要求单域名或内置登录。
+如果已有同机反向代理负责公开 HTTPS，可在初始化前选择 HTTP 回源。使用本机 Docker 上下文，在 `.env` 中按公开地址填写 `DDH_DOMAIN` 和 `DDH_PUBLIC_PORT`。证书和私钥留在外层代理。不要同时使用 `certificates.yaml`。默认的多来源和外置登录均可沿用。
 
-1. 外层网关与过滤入口共用独立的回源密钥。使用安全随机源生成 32 字节，保存为 64 个小写十六进制字符，与用户路由参数分开。限制到运维账号和网关的读取权限。用本机 Docker 上下文，选择下列一种方式追加到 `COMPOSE_FILE`。
-   - 支持 Linux 权限的文件系统使用 `platform/compose/gateway.yaml`。`DDH_GATEWAY_KEY` 指向密钥文件的绝对路径，容器内属主为 root、权限为 `0400` 或 `0600`，仅离线安装和启动检查只读挂载。
-   - Docker Desktop 等无法保留私有文件权限的环境使用 `platform/compose/gateway-volume.yaml`。在运行首次 `init` 之前，确保密钥源文件由操作系统访问控制保护。通过标准输入一次性导入独立空卷。Linux 可执行 `docker compose run --rm --no-deps -T gateway-key < /private/gateway.key`。PowerShell 可执行 `Get-Content -LiteralPath $KeyFile | docker compose run --rm --no-deps -T gateway-key`，其中 `$KeyFile` 是受保护文件的绝对路径。检查退出码。导入服务断网、禁日志并拒绝覆盖，常驻服务不挂载该卷。验证命令须另传 `--gateway-key` 和同一文件的绝对路径。
+```dotenv
+COMPOSE_FILE=compose.yaml:platform/compose/gateway.yaml
+DDH_DOMAIN=hotel.example.test
+DDH_PUBLIC_PORT=443
+DDH_GATEWAY_PORT=18080
+```
+
+1. Windows 上 `COMPOSE_FILE` 默认用分号分隔。配置好代理后，按常规步骤运行 `init` 和 `up`。
 2. 默认共享监听 `127.0.0.1:18080`，宿主端口由 `DDH_GATEWAY_PORT` 调整。单域名场景可再追加 `platform/compose/gateway-products.yaml`，额外提供旅者、造梦空间和后台的固定监听。宿主回环端口依次默认 18081、18082、18083，可分别通过 `DDH_TRAVELER_GATEWAY_PORT`、`DDH_STUDIO_GATEWAY_PORT`、`DDH_ADMIN_GATEWAY_PORT` 修改。固定入口已选产品，客户端可省略产品头，显式冲突则拒绝。外置登录和网站流量仍走共享端口。
-3. 外层核对公开域名及端口，固定上游地址并重设公开 Host。必须覆盖 `X-Daydream-Gateway` 为专用密钥，不能信任外来值。清除外部转发元数据、代理凭据和仅用于外层的选路值。保留合法 Origin、产品选择、必要的路由 Cookie 和业务所需的 WebSocket 升级。身份服务、Forgejo、数据库和产品裸端口均不对外转发。
-4. 核对 `docker compose config` 和实际端口归属，只有过滤入口可以发布上述回环端口，不能同时暴露默认 8443 映射或通配地址。配置主机访问控制以限制回源双方，后端停机或监听归属改变时须停止转发。密钥只用于验证网关，不能保护遭截获的明文。跨机或无法隔离本机进程时使用受校验的 HTTPS。处理凭据的两侧均关闭敏感请求日志、调试转储和落盘缓冲，保护临时目录。
+3. 外层核对公开域名及端口，固定上游地址并重设公开 Host。清除外部转发元数据、代理凭据、伪造内部头和仅用于外层的选路值。保留合法 Origin、产品选择、必要的路由 Cookie 和业务所需的 WebSocket 升级。身份服务、Forgejo、数据库和产品裸端口均不对外转发。
+4. 核对 `docker compose config` 和实际端口归属，只有过滤入口可以发布上述回环端口，不能同时暴露默认 8443 映射或通配地址。能访问回环端口的本机进程也能发起请求，仍须通过相应的身份与权限校验。用主机访问控制保护两端，后端停机或监听归属改变时停止转发。跨机或无法隔离本机进程时使用受校验的 HTTPS。处理凭据的两侧均关闭敏感请求日志、调试转储和落盘缓冲，保护临时目录。
 5. 先用 `verify.py` 检查回环，再加 `--public` 单独检查实际 HTTPS。只有后者使用公开证书。可追加 `--accounts` 指定独立的匿名账号选路文件，格式见 [Linux 部署说明](../transfer/deploy/README.md)。网站到酒店的账号连接会经过真实 HTTPS 网关，须保证容器能按公开域名连接并验证证书。不得把此连接改为明文回环。
 
 ## 按产品开放 Web

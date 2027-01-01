@@ -15,7 +15,7 @@ const deviceFingerprintMock = vi.fn();
 vi.mock("./hotelStartup", () => ({
   product: "traveler",
   title: "白日梦酒店",
-  version: "0.3.3",
+  version: "0.3.4",
   key: "ddh.traveler.notice",
   preferences: {},
   read: (k: string) => localStorage.getItem(k),
@@ -80,7 +80,7 @@ import { NativeEntry } from "./native";
 
 const preparedNotice = {
   app: "traveler",
-  version: "0.3.3",
+  version: "0.3.4",
   text: "首次声明全文",
   digest: "a".repeat(64),
   summary: ["第一段", "第二段", "第三段"],
@@ -93,7 +93,7 @@ const sampleAccount: Account = {
   product: "traveler",
   revision: 1,
   favorites: [],
-  version: "0.3.3",
+  version: "0.3.4",
   channel: "preview",
 };
 
@@ -172,7 +172,7 @@ describe("Shell, Auth, Fonts & Mobile Polish", () => {
         at: Date.now() - 1000,
         digest: preparedNotice.digest,
         status: "acknowledged",
-        version: "0.3.3",
+        version: "0.3.4",
       }),
     );
   });

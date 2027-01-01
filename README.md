@@ -12,7 +12,7 @@
 
 三款产品均可按需开放 [Web 版](platform/web-container/README.md)。通用部署默认不开网站。梦境可以只支持部分平台，打开前请查看详情中的设备和窗口要求。
 
-本仓库的[构建版本](platform/release.json)为 `0.3.3`、`0.3.3-preview`。候选包仅供隔离测试。实际发布情况见[发布页](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases)。下载前按[发布说明](docs/releases.md)核对产品、通道、签名和文件摘要。
+本仓库的[构建版本](platform/release.json)为 `0.3.4`、`0.3.4-preview`。候选包仅供隔离测试。实际发布情况见[发布页](https://github.com/Aeoliang-Rain/Daydream-Hotel/releases)。下载前按[发布说明](docs/releases.md)核对产品、通道、签名和文件摘要。
 
 ## 连接酒店
 

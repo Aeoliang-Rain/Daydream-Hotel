@@ -122,7 +122,7 @@ Windows 与 Android 收到回调后，先核对授权码、酒店、产品、旅
 
 单域名模式下三款产品可以共用一个 HTTPS 来源。共享监听按请求头 `X-Hotel-Product` 取 `traveler`、`studio` 或 `admin`，按需再核对选路 Cookie。若受信网关将请求送到固定产品监听，则可省略产品头，显式冲突仍拒绝。每次登录及后续业务请求沿用发起账号配置。标签只能选路。
 
-公开 HTTPS 可由边缘自己提供，也可由同机受信网关终止，后者只向受保护的回环 HTTP 过滤入口转发。内置登录和原生社区不要求额外的服务证书。公开 Host、Origin、签发者和 Cookie 安全属性始终按真实公开来源处理。代理须清除外部伪造的内部头，验证本机对端，保护敏感缓冲和日志。详见 [RFC 9700 第 4.13 节](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.13) 和 [部署说明](compose/README.md)。
+公开 HTTPS 可由边缘自己提供，也可由同机受信网关终止，后者只向受保护的回环 HTTP 过滤入口转发。内置登录和原生社区不要求额外的服务证书。公开 Host、Origin、签发者和 Cookie 安全属性始终按真实公开来源处理。代理须清除外部伪造的内部头，核对监听归属，保护敏感缓冲和日志。回环来源不授予任何业务权限。详见 [RFC 9700 第 4.13 节](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.13) 和 [部署说明](compose/README.md)。
 
 ### 账号重连与服务变更
 

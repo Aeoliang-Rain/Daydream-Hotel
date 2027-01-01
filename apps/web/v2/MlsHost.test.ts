@@ -784,7 +784,7 @@ describe("SEC-28, SEC-06 & REQ-09: programSessions boundary isolation & exportSn
     favorites: [],
     instance: "11111111-1111-4111-8111-111111111111",
     product: "traveler" as const,
-    version: "0.3.3",
+    version: "0.3.4",
     channel: "stable",
     context: "mls-module-gating",
   };
@@ -946,7 +946,7 @@ describe("PERF-05: Web device-host Worker reuse, multiplexing & context teardown
       favorites: [],
       instance: "11111111-1111-4111-8111-111111111111",
       product: "traveler" as const,
-      version: "0.3.3",
+      version: "0.3.4",
       channel: "stable",
     };
 

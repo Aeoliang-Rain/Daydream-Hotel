@@ -1,12 +1,8 @@
 """Offline checks for the Linux entry example and shared edge renderer."""
 
 import json
-import os
 from pathlib import Path
-import re
 import runpy
-import secrets
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -122,7 +118,7 @@ class Routes(unittest.TestCase):
         with patch.object(EDGE["http"].client, "HTTPConnection") as connect:
             for change in ({"mode": "tunnel"}, {"routeCookies": ["blue"]},
                            {"extension": "firefox-container"}, {"hotelPort": 4931},
-                           {"gateway": None}, {"gateway": {"port": 18080}},
+                           {"gateway": None}, {"gateway": {}},
                            {"domain": "hotel.example.test/path"}, {"publicPort": True},
                            {"mode": "single-origin", "routeCookies": ["a", "a"]},
                            {"mode": "single-origin", "routeCookies": ["$host"]}):
@@ -135,7 +131,7 @@ class Routes(unittest.TestCase):
 
     def test_local_gateway_ports_are_explicit_and_filtered(self):
         fixed = dict(traveler=19001, studio=19002, admin=19003)
-        gateway = dict(port=19000, keyFile="/run/gateway/key", productPorts=fixed)
+        gateway = dict(port=19000, productPorts=fixed)
         self.config["gateway"] = gateway
         with self.assertRaises(ValueError):
             EDGE["installation"](self.config)
@@ -144,43 +140,31 @@ class Routes(unittest.TestCase):
         for bind in (None, "19000"):
             prefix = "127.0.0.1:" if bind is None else ""
             deny = EDGE["defaults"]([], bind=bind, gateway=gateway)
-            rendered = EDGE["render_installation"](self.config, nodes, {}, bind=bind,
-                                                   gateway_key=secrets.token_hex(32))
+            rendered = EDGE["render_installation"](self.config, nodes, {}, bind=bind)
             self.assertTrue(rendered.startswith(deny))
             self.assertTrue(all(f"listen {prefix}{p} default_server;" in deny for p in range(19000, 19004)))
-            self.assertEqual(len(re.findall(r"if \(\$ddh_gateway != 1\)", rendered)), 4)
+            for port in range(19000, 19004):
+                self.assertIn(f"listen {prefix}{port};", rendered)
+            self.assertEqual(rendered.count("if ($http_host != hotel.example.test:16090)"), 4)
             self.assertFalse(any(part in rendered for part in (
-                " ssl;", "$ssl_server_name", "proxy_set_header X-Daydream-Gateway", "listen 8443")))
-        for change in ({"port": 4932}, {"port": 19001}, {"keyFile": "./private"},
+                " ssl;", "$ssl_server_name", "listen 8443")))
+        for change in ({"port": 4932}, {"port": 19001}, {"port": True},
                        {"productPorts": {}}, {"productPorts": {**fixed, "studio": 19001}},
                        {"address": "0.0.0.0"}, {"port": "19000"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 EDGE["installation"]({**self.config, "gateway": {**gateway, **change}})
 
-    def test_local_gateway_secret_is_a_separate_protected_file(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder).resolve() / "key"
-            self.config["gateway"] = dict(port=19000, keyFile=str(path))
-            key = secrets.token_hex(32)
-            path.write_bytes((key + "\n").encode("ascii"))
-            path.chmod(0o600)
-            self.assertTrue(EDGE["gateway_key"](self.config) == key)
-            self.assertEqual(self.render().count(key), 1)
-            for bad in (b"", b"0" * 63, b"f" * 65, b"G" * 64, b"a" * 64 + b"\n\n"):
-                path.write_bytes(bad)
-                with self.assertRaises(ValueError):
-                    EDGE["gateway_key"](self.config)
-            if os.name == "posix":
-                path.write_bytes(key.encode("ascii"))
-                path.chmod(0o644)
-                with self.assertRaises(ValueError):
-                    EDGE["gateway_key"](self.config)
-                path.chmod(0o600)
-                link = path.with_name("link")
-                link.symlink_to(path)
-                self.config["gateway"]["keyFile"] = str(link)
-                with self.assertRaises(ValueError):
-                    EDGE["gateway_key"](self.config)
+    def test_http_gateway_needs_only_a_loopback_port_for_all_public_origins(self):
+        self.config["gateway"] = {"port": 18080}
+        edge = self.render()
+        self.assertEqual(edge.count("listen 127.0.0.1:18080;"), 4)
+        self.assertIn("listen 127.0.0.1:18080 default_server;", edge)
+        self.assertNotIn(" ssl;", edge)
+        for name in (*EDGE["PRODUCTS"], "auth"):
+            self.assertIn(f"if ($http_host != {name}.hotel.example.test:16090)", edge)
+        for port in (0, 443, 65536, 4920, 4935, "0.0.0.0:18080"):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                EDGE["installation"]({**self.config, "gateway": {"port": port}})
 
 
 if __name__ == "__main__":

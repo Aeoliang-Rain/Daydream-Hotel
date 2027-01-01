@@ -17,7 +17,7 @@ assert options in ([], ["--emulator"])
 emulator = bool(options)
 abi = "x86_64" if emulator else "arm64-v8a"
 assert product in ("traveler", "admin")
-assert version in ("0.3.3", "0.3.3-preview")
+assert version in ("0.3.4", "0.3.4-preview")
 preview = version.endswith("-preview")
 package = "top.aeoliang.hotel" + (".admin" if product == "admin" else "") + (".preview" if preview else "")
 label = ("白日梦酒店后台" if product == "admin" else "白日梦酒店") + (" Preview" if preview else "")

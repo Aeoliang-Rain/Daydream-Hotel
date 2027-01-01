@@ -64,7 +64,7 @@ class Product(BaseHTTPRequestHandler):
                     or self.headers.get("Cookie", "").strip("; ") != "__Host-ddh-studio-session=" + TOKEN
                     or self.headers.get("X-Daydream") != "4"
                     or any(self.headers.get(k, "").lower() != v.lower() for k, v in WS.items())
-                    or any(k in self.headers for k in ("X-Hotel-Product", "X-Daydream-Gateway",
+                    or any(k in self.headers for k in ("X-Hotel-Product", "X-Forwarded-Host",
                                                        "X-Hotel-Interaction", "Authorization"))):
                 return self.respond(403)
             self.close_connection = True
@@ -263,10 +263,7 @@ class LiveEdge(unittest.TestCase):
             cfg["community"] = dict(origin=f'https://code.hotel.example.test:{cfg["publicPort"]}',
                                     port=self.listeners["community"].server_port)
         if local:
-            key = self.root / "gateway.key"
-            key.write_bytes((secrets.token_hex(32) + "\n").encode("ascii"))
-            key.chmod(0o600)
-            cfg["gateway"] = dict(port=port(), keyFile=str(key))
+            cfg["gateway"] = dict(port=port())
             if fixed:
                 cfg["gateway"]["productPorts"] = {p: port() for p in ROUTES["PRODUCTS"]}
         nodes = ROUTES["installation"](cfg)
@@ -317,8 +314,7 @@ scgi_temp_path temp/scgi;
                     self.assertLess(time.monotonic(), deadline)
                     time.sleep(0.05)
             self.assertIsNone(process.poll())
-            yield ENTRY["Probe"](cfg, None if local else self.outer,
-                                 gateway_key=ROUTES["gateway_key"](cfg) if local else None)
+            yield ENTRY["Probe"](cfg, None if local else self.outer)
             self.assertFalse(tickets, "an anonymous login was not cancelled")
         finally:
             if process.poll() is None:
@@ -353,7 +349,8 @@ scgi_temp_path temp/scgi;
             probe.run(require_published=True)
             for name, node in probe.nodes.items():
                 origin = node["origin"]
-                probe.request(origin, "/client/info", 403, headers={"X-Daydream-Gateway": "0" * 64})
+                _, info = probe.request(origin, "/client/info")
+                self.assertFalse(json.loads(info)["authenticated"])
                 for wrong in ("other.example.test", "localhost", origin[8:].split(":")[0],
                               f'hotel.example.test:{probe.local_port}'):
                     probe.request(origin, "/client/info", 421, headers={"Host": wrong})
@@ -369,8 +366,7 @@ scgi_temp_path temp/scgi;
                 self.assertEqual(actual["Host"], origin[8:])
                 self.assertEqual(actual["X-Real-IP"], "127.0.0.1")
                 self.assertEqual(actual["X-Forwarded-Proto"], "https")
-                self.assertFalse((set(injected) | {"X-Daydream-Gateway"}) & actual.keys()
-                                 - {"X-Forwarded-Proto", "X-Real-IP"})
+                self.assertFalse((injected.keys() & actual.keys()) - {"X-Forwarded-Proto", "X-Real-IP"})
 
     def test_shared_and_fixed_gateway_listeners(self):
         with self.gateway("single-origin", local=True, fixed=True) as probe:
@@ -388,14 +384,17 @@ scgi_temp_path temp/scgi;
                 self.assertEqual(json.loads(raw)["path"], "/client/channel")
                 other = next(p for p in probe.nodes if p != name)
                 probe.request(origin, f"/{other}/client/channel", 404, fixed=name, method="POST")
-                probe.request(origin, "/client/identity", 403, fixed=name, authenticate=False, method="POST")
+                probe.request(origin, "/client/identity", 403, fixed=name, method="POST", headers={
+                    "Content-Type": "application/octet-stream", "Origin": origin,
+                    "X-Daydream": "4", "X-Hotel-Interaction": TOKEN, "X-Forwarded-For": "127.0.0.1",
+                })
 
     def test_repeated_route_fields_do_not_select_a_service(self):
         with self.gateway("single-origin", local=True, fixed=True) as probe:
             origin = probe.nodes["studio"]["origin"]
             expected = {**probe.headers(origin), **probe.route("studio")}
             for fixed in (None, "studio"):
-                for field in ("X-Hotel-Product", "Cookie", "X-Daydream-Gateway"):
+                for field in ("X-Hotel-Product", "Cookie"):
                     with self.subTest(fixed=fixed, field=field):
                         connection = probe.connection(origin, fixed)
                         try:
@@ -416,7 +415,8 @@ scgi_temp_path temp/scgi;
             jar = route["Cookie"] + "; __Host-ddh-studio-session=" + TOKEN
             headers = {**route, "Cookie": jar, "Origin": origin, "X-Daydream": "4",
                        "X-Hotel-Interaction": TOKEN, "X-Hotel-Privacy": TOKEN, "X-Hotel-Prompt": TOKEN,
-                       "X-Hotel-Community": TOKEN, "X-Hotel-Window": "discard"}
+                       "X-Hotel-Community": TOKEN, "X-Hotel-Window": "discard",
+                       "X-Forwarded-Host": "other.example.test", "X-Identity-Key": "discard"}
             credentials = {key for key in headers if key.startswith("X-Hotel-")}
             form = "application/x-www-form-urlencoded"
             binary = "application/octet-stream"
@@ -429,7 +429,8 @@ scgi_temp_path temp/scgi;
                 _, raw = probe.request(origin, path, data=b"payload", **arguments)
                 actual = json.loads(raw)["headers"]
                 self.assertEqual(actual.keys() & credentials, allowed)
-                self.assertNotIn("X-Daydream-Gateway", actual)
+                self.assertNotIn("X-Identity-Key", actual)
+                self.assertNotIn("X-Forwarded-Host", actual)
                 self.assertEqual(actual["Cookie"].strip("; "), "__Host-ddh-studio-session=" + TOKEN)
                 probe.request(origin, path, 415, method="POST", headers={**headers, "Content-Type": "text/plain"})
                 probe.request(origin, path + "?arg=yes", 400, **arguments)

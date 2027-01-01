@@ -55,7 +55,7 @@ async function check(browser, product, shape) {
       context: "ui-fixture",
       setupOnly: product === "admin",
       revision: 4,
-      version: "0.3.3",
+      version: "0.3.4",
       channel: "stable",
       favorites: [id],
     };

@@ -16,19 +16,19 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "prepare_preview.py"
 FIXTURE = runpy.run_path(str(HERE.parent / "transfer/test_release.py"))
-SERVER_NAME = "Daydream-Server-0.3.3-preview-linux-x64.tar.gz"
+SERVER_NAME = "Daydream-Server-0.3.4-preview-linux-x64.tar.gz"
 SDK_NAME = "Daydream-SDK-0.7.0.zip"
 TEMPLATES = "daydream-templates-0.1.1.zip"
 MANIFEST = "SHA256SUMS"
 COMMIT = "ab" * 32
 LEGAL = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
-RELEASE_README = "README-0.3.3-preview.md"
+RELEASE_README = "README-0.3.4-preview.md"
 SERVER = (
-    "daydream-linux-x64-development-0.3.3-candidate.tar.gz",
-    "daydream-deploy-linux-0.3.3-candidate.tar.gz",
-    "traveler-web-0.3.3-preview-candidate.tar.gz",
-    "studio-web-0.3.3-preview-candidate.tar.gz",
-    "admin-web-0.3.3-preview-candidate.tar.gz",
+    "daydream-linux-x64-development-0.3.4-candidate.tar.gz",
+    "daydream-deploy-linux-0.3.4-candidate.tar.gz",
+    "traveler-web-0.3.4-preview-candidate.tar.gz",
+    "studio-web-0.3.4-preview-candidate.tar.gz",
+    "admin-web-0.3.4-preview-candidate.tar.gz",
 )
 RUST_NODE = "daydream-rust-node-linux-x64-0.7.0-candidate.tar.gz"
 SDK = (
@@ -38,14 +38,14 @@ SDK = (
     "daydream-studio-rust-windows-x64-0.7.0.zip",
 )
 CLIENTS = {
-    "traveler-win-x64-0.3.3-preview.exe": "Daydream-Hotel-0.3.3-preview-windows-x64.exe",
-    "traveler-win-x64-0.3.3-preview.msi": "Daydream-Hotel-0.3.3-preview-windows-x64.msi",
-    "studio-win-x64-0.3.3-preview.exe": "Daydream-Studio-0.3.3-preview-windows-x64.exe",
-    "studio-win-x64-0.3.3-preview.msi": "Daydream-Studio-0.3.3-preview-windows-x64.msi",
-    "admin-win-x64-0.3.3-preview.exe": "Daydream-Admin-0.3.3-preview-windows-x64.exe",
-    "admin-win-x64-0.3.3-preview.msi": "Daydream-Admin-0.3.3-preview-windows-x64.msi",
-    "traveler-arm64-0.3.3-preview.apk": "Daydream-Hotel-0.3.3-preview-android-arm64.apk",
-    "admin-arm64-0.3.3-preview.apk": "Daydream-Admin-0.3.3-preview-android-arm64.apk",
+    "traveler-win-x64-0.3.4-preview.exe": "Daydream-Hotel-0.3.4-preview-windows-x64.exe",
+    "traveler-win-x64-0.3.4-preview.msi": "Daydream-Hotel-0.3.4-preview-windows-x64.msi",
+    "studio-win-x64-0.3.4-preview.exe": "Daydream-Studio-0.3.4-preview-windows-x64.exe",
+    "studio-win-x64-0.3.4-preview.msi": "Daydream-Studio-0.3.4-preview-windows-x64.msi",
+    "admin-win-x64-0.3.4-preview.exe": "Daydream-Admin-0.3.4-preview-windows-x64.exe",
+    "admin-win-x64-0.3.4-preview.msi": "Daydream-Admin-0.3.4-preview-windows-x64.msi",
+    "traveler-arm64-0.3.4-preview.apk": "Daydream-Hotel-0.3.4-preview-android-arm64.apk",
+    "admin-arm64-0.3.4-preview.apk": "Daydream-Admin-0.3.4-preview-android-arm64.apk",
 }
 
 
@@ -60,9 +60,9 @@ def checksum_text(files, prefix=""):
 def candidate(name, commit=COMMIT, channel="development", **edits):
     if name in SERVER[2:]:
         product = name.partition("-")[0]
-        fields = (f"revision={commit}", f"product={product}", "version=0.3.3-preview", "status=candidate")
+        fields = (f"revision={commit}", f"product={product}", "version=0.3.4-preview", "status=candidate")
     else:
-        fields = (f"commit={commit}", "version=0.3.3", "status=candidate")
+        fields = (f"commit={commit}", "version=0.3.4", "status=candidate")
         if name == SERVER[0]:
             fields = (*fields, f"channel={channel}")
     kind = "runtime" if name == SERVER[0] else "tools" if name == SERVER[1] else product
@@ -143,7 +143,7 @@ class PreparePreviewTests(unittest.TestCase):
         result = self.call()
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads(result.stdout)
-        self.assertEqual(receipt["version"], "0.3.3-preview")
+        self.assertEqual(receipt["version"], "0.3.4-preview")
         self.assertEqual(receipt["sdk"], "0.7.0")
         self.assertEqual(receipt["attachments"], 12)
         self.assertEqual(receipt["templates"], "0.1.1")
@@ -167,9 +167,9 @@ class PreparePreviewTests(unittest.TestCase):
                     files[member.name] = stream.read()
             self.assertEqual(receipt["server_pin"], self.verify_inner(files, SERVER))
             guide = files["README.md"].decode("utf-8")
-            self.assertIn("0.3.3-preview", guide)
+            self.assertIn("0.3.4-preview", guide)
             self.assertIn('platform/compose/prepare.py --source "$A" --pin "$PIN" --channel development --candidate', guide)
-            self.assertIn('release.py "$R" stage "$A" --pin "$PIN" --channel development --version 0.3.3 --candidate', guide)
+            self.assertIn('release.py "$R" stage "$A" --pin "$PIN" --channel development --version 0.3.4 --candidate', guide)
             self.assertIn("单域名分流", guide)
             self.assertLess(guide.index("默认外置登录，网站关闭"), guide.index("单域名分流"))
             self.assertIn("entry.example.json", guide)
@@ -257,7 +257,7 @@ class PreparePreviewTests(unittest.TestCase):
         self.reject_rust_node(rust_node(commit="cd" * 32))
 
     def test_rust_node_with_software_instead_of_sdk_version_is_rejected(self):
-        self.reject_rust_node(rust_node(version="0.3.3"))
+        self.reject_rust_node(rust_node(version="0.3.4"))
 
     def test_rust_node_with_non_candidate_status_is_rejected(self):
         self.reject_rust_node(rust_node(status="stable"))
@@ -270,7 +270,7 @@ class PreparePreviewTests(unittest.TestCase):
             marker.type = tarfile.SYMTYPE
             marker.linkname = "identity.txt"
             archive.addfile(marker)
-            data = f"revision={COMMIT}\nproduct=traveler\nversion=0.3.3-preview\nstatus=candidate\n".encode("ascii")
+            data = f"revision={COMMIT}\nproduct=traveler\nversion=0.3.4-preview\nstatus=candidate\n".encode("ascii")
             target = tarfile.TarInfo("identity.txt")
             target.size = len(data)
             archive.addfile(target, BytesIO(data))

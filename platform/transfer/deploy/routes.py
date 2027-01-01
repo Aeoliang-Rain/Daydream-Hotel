@@ -5,10 +5,8 @@ import argparse
 import html
 import http.client
 import json
-import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
-import stat
 import sys
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -16,7 +14,6 @@ from uuid import UUID
 
 PRODUCTS = ("traveler", "studio", "admin")
 MAX_INFO = 4 * 1024 * 1024
-KEY = re.compile(r"[0-9a-f]{64}")
 EXTENSION = "firefox-container"
 DNS = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 ASSET = r"(?:device|assets)/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.(?:js|wasm|ttf|woff2?|css|svg|png|webp|ico|jpg)"
@@ -44,21 +41,6 @@ def listen(origin):
         and not hostname.split(".")[-1].isdigit()
     )
     return hostname, port
-
-
-def gateway_key(config):
-    """Read the operator's local gateway credential, never a client setting."""
-    path = Path(config["gateway"]["keyFile"])
-    demand(path.is_absolute() and path.resolve(strict=True) == path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as file:
-        info = os.fstat(file.fileno())
-        demand(stat.S_ISREG(info.st_mode))
-        if os.name == "posix":
-            demand(info.st_uid in (0, os.geteuid()) and stat.S_IMODE(info.st_mode) in (0o400, 0o600))
-        key = file.read(66).decode("ascii").removesuffix("\n")
-        demand(KEY.fullmatch(key))
-        return key
 
 
 def bounded(response, limit):
@@ -157,16 +139,16 @@ def probe(node, policy=None):
 def server(origin, body, bind=None, dedicated=False, *, gateway=False):
     host, port = listen(origin)
     address = bind or f"127.0.0.1:{port}"
-    trust = ('if ($ddh_gateway != 1) { return 403; }' if gateway else
-             f'if ($ssl_server_name != {host}) {{ return 421; }}')
+    # A loopback connection carries no authority. Keep Host checks and the
+    # same per-route allowlists regardless of where HTTPS terminates.
+    sni = "" if gateway else f"if ($ssl_server_name != {host}) {{ return 421; }}\n  "
     return f"""server {{
   listen {address}{'' if gateway else ' ssl'};
   server_name {host};
   access_log off;
   error_log /dev/null crit;
   if ($host != {host}) {{ return 421; }}
-  {trust}
-  if ($http_host != {origin[8:]}) {{ return 421; }}
+  {sni}if ($http_host != {origin[8:]}) {{ return 421; }}
   if ($http_x_identity_transport != "") {{ return 400; }}
   if ($http_x_hotel_privacy_transport != "") {{ return 400; }}
   client_max_body_size 1m;
@@ -491,11 +473,7 @@ def installation(config):
         ports.add(portal["port"])
     if "gateway" in config:
         gateway = config["gateway"]
-        demand(isinstance(gateway, dict) and set(gateway) - {"productPorts"} == {"port", "keyFile"})
-        key = gateway["keyFile"]
-        demand(isinstance(key, str) and key.isprintable()
-               and (PurePosixPath(key).is_absolute() or Path(key).is_absolute())
-               and ".." not in Path(key).parts)
+        demand(isinstance(gateway, dict) and set(gateway) - {"productPorts"} == {"port"})
         if "productPorts" in gateway:
             demand(shared and isinstance(gateway["productPorts"], dict)
                    and set(gateway["productPorts"]) == set(PRODUCTS))
@@ -663,14 +641,7 @@ def community_server(portal, bind, gateway=False):
     return controls + server(portal["origin"], body, bind, dedicated=True, gateway=gateway)
 
 
-def gateway_access(config, key):
-    if key is None:
-        key = gateway_key(config)
-    demand(KEY.fullmatch(key))
-    return f'map $http_x_daydream_gateway $ddh_gateway {{ default 0; "~^{key}$" 1; }}\n'
-
-
-def render_installation(config, nodes, scripts, bind=None, *, gateway_key=None):
+def render_installation(config, nodes, scripts, bind=None):
     port = config["publicPort"]
     identity_port = config["identityPort"]
     # Compose also stores service-only settings on each node. Render the
@@ -687,14 +658,11 @@ def render_installation(config, nodes, scripts, bind=None, *, gateway_key=None):
         address = local_bind(gateway["port"], bind)
         fixed = gateway.get("productPorts", {})
     else:
-        demand(gateway_key is None)
         demand(bind or (port not in (identity_port, config.get("hotelPort", 4920))
                         and all(n["port"] != port for n in nodes.values())))
         address, fixed = bind, {}
     identity = any("external" in n["methods"] or n["runtime"] != "off" for n in nodes.values())
     text = defaults({port}, bind, gateway) + maps(identity)
-    if local:
-        text += gateway_access(config, gateway_key)
     auth = nodes["admin"]["approval"]
     if config["mode"] == "single-origin":
         text += route_maps(nodes, config["routeCookies"])
@@ -729,12 +697,6 @@ if __name__ == "__main__":
     cli.add_argument("config", type=Path)
     try:
         config = json.loads(cli.parse_args().config.read_bytes())
-        if "gateway" in config:
-            # The generated configuration contains the gateway credential.
-            output = os.fstat(sys.stdout.fileno())
-            demand(stat.S_ISREG(output.st_mode) and
-                   (os.name != "posix" or (output.st_uid == os.geteuid()
-                                            and stat.S_IMODE(output.st_mode) == 0o600)))
         sys.stdout.write(render(config))
     except (ValueError, KeyError, AttributeError, TypeError, OSError, http.client.HTTPException):
         sys.exit("invalid edge configuration or inactive/mismatched product service")

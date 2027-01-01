@@ -254,31 +254,29 @@ def pace():
 
 
 class Probe:
-    def __init__(self, spec, edge_tls, *, local_port=None, gateway_key=None, product_ports=None,
+    def __init__(self, spec, edge_tls, *, local_port=None, product_ports=None,
                  public=False, account=None):
         self.spec = spec
         self.nodes = ROUTES["installation"](spec)
         self.shared = spec["mode"] == "single-origin"
         self.public = public
         self.edge_tls = edge_tls
-        self.gateway_key = gateway_key
         self.profile = account
         if public:
-            require(edge_tls is not None and gateway_key is None and local_port is None
-                    and product_ports is None, "public checks require HTTPS through the public address")
+            require(edge_tls is not None and local_port is None and product_ports is None,
+                    "public checks require HTTPS through the public address")
             self.product_ports = {}
         else:
             require(account is None, "account settings belong to public HTTPS checks")
             gateway = spec.get("gateway")
             if gateway:
-                require(edge_tls is None and gateway_key and HEX.fullmatch(gateway_key),
-                        "authenticated loopback gateway required")
+                require(edge_tls is None, "expected loopback HTTP behind the gateway")
                 self.local_port = gateway["port"] if local_port is None else local_port
                 ports = gateway.get("productPorts", {})
                 self.product_ports = ports if product_ports is None else product_ports
                 require(self.product_ports.keys() == ports.keys(), "missing fixed product listener")
             else:
-                require(edge_tls is not None and gateway_key is None and product_ports is None,
+                require(edge_tls is not None and product_ports is None,
                         "self-managed edge requires HTTPS")
                 self.local_port = spec["publicPort"] if local_port is None else local_port
                 self.product_ports = {}
@@ -302,17 +300,15 @@ class Probe:
                 return conn
         return http.client.HTTPSConnection(hostname, port, context=self.edge_tls, timeout=TIMEOUT)
 
-    def headers(self, origin, authenticate=True):
-        headers = {"Host": origin[8:]}
-        if self.gateway_key and authenticate:
-            headers["X-Daydream-Gateway"] = self.gateway_key
-        return headers
+    @staticmethod
+    def headers(origin):
+        return {"Host": origin[8:]}
 
     def request(self, origin, path, expected=200, *, method="GET", headers=None, data=None,
-                fixed=None, authenticate=True, browser=False):
+                fixed=None, browser=False):
         conn = self.connection(origin, fixed, browser)
         try:
-            conn.request(method, path, data, {**self.headers(origin, authenticate), **(headers or {})})
+            conn.request(method, path, data, {**self.headers(origin), **(headers or {})})
             with conn.getresponse() as response:
                 # Never put the response, query string or a login path into a diagnostic.
                 require(response.status == expected,
@@ -502,8 +498,10 @@ class Probe:
     def check_guards(self, node, fixed):
         name, origin = node["product"], node["origin"]
         headers = self.route(name, fixed=fixed)
-        if self.gateway_key:
-            self.request(origin, "/client/info", 403, headers=headers, fixed=fixed, authenticate=False)
+        if not self.public and "gateway" in self.spec:
+            # The edge must enforce the public authority even on a fixed port.
+            self.request(origin, "/client/info", 421, fixed=fixed,
+                         headers={**headers, "Host": "127.0.0.1"})
         if not self.profile:
             self.request(origin, "/client/info", 403, fixed=fixed,
                          headers={**headers, "X-Hotel-Product": "unknown"})
@@ -572,7 +570,7 @@ def arguments(cli):
 
 
 def verify(args, config, policy, receipt, health, check_site, *, local_port=None, product_ports=None,
-           gateway_key=None, leaf=None):
+           leaf=None):
     nodes = ROUTES["installation"](config)
     check_receipt(receipt, nodes, health)
     require(check_site or all(n["runtime"] == "off" for n in nodes.values()),
@@ -593,8 +591,7 @@ def verify(args, config, policy, receipt, health, check_site, *, local_port=None
                   policy=policy, check_site=check_site)
     label = "Local gateway HTTP (loopback)" if local is None else "Local HTTPS (loopback)"
     print(label, "checking")
-    Probe(config, local, local_port=local_port, product_ports=product_ports,
-          gateway_key=gateway_key).run(**checks)
+    Probe(config, local, local_port=local_port, product_ports=product_ports).run(**checks)
     print(label, "OK")
     if public:
         for index, profile in enumerate(profiles, 1):
@@ -617,10 +614,8 @@ def main():
     config = decode(args.config.read_bytes())
     nodes = ROUTES["installation"](config)
     check = site_checker(nodes, args.site_settings)
-    key = ROUTES["gateway_key"](config) if "gateway" in config else None
     with installed(args.root) as receipt:
-        verify(args, config, ROUTES["hotel_policy"](config), receipt, hotel_health(config), check,
-               gateway_key=key)
+        verify(args, config, ROUTES["hotel_policy"](config), receipt, hotel_health(config), check)
 
 
 if __name__ == "__main__":

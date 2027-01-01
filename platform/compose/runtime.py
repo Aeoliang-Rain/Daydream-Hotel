@@ -51,7 +51,7 @@ def check(role):
             if not (status.get("product") == product and status.get("origin") == origin
                     and status.get("webCallback") == env.get("IDENTITY_WEB_CALLBACK_" + product.upper())
                     and status.get("visitKeyConfigured") and status.get("privacyEntryConfigured")):
-                raise SystemExit("gateway key, callback or privacy configuration mismatch")
+                raise SystemExit("identity service key, callback or privacy configuration mismatch")
         issuer = request(env["IDENTITY_UPSTREAM"] + "/.well-known/openid-configuration",
                          {"Host": origin[8:], "X-Forwarded-Proto": "https"})
         if issuer["issuer"] != origin + "/auth/v1/":
@@ -105,7 +105,7 @@ def main():
         with Path("/config/config.toml").open("rb") as f:
             print(tomllib.load(f)["bootstrap"]["password_plain"])
         return
-    if role in ("init", "startup", "gateway-key", "sites", "site-plan", "logins", "login-plan"):
+    if role in ("init", "startup", "sites", "site-plan", "logins", "login-plan"):
         os.execv(sys.executable, [sys.executable, "-I", "-B", "/opt/init.py", role])
     if role == "check":
         return check(sys.argv[2])

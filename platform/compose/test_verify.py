@@ -31,29 +31,27 @@ def installation(**env):
 
 def project(fixed=False):
     env = dict(DDH_SITE_MODE="direct", DDH_PORT="15200")
-    mounts = []
+    edge = dict(source="edge", target="/install/edge", type="volume")
     if fixed:
         env.update(DDH_GATEWAY="products", DDH_SITE_MODE="single-origin", DDH_GATEWAY_PORT="15100",
                    DDH_TRAVELER_GATEWAY_PORT="15101", DDH_STUDIO_GATEWAY_PORT="15102",
                    DDH_ADMIN_GATEWAY_PORT="15103")
-        mounts.append(dict(target="/run/gateway/key", source="/etc/example/key",
-                           type="bind", read_only=True))
     ports = [dict(target=k, published=str(v), host_ip="127.0.0.1", protocol="tcp")
              for k, v in INIT["published_ports"](env).items()]
-    return dict(init=dict(environment=env, volumes=mounts, network_mode="none"),
+    return dict(init=dict(environment=env, volumes=[edge], network_mode="none"),
                 startup=dict(command=["startup"], environment=env.copy(), network_mode="none",
-                             read_only=True, volumes=[dict(target="/install/edge", read_only=True), *mounts]),
-                edge=dict(ports=ports, depends_on=dict(startup=dict(condition="service_completed_successfully"))))
+                             read_only=True, volumes=[dict(edge, read_only=True)]),
+                edge=dict(ports=ports, volumes=[dict(edge, target="/run/edge", read_only=True)],
+                          depends_on=dict(startup=dict(condition="service_completed_successfully"))))
 
 
 class DeploymentChecks(unittest.TestCase):
-    def test_port_set_and_private_gateway_mounts(self):
+    def test_port_set_and_private_entry_mounts(self):
         for fixed in (False, True):
             spec = project(fixed)
-            ports, path = COMPOSE["check_settings"](spec)
+            ports = COMPOSE["check_settings"](spec)
             self.assertEqual(ports, {18080: 15100, 18081: 15101, 18082: 15102, 18083: 15103}
                              if fixed else {8443: 15200})
-            self.assertEqual(path, "/etc/example/key" if fixed else None)
             for mutation in (dict(host_ip="0.0.0.0"), dict(host_ip="::"), dict(protocol="udp"),
                              dict(target=4931), dict(published="15199")):
                 with self.subTest(fixed=fixed, mutation=mutation), \
@@ -65,7 +63,11 @@ class DeploymentChecks(unittest.TestCase):
                     self.assertRaises(RuntimeError):
                 COMPOSE["check_settings"](spec)
         spec = project(True)
-        with patch.dict(spec, identity={"volumes": [dict(source="/etc/example/key", target="/run/test")]}), \
+        for mutation in (dict(source="other"), dict(read_only=False), dict(type="bind"), dict(target="/tmp")):
+            with self.subTest(mutation=mutation), patch.dict(spec["edge"]["volumes"][0], mutation), \
+                    self.assertRaises(RuntimeError):
+                COMPOSE["check_settings"](spec)
+        with patch.dict(spec, identity={"volumes": [dict(source="edge", target="/run/test")]}), \
                 self.assertRaises(RuntimeError):
             COMPOSE["check_settings"](spec)
         spec["edge"]["ports"] += project()["edge"]["ports"]
@@ -90,34 +92,39 @@ class DeploymentChecks(unittest.TestCase):
         with patch.dict(roles["hotel"]["HostConfig"], PublishAllPorts=True), self.assertRaises(RuntimeError):
             check(roles, {18080: 23456})
 
-    def test_only_startup_receives_key_and_accesses_the_edge_volume(self):
+    def test_startup_validates_the_private_edge_volume(self):
         def mount(dest, src):
             return dict(Destination=dest, Source=src, RW=False)
 
-        roles = dict(startup=dict(Mounts=[mount("/install/edge", "edge"), mount("/run/gateway/key", "key")]),
+        roles = dict(startup=dict(Mounts=[mount("/install/edge", "edge")]),
                      edge=dict(Mounts=[mount("/run/edge", "edge")]), hotel=dict(Mounts=[]))
         env = {"DDH_GATEWAY": "shared"}
         COMPOSE["check_mounts"](roles, env)
-        for dest, src in [("/run/test", "key"), ("/vault", "edge"), ("/run/edge-tls/key.pem", "other")]:
+        for dest, src in [("/vault", "edge"), ("/run/edge-tls/key.pem", "other")]:
             with patch.dict(roles["hotel"], Mounts=[mount(dest, src)]), self.assertRaises(RuntimeError):
                 COMPOSE["check_mounts"](roles, env)
         with patch.dict(roles["edge"]["Mounts"][0], Source="old"), self.assertRaises(RuntimeError):
             COMPOSE["check_mounts"](roles, env)
-
-    def test_mounted_key_volume_remains_private(self):
-        roles = {
-            "startup": {"Mounts": [dict(Destination="/install/edge", Source="edge", RW=False),
-                                   dict(Destination="/run/gateway", Source="secret", RW=False)]},
-            "edge": {"Mounts": [dict(Destination="/run/edge", Source="edge", RW=False)]},
-            "identity": {"Mounts": []},
-        }
-        env = {"DDH_GATEWAY": "shared", "DDH_GATEWAY_VOLUME": "1"}
-        COMPOSE["check_mounts"](roles, env)
-        with patch.dict(roles["startup"]["Mounts"][1], RW=True), self.assertRaises(RuntimeError):
-            COMPOSE["check_mounts"](roles, env)
-        roles["identity"]["Mounts"].append(dict(Destination="/tmp/extra", Source="secret", RW=False))
+        roles["edge"]["Mounts"].append(mount("/run/edge/nginx.conf", "other"))
         with self.assertRaises(RuntimeError):
             COMPOSE["check_mounts"](roles, env)
+
+    def test_startup_rejects_extra_inputs_and_changed_channel_ca(self):
+        spec = project(True)
+        check = COMPOSE["check_settings"]
+        ca = dict(target="/run/channel/ca.pem", source="/tmp/root.pem", type="bind", read_only=True)
+        spec["startup"]["volumes"].append(ca)
+        with self.assertRaises(RuntimeError):
+            check(spec)
+        for role in ("startup", "init"):
+            spec[role]["environment"]["DDH_WEB_CA"] = "mounted"
+        with self.assertRaises(RuntimeError):
+            check(spec)
+        spec["init"]["volumes"].append(ca.copy())
+        check(spec)
+        for mutation in ({"source": "other"}, {"read_only": False}, {"type": "volume"}):
+            with self.subTest(mutation=mutation), patch.dict(ca, mutation), self.assertRaises(RuntimeError):
+                check(spec)
 
     def test_full_receipt_and_independent_site_projection(self):
         _, nodes = installation(DDH_STUDIO_WEB="compatibility")
@@ -190,17 +197,19 @@ class AccountChecks(unittest.TestCase):
                        dict(entry="https://other.example.test"), dict(product="studio"), dict(extra="x")):
             with self.assertRaises(RuntimeError):
                 route(self.config, self.nodes, {**self.profile, **change})
-        for field in ({"Authorization": "x"}, {"X-Daydream-Gateway": "x"}, {"X-Hotel-Interaction": "x"},
+        for field in ({"Authorization": "x"}, {"X-Daydream-Context": "x"}, {"X-Hotel-Interaction": "x"},
                       {"Cookie": "__Host-ddh-traveler-session=stale"}, {"Cookie": "ddh_route=other"},
                       {"Cookie": "ddh_route=blue; ddh_route=red"}, {"Cookie": "route_test=x\r\ny"},
                       {"x-route-group": "other"}, {"X-Hotel-Product": "admin"}):
             with self.assertRaises(RuntimeError):
                 route(self.config, self.nodes, {**self.profile, "headers": {**self.profile["headers"], **field}})
 
-    def test_no_direct_retry_or_local_gateway_material_on_public_connection(self):
+    def test_no_direct_retry_or_local_listener_override_on_public_connection(self):
         profile = ENTRY["account_route"](self.config, self.nodes, self.profile)
         with self.assertRaises(RuntimeError):
-            ENTRY["Probe"](self.config, object(), gateway_key=KEY, public=True)
+            ENTRY["Probe"](self.config, object(), local_port=1234, public=True)
+        with self.assertRaises(RuntimeError):
+            ENTRY["Probe"](self.config, None, public=True)
         with self.assertRaises(RuntimeError):
             ENTRY["Probe"](self.config, None)
         probe = ENTRY["Probe"](self.config, object(), public=True, account=profile)
@@ -212,7 +221,7 @@ class AccountChecks(unittest.TestCase):
             self.assertEqual(connect.call_count, 1)
             self.assertEqual(connect.call_args.args, ("127.0.0.1", 3128))
             conn.set_tunnel.assert_called_once_with("example.test", 443, headers={"Host": "example.test:443"})
-            self.assertNotIn("X-Daydream-Gateway", conn.request.call_args.args[3])
+            self.assertEqual(conn.request.call_args.args[3], {"Host": "example.test", **profile["headers"]})
             local.assert_not_called()
             probe.connection(self.origin, browser=True)
             self.assertEqual(connect.call_args.args, ("example.test", 443))
@@ -225,12 +234,16 @@ class AccountChecks(unittest.TestCase):
             DDH_GATEWAY_PORT="14100", DDH_TRAVELER_GATEWAY_PORT="14101", DDH_STUDIO_GATEWAY_PORT="14102",
             DDH_ADMIN_GATEWAY_PORT="14103", DDH_TRAVELER_LOGIN="internal", DDH_STUDIO_LOGIN="internal",
             DDH_ADMIN_LOGIN="internal")
-        probe = ENTRY["Probe"](spec, None, gateway_key=KEY)
+        probe = ENTRY["Probe"](spec, None)
+        self.assertEqual(probe.headers(self.origin), {"Host": "example.test"})
         policy = dict(id=spec["hotel"], modes=["internal"], loginRevision=7)
         attempts, cancellations = [], []
 
         def reply(origin, path, expected=200, *, headers=None, method="GET", data=None,
-                  fixed=None, authenticate=True, **_):
+                  fixed=None, **_):
+            if expected == 421:
+                self.assertEqual(headers["Host"], "127.0.0.1")
+                return
             if expected == 404:
                 return
             if expected == 403 and path != "/client/identity":
@@ -303,19 +316,18 @@ class AccountChecks(unittest.TestCase):
         config, sites = installation(DDH_GATEWAY="shared", DDH_GATEWAY_PORT="9911")
         args = SimpleNamespace(accounts=None, public=True, edge_ca=None, require_published=False)
         with self.assertRaises(RuntimeError):
-            ENTRY["Probe"](config, object(), gateway_key=KEY)
+            ENTRY["Probe"](config, object())
         run = ENTRY["verify"]
         output = io.StringIO()
         with patch.dict(run.__globals__, check_receipt=lambda *args: None, trust=lambda _: "public-ca"), \
                 patch.object(ENTRY["Probe"], "run", autospec=True) as checks, patch("sys.stdout", output):
-            run(args, config, {}, {}, {}, None, gateway_key=KEY)
+            run(args, config, {}, {}, {}, None)
         self.assertEqual(checks.call_count, 2)
         local, public = [call.args[0] for call in checks.call_args_list]
-        self.assertEqual((local.public, local.edge_tls, local.gateway_key), (False, None, KEY))
-        self.assertEqual((public.public, public.edge_tls, public.gateway_key), (True, "public-ca", None))
+        self.assertEqual((local.public, local.edge_tls), (False, None))
+        self.assertEqual((public.public, public.edge_tls), (True, "public-ca"))
         self.assertIn("Local gateway HTTP (loopback) OK", output.getvalue())
         self.assertIn("Public HTTPS all products OK", output.getvalue())
-        self.assertNotIn(KEY, output.getvalue())
 
 
 if __name__ == "__main__":

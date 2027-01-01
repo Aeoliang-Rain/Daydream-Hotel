@@ -393,7 +393,7 @@ function application(
       revision: 1,
       name: "Alice",
       favorites: [],
-      version: "0.3.3",
+      version: "0.3.4",
       channel: "stable",
     },
     identity,

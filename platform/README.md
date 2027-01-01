@@ -38,7 +38,7 @@
 
 Linux 原生部署按[部署工具指南](transfer/deploy/README.md)操作。业务服务器只部署最终产物和运行配置。
 
-1. **选取同批文件。** Linux x86_64 使用 Python 3.11 以上和 PostgreSQL 17。按 `development` 或 `stable` 选择 Linux 后端，配同一提交的部署工具。开发后端配 `0.3.3-preview` 网站，稳定通道配 `0.3.3` 网站。
+1. **选取同批文件。** Linux x86_64 使用 Python 3.11 以上和 PostgreSQL 17。按 `development` 或 `stable` 选择 Linux 后端，配同一提交的部署工具。开发后端配 `0.3.4-preview` 网站，稳定通道配 `0.3.4` 网站。
 2. **先核验再启用。** 独立核实 `SHA256SUMS` 的摘要，使用 `release.py` 的 `stage`、`verify`、`activate` 和 `run`。候选包暂存和切换时显式传入 `--candidate`。`stage` 只展开和核验。
 3. **按进程配置。** 先准备数据库、身份提供方和存储，再配置酒店、身份网关、所需产品以及[签名服务](builder.md)。检查 `/health` 的通道与修订、`/ready` 的酒店编号、登录回调和实际业务请求。
 4. **先验证恢复。** 计划切换前先停写，保留同一时点的数据库、文件卷、运行产物和独立恢复材料。直接切换限同软件版本与同发布状态。`rollback` 只切换程序指针。新站收到写入或权限发生变化时，保持隔离，核对最新状态后再决定切回。只允许一处可写。
@@ -87,7 +87,7 @@ cargo build --locked --manifest-path platform/Cargo.toml --bins
 调试程序输出到 `platform/target/debug/`。自定义 `CARGO_TARGET_DIR` 时同步调整后面的路径。只修改界面时先安装依赖并编译 SDK，再运行 `pnpm dev`。登录需要所选产品服务，设备功能需要上面的设备模块。生成旅者静态资源可运行下列命令，切换 `VITE_PRODUCT` 可分别生成造梦空间和后台。
 
 ```sh
-VITE_PRODUCT=traveler VITE_BUILD_VERSION=0.3.3 pnpm build
+VITE_PRODUCT=traveler VITE_BUILD_VERSION=0.3.4 pnpm build
 ```
 
 根目录 `pnpm build` 编译 SDK、检查类型并构建指定产品的 Web 界面。完整候选由 [ci.sh](ci.sh) 和 [native.sh](native.sh) 在受控构建环境生成，包含额外的产品、通道、设备、依赖、许可与摘要检查。

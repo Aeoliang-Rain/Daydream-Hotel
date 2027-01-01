@@ -86,10 +86,6 @@ with socket.socket(socket.AF_UNIX) as conn:
     require(result == b"\x01" + expected, "relay compiler receipt mismatch")
 
 
-def key_target(env):
-    return "/run/gateway" if env.get("DDH_GATEWAY_VOLUME") == "1" else INIT["GATEWAY_KEY"]
-
-
 def check_settings(services):
     """Validate the final merged project before using any host loopback port."""
     init, startup, edge = (services[name] for name in ("init", "startup", "edge"))
@@ -107,42 +103,37 @@ def check_settings(services):
             and {p["target"] for p in actual} == expected.keys(), "unexpected Compose edge bindings")
     require(all(not service.get("ports") for role, service in services.items() if role != "edge"),
             "only the filtering edge may publish ports")
-    key = key_target(env)
-    volume = key == "/run/gateway"
-    require(("gateway-key" in services) == volume and (not volume or env.get("DDH_GATEWAY")),
-            "unexpected gateway volume")
-    inputs = {key} if env.get("DDH_GATEWAY") else set()
+    # The offline check and running edge must use the same private routes.
+    # Only the optional public Web CA is an additional startup input.
+    inputs = {"/install/edge"}
+    ca = "/run/channel/ca.pem"
     if env.get("DDH_WEB_CA") == "mounted":
-        inputs.add("/run/channel/ca.pem")
+        inputs.add(ca)
     mounts = startup["volumes"]
-    require(len(mounts) == len(inputs) + 1
-            and {m["target"] for m in mounts} == {"/install/edge", *inputs}
+    require(len(mounts) == len(inputs) and {m["target"] for m in mounts} == inputs
             and all(m.get("read_only") is True for m in mounts), "unexpected startup mounts")
-    for target in inputs:
-        selected = [m for m in mounts if m["target"] == target][0]
-        source_type = "volume" if volume and target == key else "bind"
-        require(selected["type"] == source_type and selected.get("source")
-                and [m for m in init["volumes"] if m["target"] == target] == [selected],
-                "inconsistent read-only entry settings")
-    gateway_path = next((m["source"] for m in mounts if m["target"] == key), None)
-    if volume:
-        importer = services["gateway-key"]
-        require(gateway_path == "gateway-key" and importer["network_mode"] == "none"
-                and importer["read_only"] and importer["command"] == ["gateway-key"]
-                and importer["image"] == init["image"] and not importer.get("entrypoint")
-                and importer["logging"]["driver"] == "none" and importer["cap_drop"] == ["ALL"]
-                and len(importer["volumes"]) == 1, "unsafe offline gateway import")
-        dest = importer["volumes"][0]
-        require(dest["type"] == "volume" and dest["source"] == gateway_path and dest["target"] == key,
-                "gateway key importer does not match the installed volume")
-    for name, service in services.items():
-        for m in service.get("volumes", []):
-            if m["target"] in ("/run/gateway", INIT["GATEWAY_KEY"]) or (
-                    gateway_path and m.get("source") == gateway_path):
-                require(gateway_path and name in ("init", "startup", "gateway-key")
-                        and m["target"] == key and m["source"] == gateway_path,
-                        "unexpected gateway key mount")
-    return expected, gateway_path
+    for mount in mounts:
+        target = mount["target"]
+        require(mount["type"] == ("bind" if target == ca else "volume") and mount.get("source"),
+                "unexpected startup volume type")
+        sources = [m for m in init["volumes"] if m["target"] == target]
+        require(len(sources) == 1 and sources[0]["type"] == mount["type"]
+                and sources[0]["source"] == mount["source"]
+                and (target != ca or sources[0].get("read_only") is True),
+                "inconsistent offline entry settings")
+    volume = next(m["source"] for m in mounts if m["target"] == "/install/edge")
+    routes = [m for m in edge.get("volumes", [])
+              if m["target"] == "/run/edge" or m["target"].startswith("/run/edge/")]
+    require(len(routes) == 1 and routes[0]["target"] == "/run/edge" and routes[0]["type"] == "volume"
+            and routes[0].get("source") == volume and routes[0].get("read_only") is True,
+            "edge must serve the verified configuration read-only")
+    for role, config in services.items():
+        for mount in config.get("volumes", []):
+            if mount.get("source") == volume:
+                require((role in ("init", "startup") and mount["target"] == "/install/edge")
+                        or (role == "edge" and mount["target"] == "/run/edge" and mount.get("read_only")),
+                        "unexpected edge volume access")
+    return expected
 
 
 def check_bindings(roles, ports):
@@ -161,8 +152,6 @@ def check_mounts(roles, env):
     tls = "/run/edge-tls/"
     edge_files = {tls + "chain.pem", tls + "key.pem"} if env.get("DDH_EDGE_CERT") == "mounted" else set()
     local_inputs = {"/install/edge"}
-    if env.get("DDH_GATEWAY"):
-        local_inputs.add(key_target(env))
     if env.get("DDH_WEB_CA") == "mounted":
         local_inputs.add("/run/channel/ca.pem")
     startup = roles["startup"]["Mounts"]
@@ -170,8 +159,9 @@ def check_mounts(roles, env):
             "invalid offline startup mounts")
     mounted = {m["Destination"]: m["Source"] for m in startup}
     edge = roles["edge"]["Mounts"]
-    require(any(m["Destination"] == "/run/edge" and not m["RW"]
-                and m["Source"] == mounted["/install/edge"] for m in edge),
+    routes = [m for m in edge if m["Destination"] == "/run/edge" or m["Destination"].startswith("/run/edge/")]
+    require(len(routes) == 1 and routes[0]["Destination"] == "/run/edge" and not routes[0]["RW"]
+            and routes[0]["Source"] == mounted["/install/edge"],
             "startup checked a different edge volume")
     actual = set()
     for role, c in roles.items():
@@ -180,10 +170,6 @@ def check_mounts(roles, env):
             if dest == "/run/edge-tls" or dest.startswith(tls):
                 require(role == "edge" and not mount["RW"], "unexpected edge TLS mount")
                 actual.add(dest)
-            if role != "startup":
-                require(dest not in ("/run/gateway", INIT["GATEWAY_KEY"])
-                        and mount["Source"] != mounted.get(key_target(env)),
-                        "gateway key exposed to running service")
             if role not in ("startup", "edge"):
                 require(mount["Source"] != mounted["/install/edge"], "unexpected edge volume access")
     require(actual == edge_files, "check read-only TLS mounts")
@@ -219,17 +205,12 @@ def check_containers(services, containers, ports):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--gateway-key", type=Path, help="operator key file for a volume-backed gateway")
     ENTRY["arguments"](cli)
     args = cli.parse_args()
     services = json.loads(compose("--profile", "setup", "config", "--format", "json"))["services"]
     env = services["init"]["environment"]
-    ports, gateway_path = check_settings(services)
-    require((args.gateway_key is not None) == (env.get("DDH_GATEWAY_VOLUME") == "1"),
-            "use --gateway-key with gateway-volume.yaml only")
-    if args.gateway_key is not None:
-        gateway_path = str(args.gateway_key)
-    if gateway_path:
+    ports = check_settings(services)
+    if env.get("DDH_GATEWAY"):
         endpoint = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").decode().strip()
         require(endpoint.startswith(("unix:///", "npipe:////"))
                 and (not os.getenv("DOCKER_HOST") or os.environ["DOCKER_HOST"] == endpoint),
@@ -277,9 +258,8 @@ print(json.dumps(dict(id=v["id"], modes=v["modes"], loginRevision=v["loginRevisi
     if policy["loginRevision"] == 0:
         require(policy["modes"] == policy["initial"], "wrong initial login policy")
     options = {}
-    if gateway_path:
+    if "gateway" in config:
         gateway = config["gateway"]
-        options["gateway_key"] = ENTRY["ROUTES"]["gateway_key"]({"gateway": {"keyFile": gateway_path}})
         options["local_port"] = ports[gateway["port"]]
         options["product_ports"] = {p: ports[target] for p, target in gateway.get("productPorts", {}).items()}
     else:
