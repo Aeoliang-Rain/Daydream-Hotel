@@ -15,15 +15,15 @@ HEAD, REPO = "a" * 64, "example/local-fixture"
 
 # Files emitted by ci.sh and guest-kit.py, independent of the auditor's allowlist.
 CANDIDATE_FILES = {
-    "daydream-guest-0.5.1.zip", "daydream-guest-0.5.1.json", "daydream-sdk-0.5.1.tgz", "daydream-templates-0.1.0.zip",
-    "daydream-deploy-linux-0.3.1-candidate.tar.gz", "runtime-dependencies.txt",
-    "daydream-linux-x64-development-0.3.1-candidate.tar.gz",
-    "daydream-linux-x64-stable-0.3.1-candidate.tar.gz",
-    "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz",
-    "daydream-studio-rust-windows-x64-0.5.1.zip",
-    "admin-web-0.3.1-candidate.tar.gz", "admin-web-0.3.1-preview-candidate.tar.gz",
-    "studio-web-0.3.1-candidate.tar.gz", "studio-web-0.3.1-preview-candidate.tar.gz",
-    "traveler-web-0.3.1-candidate.tar.gz", "traveler-web-0.3.1-preview-candidate.tar.gz",
+    "daydream-guest-0.6.0.zip", "daydream-guest-0.6.0.json", "daydream-sdk-0.6.0.tgz", "daydream-templates-0.1.0.zip",
+    "daydream-deploy-linux-0.3.2-candidate.tar.gz", "runtime-dependencies.txt",
+    "daydream-linux-x64-development-0.3.2-candidate.tar.gz",
+    "daydream-linux-x64-stable-0.3.2-candidate.tar.gz",
+    "daydream-rust-node-linux-x64-0.6.0-candidate.tar.gz",
+    "daydream-studio-rust-windows-x64-0.6.0.zip",
+    "admin-web-0.3.2-candidate.tar.gz", "admin-web-0.3.2-preview-candidate.tar.gz",
+    "studio-web-0.3.2-candidate.tar.gz", "studio-web-0.3.2-preview-candidate.tar.gz",
+    "traveler-web-0.3.2-candidate.tar.gz", "traveler-web-0.3.2-preview-candidate.tar.gz",
     "development-admin.ldd", "development-hotel.ldd", "development-hotel-transfer.ldd",
     "development-identity.ldd", "development-studio.ldd", "development-traveler.ldd",
     "stable-admin.ldd", "stable-hotel.ldd", "stable-hotel-transfer.ldd",
@@ -76,7 +76,7 @@ class Checks(unittest.TestCase):
 
     def test_candidate_guest_evidence(self):
         archive = self.root / "platform-candidates-1.zip"
-        guest = "daydream-guest-0.5.1.json"
+        guest = "daydream-guest-0.6.0.json"
         digest = self.fixture_zip(archive, CANDIDATE_FILES)
         hashes = ci.inspect_zip(archive, "platform-candidates", digest, {})
         self.assertEqual(set(hashes), CANDIDATE_FILES)

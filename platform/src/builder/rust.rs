@@ -6,7 +6,7 @@ use tokio_postgres::Transaction;
 const NODE: Fault = Fault(503, "RUST_NODE");
 const POLICY: Fault = Fault(400, "BUILD_SETTINGS");
 const LOCK: &str = "6ad99102fd83b0c1cf69821b35e4a3f232d018f82de55213662971301712e00c";
-const GUEST: &str = "2c44a5cbd85eab7d1283d110e9dd80874dce7f13f65757b1d5262032f5f73e26";
+const GUEST: &str = "a2980db1b712a9786266e1274bf3b50cdc17925e04548571175c627b22c308d6";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Source<'a> {
@@ -305,7 +305,7 @@ pub(crate) fn valid(raw: &[u8]) -> bool {
             let has_bindings = s.bindings.is_some();
             s.format == "daydream.rust/1"
                 && s.lock == LOCK
-                && s.sdk == "0.5.1"
+                && s.sdk == "0.6.0"
                 && s.toolchain == "1.100.1"
                 && !s.lib.is_empty()
                 && !s.lib.contains('\0')
@@ -511,7 +511,7 @@ mod tests {
         let mut obj = json!({
             "format": "daydream.rust/1",
             "lock": LOCK,
-            "sdk": "0.5.1",
+            "sdk": "0.6.0",
             "toolchain": "1.100.1",
             "lib": lib,
         });

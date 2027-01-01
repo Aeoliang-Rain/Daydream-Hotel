@@ -29,7 +29,7 @@ export async function verifyLayerReleases({ files, origin, dev, travel, build, a
     sdk: 5,
     protocolVersion: 5,
     manifestVersion: 1,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
   });
   const consent = (digest) =>
     travel("allowProgram", { dream, digest, allow: ["localCompute", "localState"] });

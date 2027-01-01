@@ -631,7 +631,7 @@ mod tests {
             .remove("localState");
         notes["resources"] = json!([]);
         let mut reply = json!({"result":notes,"epoch":3,"computeLimits":limits(2)});
-        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.1"});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.6.0"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
         ctx["session"] = reply["local"]["session"].clone();
         ctx["owner"] = reply["local"]["owner"].clone();
@@ -655,7 +655,7 @@ mod tests {
         let radio: Value =
             serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let create = || {
-            let ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.5.1"});
+            let ctx = json!({"dream":key(),"digest":"demo","epoch":1,"hostSdkVersion":"0.6.0"});
             Arc::new(Mutex::new(
                 Running::create(radio.clone(), &ctx, None).unwrap(),
             ))
@@ -687,7 +687,7 @@ mod tests {
         let program: Value =
             serde_json::from_slice(include_bytes!("fixtures/programs/compass/dream.json")).unwrap();
         let mut reply = json!({"result":program,"epoch":1,"computeLimits":limits(2)});
-        let mut c = json!({"dream":key(),"digest":"signed","epoch":1,"hostSdkVersion":"0.5.1"});
+        let mut c = json!({"dream":key(),"digest":"signed","epoch":1,"hostSdkVersion":"0.6.0"});
         r.accepted("open", &c, &mut reply).await.unwrap();
         c["session"] = reply["local"]["session"].clone();
         c["owner"] = reply["local"]["owner"].clone();
@@ -765,7 +765,7 @@ mod tests {
             .remove("localState");
         notes["resources"] = json!([]);
         let mut reply = json!({"result":notes,"epoch":3,"computeLimits":limits(2)});
-        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.5.1"});
+        let mut ctx = json!({"dream":key(),"digest":"verified","epoch":3,"hostSdkVersion":"0.6.0"});
         runs.accepted("open", &ctx, &mut reply).await.unwrap();
         ctx["session"] = reply["local"]["session"].clone();
         ctx["owner"] = reply["local"]["owner"].clone();
@@ -992,7 +992,7 @@ mod processor_integration {
             serde_json::from_slice(include_bytes!("fixtures/programs/pulse/dream.json")).unwrap();
         let mut response = json!({"result":program,"epoch":7});
         let mut request =
-            json!({"dream":key(),"digest":"pulse-package","epoch":7,"hostSdkVersion":"0.5.1"});
+            json!({"dream":key(),"digest":"pulse-package","epoch":7,"hostSdkVersion":"0.6.0"});
         runs.accepted("open", &request, &mut response)
             .await
             .unwrap();

@@ -483,7 +483,7 @@ mod permission_tests {
         let mut req=json!({"op":"instant","dream":Uuid::new_v4().to_string(),
             "category":"timer","version":"0.1.0","digest":"a".repeat(64),
             "epoch":1,"sdk":5,"protocolVersion":5,"manifestVersion":1,
-            "hostSdkVersion":"0.5.1","source":"main","decision":"login",
+            "hostSdkVersion":"0.6.0","source":"main","decision":"login",
             "request":Uuid::new_v4().to_string(),"receipt":Uuid::new_v4().to_string()});
         for (index,(decision,forward)) in [("login",false),("once",true),("login",true),("login",false),("once",true)]
             .into_iter().enumerate() {

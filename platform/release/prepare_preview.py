@@ -136,18 +136,34 @@ def verify_channel(files, server, software, preview, *, rust_node, sdk):
 def server_guide(software, preview, server):
     return f"""# 白日梦酒店服务器 {preview}
 
-本包供 Linux x86_64 隔离测试使用，需要 Python 3.11 或更高版本及 PostgreSQL。
-请先用发布者独立提供的服务器内层摘要核对 `SHA256SUMS`，再运行 `sha256sum -c SHA256SUMS`。
+本包供 Linux x86_64 隔离测试使用。需要 Python 3.11 或更高版本。
+先从独立可信渠道确认服务器内层清单的 SHA-256，设为 PIN。核对本包的 `SHA256SUMS` 后，
+在解压目录运行 `sha256sum -c SHA256SUMS`。将解压目录的绝对路径设为 A。
+
+## Docker Compose（默认）
+
+另取本次预发布标签 `{preview}` 对应的源码。按源码中的 `platform/compose/README.md`
+准备 Docker 和全新实例。从源码根目录运行下列命令，再依照该指南配置入口、初始化和验证。
+
+```sh
+python3 -I -B platform/compose/prepare.py --source "$A" --pin "$PIN" --channel development --candidate
+```
+
+## Linux 原生部署
+
+此方式需要 PostgreSQL。
 把 `{server[1]}` 解到单独的工具目录，阅读其中的 `README.md`。
-将本包解压目录的绝对路径设为 A，私有部署根目录的绝对路径设为 R（权限 0700）。
-将已核实的内层摘要设为 PIN，在工具目录暂存开发通道候选版。
+将私有部署根目录的绝对路径设为 R（权限 0700），在工具目录暂存开发通道候选版。
 
 ```sh
 python3 -I release.py "$R" stage "$A" --pin "$PIN" --channel development --version {software} --candidate
 ```
 
-暂存后服务保持原状。独立网站默认关闭。按需在暂存命令后追加 `--web traveler`、
-`--web studio` 或 `--web admin`，并按部署指南为各产品设置独立的 HTTPS 入口。
+暂存本身不会切换正在运行的服务。
+
+两种方式均可按需追加 `--web traveler`、`--web studio` 或 `--web admin`。
+网站默认关闭。按相应部署指南启用所需产品，选择独立 HTTPS 入口或单域名分流。
+
 许可见 `LICENSE` 和 `THIRD-PARTY-NOTICES.txt`。
 """.encode()
 

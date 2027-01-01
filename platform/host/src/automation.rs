@@ -389,7 +389,7 @@ fn account(c: &Connection) -> Outcome<&str> {
 fn manifest(d: &Value) -> Outcome<Value> {
     Ok(
         json!({"dream":uuid(d,"dream")?,"digest":text(d,"digest")?,"version":text(d,"version")?,
-        "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.1"}),
+        "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.6.0"}),
     )
 }
 fn safe_contract(action: &Value) -> bool {

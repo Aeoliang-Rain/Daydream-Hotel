@@ -125,7 +125,7 @@ function openNotes() {
           digest: entry.digest,
           epoch: 1,
           version: notes.version,
-          hostSdkVersion: "0.5.1",
+          hostSdkVersion: "0.6.0",
         }}
         program={{ ...program, notifications: [notification] }}
         local={{ owner: "owner", session: "session" }}

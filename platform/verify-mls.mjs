@@ -201,7 +201,7 @@ try {
     version: pkg.version,
     sdk: 5,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
     manifestVersion: 1,
     source: "bridge",
   };
@@ -551,7 +551,7 @@ try {
     protocolVersion: 5,
     manifestVersion: 1,
     sdk: 5,
-    sdkVersion: "0.5.1",
+    sdkVersion: "0.6.0",
     version: "0.1.0",
     defaultFrontend: "main",
     layers: {
@@ -704,7 +704,7 @@ try {
     version: "0.1.0",
     sdk: 5,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
     manifestVersion: 1,
     source: "main",
   };

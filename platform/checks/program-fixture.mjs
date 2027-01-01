@@ -28,7 +28,7 @@ export function currentProgram({
   );
   const pkg = {
     format: "daydream.dream/1", sdk: 5, protocolVersion: 5,
-    manifestVersion: 1, sdkVersion: "0.5.1", version, defaultFrontend: "main",
+    manifestVersion: 1, sdkVersion: "0.6.0", version, defaultFrontend: "main",
     requirements: {
       devices: ["desktop", "phone", "tablet"], inputAny: ["touch", "pointer", "pen"],
       memoryMiB: 8, minHeight: 240, minWidth: 240, optional: [],
@@ -87,7 +87,7 @@ export async function stageProgram({ rpc, db, builder, instance }, { dream, sour
   return {
     dream, version: pkg.version, digest, sdk: pkg.sdk,
     source: pkg.defaultFrontend, protocolVersion: pkg.protocolVersion,
-    manifestVersion: pkg.manifestVersion, hostSdkVersion: "0.5.1",
+    manifestVersion: pkg.manifestVersion, hostSdkVersion: "0.6.0",
   };
 }
 

@@ -4764,7 +4764,7 @@ mod tests {
                 for (k, v) in probe.as_object().unwrap() {
                     data[k] = v.clone();
                 }
-                data["hostSdkVersion"]=json!("0.5.1");
+                data["hostSdkVersion"]=json!("0.6.0");
                 data["source"]=json!("main");
                 let runs=host.connection.lock().await.as_ref().unwrap().runs.clone();
                 let (name,input) = if probe.get("clipboardProbe").is_some() {
@@ -5062,7 +5062,7 @@ mod tests {
         let dream = uuid::Uuid::new_v4().to_string();
         let runs = crate::device_runtime::Sessions::default();
         let identity = json!({"dream":dream,"epoch":1,"digest":"pkg","version":"0.1.0","sdk":5,
-            "manifestVersion":1,"protocolVersion":5,"hostSdkVersion":"0.5.1"});
+            "manifestVersion":1,"protocolVersion":5,"hostSdkVersion":"0.6.0"});
         let tx = crate::device_runtime::business::test_business(
             &runs,
             &identity,

@@ -13,7 +13,7 @@ const context = {
   digest: "test",
   version: "1.0.0",
   epoch: 1,
-  hostSdkVersion: "0.5.1",
+  hostSdkVersion: "0.6.0",
   dreamCall: "ticket",
 };
 const when = () => Math.floor(Date.now() / 1000) + 3600;

@@ -892,7 +892,7 @@ pub(crate) async fn probes(binding: &Binding) -> Outcome<Vec<Value>> {
             }
             probes.push(
                 json!({"dream":dream,"digest":data["digest"],"version":data["result"]["version"],
-               "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.1","validationOnly":true}),
+               "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.6.0","validationOnly":true}),
             );
         }
         Ok(probes)
@@ -1088,7 +1088,7 @@ pub(super) mod tests {
             "offline":{"verifiedAt":now(),"validUntil":now()+604800,"proof":proof,"revision":0,
                 "issue":"a".repeat(64), "agreement":{"account":store.user, "state":{"accepted":true,"choices":{}},
                     "snapshot":{"instance":instance,"scope":format!("{dream}@{hash}"),"digest":"a".repeat(64)}}}});
-        let request = json!({"dream":dream,"version":"0.1.0","sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.1","digest":hash});
+        let request = json!({"dream":dream,"version":"0.1.0","sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.6.0","digest":hash});
         (request, response)
     }
     #[test]

@@ -12,7 +12,7 @@ import tempfile
 
 TARGET = "wasm32-unknown-unknown"
 HOST = "x86_64-pc-windows-msvc"
-SDK = "2c44a5cbd85eab7d1283d110e9dd80874dce7f13f65757b1d5262032f5f73e26"
+SDK = "a2980db1b712a9786266e1274bf3b50cdc17925e04548571175c627b22c308d6"
 
 
 def sha(data):
@@ -42,7 +42,7 @@ def main():
         raise ValueError("guest mismatch")
     if (
         sha((base / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n"))
-        != "800ecfe2f929f3dcac5018ee4ae12f8cb034626c5d596efba4abe7c2d46c0e53"
+        != "c652e6a38252056ed029f591f0576c8e60c43b3fa59316ced088faa3924a51d2"
     ):
         raise ValueError("unrecognized SDK dependency lock")
     with tempfile.TemporaryDirectory() as work:

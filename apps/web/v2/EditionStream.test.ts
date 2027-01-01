@@ -19,7 +19,7 @@ test("offline dreams keep their account context and subscribe again only on reco
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
   };
   // Hold each ticket request open to exercise the disconnect race.
   connection.rpc.mockImplementation(() => new Promise<never>(() => {}));
@@ -74,7 +74,7 @@ test("reconnect discards late sockets and a closed sibling in the same update ba
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
   };
   const b = { ...a, dream: ticket, digest: "2".repeat(64) };
   const message = {
@@ -124,7 +124,7 @@ test("temporary edition failures back off with jitter and signed-out sessions st
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
   };
   vi.useFakeTimers();
   const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
@@ -173,7 +173,7 @@ test("a denied subscription retires independently and a policy close does not re
     sdk: 5,
     manifestVersion: 1,
     protocolVersion: 5,
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
   };
   const second = { ...first, dream: crypto.randomUUID(), digest: "c".repeat(64) };
   vi.stubGlobal("WebSocket", TestSocket);

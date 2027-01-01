@@ -27,7 +27,7 @@ use windows::{
     },
     core::{PCWSTR, PWSTR},
 };
-const PINNED_SDK_SHA256: &str = "2c44a5cbd85eab7d1283d110e9dd80874dce7f13f65757b1d5262032f5f73e26";
+const PINNED_SDK_SHA256: &str = "a2980db1b712a9786266e1274bf3b50cdc17925e04548571175c627b22c308d6";
 const MAX_WORK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_WORK_DEPTH: usize = 32;
 const MAX_WORK_ENTRIES: usize = 4096;
@@ -485,6 +485,12 @@ pub(super) fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_sdk_matches_windows_kit_source() {
+        let sdk = include_str!("../../../sdk-rust/src/lib.rs").replace("\r\n", "\n");
+        assert_eq!(super::super::hash(sdk.as_bytes()), PINNED_SDK_SHA256);
+    }
 
     #[test]
     fn recursive_work_quota_counts_nested_subdirs_and_read_wasm_rejects_non_regular() {

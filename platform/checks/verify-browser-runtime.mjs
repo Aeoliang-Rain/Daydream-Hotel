@@ -244,7 +244,7 @@ function profile(options = {}) {
     product: "traveler",
     route: secret(),
     revision: 1,
-    version: "0.3.1",
+    version: "0.3.2",
     channel: "stable",
     webCapabilities: scopes,
     favorites: [],

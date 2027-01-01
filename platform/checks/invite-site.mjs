@@ -596,7 +596,7 @@ export async function inviteSite({
             developer: product === "studio",
             revision: 1,
             favorites: [],
-            version: "0.3.1",
+            version: "0.3.2",
             channel: "preview",
             legalSequence: 1,
             platform: "web",

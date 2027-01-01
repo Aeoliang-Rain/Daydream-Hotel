@@ -42,7 +42,7 @@ class CommandLine(unittest.TestCase):
         self.manifest = self.root / "candidate.json"
         (self.root / "release.json").write_bytes(
             b'{"softwareVersion":"0.0.0","previewVersion":"0.0.0-preview",'
-            b'"sdkVersion":"0.0.0","protocolVersion":5}'
+            b'"sdkVersion":"0.0.1","protocolVersion":5}'
         )
         (self.root / "dependencies.lock").write_bytes(b"test-lock")
         (self.root / "server.bin").write_bytes(b"synthetic server")
@@ -92,6 +92,8 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(set(data["artifacts"]), {"server", "W01", "W02", "W03", "W04"})
         self.assertEqual(data["artifacts"]["W02"], sha("synthetic web"))
         self.assertEqual(data["version"], "0.0.0-preview")
+        self.assertEqual(data["sdk"], "0.0.1")
+        self.assertEqual(data["protocol"], 5)
         self.invoke(*self.snapshot, "--artifact", "W03=bundle.bin", code=2)
         (self.root / "dependencies.lock").write_bytes(b"changed-lock")
         self.manifest.write_bytes(self.invoke(*self.snapshot))

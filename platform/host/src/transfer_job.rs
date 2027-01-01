@@ -1090,7 +1090,7 @@ mod retry_tests {
             "instance": instance,
             "package": package,
             "started": now(),
-            "version": "0.3.1",
+            "version": env!("CARGO_PKG_VERSION"),
             "revision": "local",
             "channel": "local",
             "checkpoints": 1,

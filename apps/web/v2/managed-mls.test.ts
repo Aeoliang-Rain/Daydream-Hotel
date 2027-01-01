@@ -369,7 +369,7 @@ function application(
     digest: "a".repeat(64),
     epoch: 9,
     version: "0.1.0",
-    hostSdkVersion: "0.5.1",
+    hostSdkVersion: "0.6.0",
     dreamCall: "first-dispatch",
     issuingModule: "local",
   };
@@ -393,7 +393,7 @@ function application(
       revision: 1,
       name: "Alice",
       favorites: [],
-      version: "0.3.1",
+      version: "0.3.2",
       channel: "stable",
     },
     identity,

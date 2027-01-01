@@ -170,7 +170,7 @@ test("software, SDK, protocol and manifest compatibility are independent", () =>
     "daydream.dream": { protocols: [protocolVersion], manifestVersion },
   });
   assert.deepEqual(defaultProtocols, [protocolVersion]);
-  assert.equal(sdkVersion, "0.5.1");
+  assert.equal(sdkVersion, "0.6.0");
   assert.equal(protocolVersion, 5);
   assert.equal(manifestVersion, 1);
 });

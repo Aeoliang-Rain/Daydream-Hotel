@@ -525,7 +525,7 @@ mod tests {
     async fn releasing_and_reopening_retires_old_runs_and_broker_bindings() {
         let runs = Sessions::default();
         let dream = key();
-        let context = json!({"dream":dream,"digest":"bound","version":"1","hostSdkVersion":"0.5.1","epoch":3});
+        let context = json!({"dream":dream,"digest":"bound","version":"1","hostSdkVersion":"0.6.0","epoch":3});
         let radio: Value =
             serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let mut result = json!({"result":radio,"epoch":3});
@@ -576,7 +576,7 @@ mod tests {
                 serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
             radio["version"] = json!(version);
             let hash = digest(radio.to_string().as_bytes());
-            let mut ctx = json!({"dream":id,"digest":hash,"version":version,"epoch":3,"hostSdkVersion":"0.5.1"});
+            let mut ctx = json!({"dream":id,"digest":hash,"version":version,"epoch":3,"hostSdkVersion":"0.6.0"});
             let mut result = json!({"result":radio,"epoch":3});
             if let Some(binding) = restart {
                 assert_eq!(runs.accepted("open", &ctx, &mut result).await, Err("ALREADY_RUNNING"));
@@ -639,7 +639,7 @@ mod tests {
     async fn separate_audiences_bind_live_actor_and_stop_on_revocation() {
         let runs = Sessions::default();
         let id = key();
-        let context = json!({"dream":id,"digest":"bound","hostSdkVersion":"0.5.1","epoch":3});
+        let context = json!({"dream":id,"digest":"bound","hostSdkVersion":"0.6.0","epoch":3});
         let radio: Value =
             serde_json::from_slice(include_bytes!("fixtures/programs/radio/dream.json")).unwrap();
         let mut result = json!({"result":radio,"epoch":3});
@@ -697,8 +697,8 @@ mod tests {
     #[tokio::test]
     async fn peer_ticket_file_lifetime_and_single_hop() {
         let runs = Sessions::for_site(true,Arc::new(Budget::default()));
-        let source = json!({"dream":key(),"digest":"app","epoch":3,"version":"0.1.0","layer":"main","hostSdkVersion":"0.5.1"});
-        let target = json!({"dream":key(),"digest":"report","epoch":3,"version":"0.1.0","hostSdkVersion":"0.5.1"});
+        let source = json!({"dream":key(),"digest":"app","epoch":3,"version":"0.1.0","layer":"main","hostSdkVersion":"0.6.0"});
+        let target = json!({"dream":key(),"digest":"report","epoch":3,"version":"0.1.0","hostSdkVersion":"0.6.0"});
         let sg: Value =
             serde_json::from_slice(include_bytes!("fixtures/programs/conductor/dream.json")).unwrap();
         let rpt: Value =
@@ -798,7 +798,7 @@ mod tests {
         let dream_a = key();
         let dream_b = key();
         for app in [&dream_a, &dream_b] {
-            let ctx = json!({"dream":app,"digest":"bound","hostSdkVersion":"0.5.1","epoch":3});
+            let ctx = json!({"dream":app,"digest":"bound","hostSdkVersion":"0.6.0","epoch":3});
             runs.accepted("open", &ctx, &mut json!({"result":radio,"epoch":3}))
                 .await
                 .unwrap();

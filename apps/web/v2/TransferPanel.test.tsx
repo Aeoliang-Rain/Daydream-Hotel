@@ -42,7 +42,7 @@ it("binds verification to the selected archive, rejecting late results and unrel
     checkpoints: 1,
     bytes: 20,
     started: 1200,
-    version: "0.3.1",
+    version: "0.3.2",
     channel: "stable",
   });
   let receive: (s: unknown) => void = () => {};

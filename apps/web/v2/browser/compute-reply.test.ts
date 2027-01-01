@@ -82,7 +82,7 @@ async function fixture(operation = history) {
     profile,
     {} as Vault,
     { end: (_channel: string) => {} } as ReadPermissions,
-    { dream: crypto.randomUUID(), digest: "a".repeat(64), hostSdkVersion: "0.5.1" },
+    { dream: crypto.randomUUID(), digest: "a".repeat(64), hostSdkVersion: "0.6.0" },
     { epoch: 1 },
     { release: () => {} },
   );

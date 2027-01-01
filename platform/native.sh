@@ -45,8 +45,8 @@ case "$target" in
 esac
 for channel in stable preview; do
   for product in "${products[@]}"; do
-    version=0.3.1
-    if [[ "$channel" == preview ]]; then version=0.3.1-preview; fi
+    version=0.3.2
+    if [[ "$channel" == preview ]]; then version=0.3.2-preview; fi
     VITE_PRODUCT="$product" VITE_BUILD_VERSION="$version" pnpm --filter @daydream/web exec vite build --config v2/vite.config.mjs
     web="apps/web/v2/dist/$product"
     test -s "$web/device/program.worker.js"
@@ -84,7 +84,7 @@ if [[ "$target" == android && "${GITHUB_EVENT_NAME:-}" == workflow_dispatch && "
   testdir="$RUNNER_TEMP/ddh-emulator"
   mkdir "$testdir"
   for product in traveler admin; do
-    python3 platform/package-android.py "$product" 0.3.1-preview "apps/web/v2/dist/$product" \
+    python3 platform/package-android.py "$product" 0.3.2-preview "apps/web/v2/dist/$product" \
         "$testdir/$product-emulator-unsigned.apk" "$emulator_library" --emulator
   done
   (cd "$testdir" && sha256sum *.apk > SHA256SUMS)

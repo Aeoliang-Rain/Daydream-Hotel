@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+import { buildVersion } from "./buildVersion.ts";
 import { formatNotice, labels, summaryOf } from "./legal/statement.ts";
 const product = process.env.VITE_PRODUCT ?? "traveler";
 if (!["traveler", "studio", "admin"].includes(product)) throw Error("Unknown product");
@@ -161,8 +162,7 @@ export default defineConfig(({ command }) => ({
             throw Error(`Bundled font missing or changed: ${file}`);
           }
         }
-        const version =
-          process.env.VITE_BUILD_VERSION === "0.3.1-preview" ? "0.3.1-preview" : "0.3.1";
+        const version = buildVersion(process.env.VITE_BUILD_VERSION);
         const template = readFileSync(new URL("./legal/notice.md", import.meta.url), "utf8");
         const text = formatNotice(template, product, version);
         const summary = summaryOf(text);

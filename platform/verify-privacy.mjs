@@ -440,7 +440,7 @@ export async function verifyPrivacy({
         sdk: 5,
         protocolVersion: 5,
         manifestVersion: 1,
-        hostSdkVersion: "0.5.1",
+        hostSdkVersion: "0.6.0",
       };
       for (const subject of ["alice", "bob"]) {
         await rpc(

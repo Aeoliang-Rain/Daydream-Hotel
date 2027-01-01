@@ -19,8 +19,8 @@ class TestPreparation(unittest.TestCase):
         self.source.mkdir()
         self.context = base / "context"
         self.context.mkdir()
-        self.names = ["daydream-linux-x64-development-0.3.1-candidate.tar.gz"]
-        self.names += [p + "-web-0.3.1-preview-candidate.tar.gz" for p in prepare.PRODUCTS]
+        self.names = ["daydream-linux-x64-development-0.3.2-candidate.tar.gz"]
+        self.names += [p + "-web-0.3.2-preview-candidate.tar.gz" for p in prepare.PRODUCTS]
         self.rows = []
         for name in self.names:
             content = name.encode()
@@ -36,7 +36,7 @@ class TestPreparation(unittest.TestCase):
     def test_no_other_downloads_or_secrets(self):
         (self.source / ".env").write_text("not a build input")
         (self.source / "server.key").write_text("unrelated file")
-        self.assertEqual(self.build(), "0.3.1-preview")
+        self.assertEqual(self.build(), "0.3.2-preview")
         self.assertEqual({p.name for p in (self.context / "incoming").iterdir()},
                          {"SHA256SUMS", *self.names})
         self.assertEqual({p.name for p in self.context.iterdir()},

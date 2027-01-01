@@ -176,7 +176,7 @@ const ctx = (dream, digest) => ({
   version: journey.version,
   sdk: 5,
   protocolVersion: 5,
-  hostSdkVersion: "0.5.1",
+  hostSdkVersion: "0.6.0",
   manifestVersion: 1,
 });
 // Package terms and runtime permissions are separate even for identical

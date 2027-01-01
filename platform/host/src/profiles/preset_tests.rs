@@ -81,7 +81,7 @@ async fn notes(vault: offline::Vault, wire: &str, cold: bool) {
     assert_eq!(doc["state"]["accepted"], true);
     assert_eq!(doc["readOnly"], true);
     let q = json!({"dream":app["id"],"digest":app["digest"],"version":app["version"],
-        "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.5.1"});
+        "sdk":5,"protocolVersion":5,"manifestVersion":1,"hostSdkVersion":"0.6.0"});
     let read = run(&vault, &q, "notes.list", json!({})).await;
     assert_eq!(read["value"]["lines"], json!([wire]));
 }

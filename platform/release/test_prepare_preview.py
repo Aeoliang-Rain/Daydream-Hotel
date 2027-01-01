@@ -14,36 +14,36 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "prepare_preview.py"
-SERVER_NAME = "Daydream-Server-0.3.1-preview-linux-x64.tar.gz"
-SDK_NAME = "Daydream-SDK-0.5.1.zip"
+SERVER_NAME = "Daydream-Server-0.3.2-preview-linux-x64.tar.gz"
+SDK_NAME = "Daydream-SDK-0.6.0.zip"
 TEMPLATES = "daydream-templates-0.1.0.zip"
 MANIFEST = "SHA256SUMS"
 COMMIT = "ab" * 32
 LEGAL = ("LICENSE", "THIRD-PARTY-NOTICES.txt")
-RELEASE_README = "README-0.3.1-preview.md"
+RELEASE_README = "README-0.3.2-preview.md"
 SERVER = (
-    "daydream-linux-x64-development-0.3.1-candidate.tar.gz",
-    "daydream-deploy-linux-0.3.1-candidate.tar.gz",
-    "traveler-web-0.3.1-preview-candidate.tar.gz",
-    "studio-web-0.3.1-preview-candidate.tar.gz",
-    "admin-web-0.3.1-preview-candidate.tar.gz",
+    "daydream-linux-x64-development-0.3.2-candidate.tar.gz",
+    "daydream-deploy-linux-0.3.2-candidate.tar.gz",
+    "traveler-web-0.3.2-preview-candidate.tar.gz",
+    "studio-web-0.3.2-preview-candidate.tar.gz",
+    "admin-web-0.3.2-preview-candidate.tar.gz",
 )
-RUST_NODE = "daydream-rust-node-linux-x64-0.5.1-candidate.tar.gz"
+RUST_NODE = "daydream-rust-node-linux-x64-0.6.0-candidate.tar.gz"
 SDK = (
-    "daydream-sdk-0.5.1.tgz",
-    "daydream-guest-0.5.1.zip",
+    "daydream-sdk-0.6.0.tgz",
+    "daydream-guest-0.6.0.zip",
     RUST_NODE,
-    "daydream-studio-rust-windows-x64-0.5.1.zip",
+    "daydream-studio-rust-windows-x64-0.6.0.zip",
 )
 CLIENTS = {
-    "traveler-win-x64-0.3.1-preview.exe": "Daydream-Hotel-0.3.1-preview-windows-x64.exe",
-    "traveler-win-x64-0.3.1-preview.msi": "Daydream-Hotel-0.3.1-preview-windows-x64.msi",
-    "studio-win-x64-0.3.1-preview.exe": "Daydream-Studio-0.3.1-preview-windows-x64.exe",
-    "studio-win-x64-0.3.1-preview.msi": "Daydream-Studio-0.3.1-preview-windows-x64.msi",
-    "admin-win-x64-0.3.1-preview.exe": "Daydream-Admin-0.3.1-preview-windows-x64.exe",
-    "admin-win-x64-0.3.1-preview.msi": "Daydream-Admin-0.3.1-preview-windows-x64.msi",
-    "traveler-arm64-0.3.1-preview.apk": "Daydream-Hotel-0.3.1-preview-android-arm64.apk",
-    "admin-arm64-0.3.1-preview.apk": "Daydream-Admin-0.3.1-preview-android-arm64.apk",
+    "traveler-win-x64-0.3.2-preview.exe": "Daydream-Hotel-0.3.2-preview-windows-x64.exe",
+    "traveler-win-x64-0.3.2-preview.msi": "Daydream-Hotel-0.3.2-preview-windows-x64.msi",
+    "studio-win-x64-0.3.2-preview.exe": "Daydream-Studio-0.3.2-preview-windows-x64.exe",
+    "studio-win-x64-0.3.2-preview.msi": "Daydream-Studio-0.3.2-preview-windows-x64.msi",
+    "admin-win-x64-0.3.2-preview.exe": "Daydream-Admin-0.3.2-preview-windows-x64.exe",
+    "admin-win-x64-0.3.2-preview.msi": "Daydream-Admin-0.3.2-preview-windows-x64.msi",
+    "traveler-arm64-0.3.2-preview.apk": "Daydream-Hotel-0.3.2-preview-android-arm64.apk",
+    "admin-arm64-0.3.2-preview.apk": "Daydream-Admin-0.3.2-preview-android-arm64.apk",
 }
 
 
@@ -58,15 +58,15 @@ def checksum_text(files, prefix=""):
 def candidate(name, commit=COMMIT, channel="development"):
     if name in SERVER[2:]:
         product = name.partition("-")[0]
-        fields = (f"revision={commit}", f"product={product}", "version=0.3.1-preview", "status=candidate")
+        fields = (f"revision={commit}", f"product={product}", "version=0.3.2-preview", "status=candidate")
     else:
-        fields = (f"commit={commit}", "version=0.3.1", "status=candidate")
+        fields = (f"commit={commit}", "version=0.3.2", "status=candidate")
         if name == SERVER[0]:
             fields = (*fields, f"channel={channel}")
     return build_archive(fields)
 
 
-def rust_node(commit=COMMIT, version="0.5.1", status="candidate"):
+def rust_node(commit=COMMIT, version="0.6.0", status="candidate"):
     return build_archive((f"commit={commit}", f"version={version}", f"status={status}"))
 
 
@@ -137,8 +137,8 @@ class PreparePreviewTests(unittest.TestCase):
         result = self.call()
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = json.loads(result.stdout)
-        self.assertEqual(receipt["version"], "0.3.1-preview")
-        self.assertEqual(receipt["sdk"], "0.5.1")
+        self.assertEqual(receipt["version"], "0.3.2-preview")
+        self.assertEqual(receipt["sdk"], "0.6.0")
         self.assertEqual(receipt["attachments"], 12)
         self.assertEqual(receipt["templates"], "0.1.0")
 
@@ -160,6 +160,11 @@ class PreparePreviewTests(unittest.TestCase):
                 with server.extractfile(member) as stream:
                     files[member.name] = stream.read()
             self.assertEqual(receipt["server_pin"], self.verify_inner(files, SERVER))
+            guide = files["README.md"].decode("utf-8")
+            self.assertIn("0.3.2-preview", guide)
+            self.assertIn('platform/compose/prepare.py --source "$A" --pin "$PIN" --channel development --candidate', guide)
+            self.assertIn('release.py "$R" stage "$A" --pin "$PIN" --channel development --version 0.3.2 --candidate', guide)
+            self.assertIn("单域名分流", guide)
 
         with zipfile.ZipFile(self.output / SDK_NAME) as sdk:
             members = sdk.infolist()
@@ -216,7 +221,7 @@ class PreparePreviewTests(unittest.TestCase):
         self.reject_rust_node(rust_node(commit="cd" * 32))
 
     def test_rust_node_with_software_instead_of_sdk_version_is_rejected(self):
-        self.reject_rust_node(rust_node(version="0.3.1"))
+        self.reject_rust_node(rust_node(version="0.3.2"))
 
     def test_rust_node_with_non_candidate_status_is_rejected(self):
         self.reject_rust_node(rust_node(status="stable"))
@@ -229,7 +234,7 @@ class PreparePreviewTests(unittest.TestCase):
             marker.type = tarfile.SYMTYPE
             marker.linkname = "identity.txt"
             archive.addfile(marker)
-            data = f"revision={COMMIT}\nproduct=traveler\nversion=0.3.1-preview\nstatus=candidate\n".encode("ascii")
+            data = f"revision={COMMIT}\nproduct=traveler\nversion=0.3.2-preview\nstatus=candidate\n".encode("ascii")
             target = tarfile.TarInfo("identity.txt")
             target.size = len(data)
             archive.addfile(target, BytesIO(data))

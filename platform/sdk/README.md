@@ -1,13 +1,13 @@
-# 白日梦酒店 SDK 0.5.1
+# 白日梦酒店 SDK 0.6.0
 
 第一次编写梦境，先用 [最小项目](#最小项目) 跑通打包，再按 [功能](#按功能查文档) 选接口。接入宿主、编写客户端或自动化工具时，先核对 [导入入口](#选择导入入口) 与目标平台。
 
 ## 最小项目
 
-在独立的空目录放入与平台配套的 `daydream-sdk-0.5.1.tgz`，使用 Node.js 和 npm 运行以下命令。`MyDream` 应为尚未创建的目录。已有项目从 `check` 开始，换成自己的目录名。
+在独立的空目录放入与平台配套的 `daydream-sdk-0.6.0.tgz`，使用 Node.js 和 npm 运行以下命令。`MyDream` 应为尚未创建的目录。已有项目从 `check` 开始，换成自己的目录名。
 
 ```sh
-npm install --ignore-scripts ./daydream-sdk-0.5.1.tgz
+npm install --ignore-scripts ./daydream-sdk-0.6.0.tgz
 npx --no-install daydream init MyDream
 npx --no-install daydream check MyDream
 npx --no-install daydream build MyDream
@@ -48,14 +48,14 @@ npx --no-install daydream verify MyDream
 
 ## 版本与仓库入口
 
-当前软件为 `0.3.1`，预览版为 `0.3.1-preview`。SDK 包版本 `0.5.1`、通信协议 `5` 与清单格式 `daydream.dream/1` 分别校验。上架前按清单校验通信协议、模块接口、资源权限与构建产物。
+当前软件为 `0.3.2`，预览版为 `0.3.2-preview`。SDK 包版本 `0.6.0`、通信协议 `5` 与清单格式 `daydream.dream/1` 分别校验。上架前按清单校验通信协议、模块接口、资源权限与构建产物。
 
 上表各篇文档和 OpenAPI 描述随 npm 包提供。平台说明位于 [源码仓库](https://github.com/Aeoliang-Rain/Daydream-Hotel)。切换到与 SDK 配套的提交，再按仓库根目录下的路径查找。
 
 - `platform/README.md` 说明客户端预览、独立构建、签名与权限。`platform/versions.md` 和 `platform/release.json` 给出版本策略和支持范围。
 - [造梦空间工具与候选复核](studio.md) 说明 OpenAPI、CLI、MCP 和官方 Agent Skill 的授权边界。
 - `daydream-templates-0.1.0.zip` 提供三个基础模板。完整教学项目由独立示例仓库提供，复建步骤见该仓的 `examples/README.md` 和 `examples/scan/README.md`。
-- `daydream-guest-0.5.1.zip` 提供 Rust SDK 的 `Cargo.toml`、库源码和许可。将它解压到独立示例仓根目录，检查 `sdk-rust/Cargo.toml` 后再编译 Rust 模块。正式应用独立管理源码与发布记录。
+- `daydream-guest-0.6.0.zip` 提供 Rust SDK 的 `Cargo.toml`、库源码和许可。将它解压到独立示例仓根目录，检查 `sdk-rust/Cargo.toml` 后再编译 Rust 模块。正式应用独立管理源码与发布记录。
 
 ## 从仓库构建和测试 SDK
 

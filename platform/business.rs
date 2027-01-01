@@ -671,7 +671,7 @@ pub(crate) async fn test_business(
 ) -> Result<Value> {
     let mut v = identity.clone();
     if v.get("hostSdkVersion").is_none() {
-        v["hostSdkVersion"] = json!("0.5.1")
+        v["hostSdkVersion"] = json!("0.6.0")
     }
     if v.get("version").is_none() {
         v["version"] = json!("0.1.0")
