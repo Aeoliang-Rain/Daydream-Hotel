@@ -20,7 +20,8 @@ printf '%s  %s\n' "$digest" "$tmp/tool.tgz" | sha256sum --check
 tar -xzf "$tmp/tool.tgz" -C "$tmp" --strip-components 1 "$pkg/wasm-bindgen$exe"
 manifest=platform/device/Cargo.toml
 cargo fetch --locked --manifest-path "$manifest"
-cargo test --locked --offline --manifest-path "$manifest"
+# Keep the real password cost and all assertions. Only optimize this test dependency.
+cargo test --config profile.test.package.argon2.opt-level=2 --locked --offline --manifest-path "$manifest"
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --release --locked --offline --target wasm32-unknown-unknown --manifest-path "$manifest"
 out=platform/device/dist/device
 mkdir -p "$out"

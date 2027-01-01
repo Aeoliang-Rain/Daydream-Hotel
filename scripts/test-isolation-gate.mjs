@@ -105,7 +105,43 @@ try {
       reject((j) => {
         j["continue-on-error"] = true;
       });
+      if (["dev", "full", "windows", "android", "sign"].includes(name)) {
+        reject((j) => {
+          j.steps.push({
+            uses: `actions/cache/restore@${"a".repeat(40)}`,
+            with: { key: "shared", path: "platform/host/target" },
+          });
+        });
+      }
+      if (name === "sign") {
+        reject((j) => {
+          j.steps[0].env.ANDROID_KEYSTORE = j.steps[1].env.ANDROID_KEYSTORE;
+        });
+        reject((j) => {
+          j.steps[1].env.VERIFIED_COMMIT = "${{ github.sha }}";
+        });
+      }
       for (const [i, step] of job.steps.entries()) {
+        if (step.uses?.startsWith("actions/setup-node@"))
+          reject((j) => {
+            j.steps[i].with["package-manager-cache"] = true;
+          });
+        if (step.uses?.startsWith("actions/setup-java@"))
+          reject((j) => {
+            j.steps[i].with.cache = "gradle";
+          });
+        if (name === "android" && step.run?.includes("--sdk_root="))
+          reject((j) => {
+            j.steps[i].run = step.run.replace("build-tools;35.0.0", "build-tools;34.0.0");
+          });
+        if (name === "android" && step.uses?.startsWith("actions/upload-artifact@")) {
+          reject((j) => {
+            j.steps[i].with.path = "platform/host/dist/*";
+          });
+          reject((j) => {
+            j.steps[i].with["if-no-files-found"] = "warn";
+          });
+        }
         reject((j) => j.steps.splice(i, 1));
         for (const value of [false, "false", "failure()", "${{ false }}"])
           reject((j) => {

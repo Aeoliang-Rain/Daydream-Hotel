@@ -250,12 +250,17 @@ async function startBin(name, port, env, healthPath, captureStderr = false) {
     }
     throw Error(`${name} startup timed out`);
   }
-  await Promise.race([
-    ready,
-    delay(15000).then(() => {
-      throw Error(`${name} startup timed out`);
-    }),
-  ]);
+  const timer = new AbortController();
+  try {
+    await Promise.race([
+      ready,
+      delay(15000, null, { signal: timer.signal }).then(() => {
+        throw Error(`${name} startup timed out`);
+      }),
+    ]);
+  } finally {
+    timer.abort();
+  }
   return { child, stderr: () => stderrLog.join("") };
 }
 
@@ -741,11 +746,18 @@ try {
     await registry.close();
   } catch {}
   for (const c of children) if (c.exitCode === null) c.kill();
-  await Promise.all(
-    children.map((c) =>
-      c.exitCode === null ? Promise.race([once(c, "exit"), delay(1500)]) : Promise.resolve(),
-    ),
-  );
+  const timer = new AbortController();
+  try {
+    await Promise.all(
+      children.map((c) =>
+        c.exitCode === null
+          ? Promise.race([once(c, "exit"), delay(1500, null, { signal: timer.signal })])
+          : Promise.resolve(),
+      ),
+    );
+  } finally {
+    timer.abort();
+  }
   try {
     rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   } catch {}

@@ -254,12 +254,17 @@ async function startBin(name, port, env, healthPath) {
     }
     throw Error(`${name} startup timed out`);
   }
-  await Promise.race([
-    ready,
-    delay(15000).then(() => {
-      throw Error(`${name} startup timed out`);
-    }),
-  ]);
+  const timer = new AbortController();
+  try {
+    await Promise.race([
+      ready,
+      delay(15000, null, { signal: timer.signal }).then(() => {
+        throw Error(`${name} startup timed out`);
+      }),
+    ]);
+  } finally {
+    timer.abort();
+  }
 }
 
 async function directRpc(

@@ -3,6 +3,9 @@
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${GITHUB_SHA:?}" "${TEST_DATABASE_URL:?}"
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+source platform/ci-pair.sh
+bash platform/test-ci-pair.sh
+node --test platform/transfer/check-test-ports.mjs
 export HOTEL_REVISION="$GITHUB_SHA"
 export CARGO_TARGET_DIR="$RUNNER_TEMP/platform-target"
 export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/source --remap-path-prefix=$HOME=/home/build"
@@ -56,10 +59,10 @@ cargo fetch --locked
 cargo test --locked --offline
 cargo test --locked --offline --lib -- --ignored --exact functions::tests::wasi_reactor_is_confined_to_the_guest_interface
 cargo tree --locked --offline --edges normal --prefix none | sort -u > "$out/runtime-dependencies.txt"
-for channel in development stable; do
-  export HOTEL_CHANNEL="$channel"
-  cargo build --release --locked --offline --bins
-  dir="$RUNNER_TEMP/daydream-$channel"
+
+build_channel() {
+  local channel="$1" bin dir="$RUNNER_TEMP/daydream-$1"
+  HOTEL_CHANNEL="$channel" cargo build --release --locked --offline --bins
   mkdir "$dir"
   for bin in hotel traveler studio admin identity hotel-transfer; do
     install -m755 "$CARGO_TARGET_DIR/release/$bin" "$dir/$bin"
@@ -67,41 +70,85 @@ for channel in development stable; do
     ldd "$dir/$bin" | grep -v 'linux-vdso' > "$out/$channel-$bin.ldd"
     if grep -q "not found" "$out/$channel-$bin.ldd"; then exit 1; fi
   done
+}
+
+build_stable() {
+  build_channel stable
+}
+
+verify_channel() {
+  local dir="$1"
   node verify.mjs "$dir"
   node check-tunnel.mjs "$dir"
   node check-identity.mjs "$dir"
   node check-identity-flows.mjs "$dir"
   node transfer/check-prefix.mjs "$dir"
   node check-forge.mjs "$dir"
-  if [[ "$channel" == development ]]; then
-    # Both suites allocate distinct schemas on the disposable CI service.
-    python3 -I -B ci_evidence.py discover
-    for suite in verify-r1-presets.mjs verify-web-external-choices.mjs; do
-      echo "Running $suite ($channel)"
-      log=$(mktemp "$RUNNER_TEMP/selection-XXXXXXXX")
-      node "$suite" "$dir" | tee "$log"
-      python3 -I -B ci_evidence.py node "$suite" < "$log"
-      rm -f -- "$log"
-      echo "Passed $suite ($channel)"
-    done
-    # Each suite creates a fresh database on the disposable CI service.
-    [[ "$TEST_DATABASE_URL" =~ ^postgres(ql)?://[^/]+@127\.0\.0\.1:[0-9]+/daydream_test$ ]]
-    (
-      export TRANSFER_TEST_URL="${TEST_DATABASE_URL%/daydream_test}/postgres"
-      export TRANSFER_TEST_DISPOSABLE=isolated
-      export TEST_CREATOR_RUNTIME=1
-      if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-        bash check-build-isolation.sh "$dir"
-      else
-        node check-builds.mjs "$dir"
-      fi
-      node verify-dream-identity.mjs "$dir"
-      node verify-mls.mjs "$dir/hotel"
-      TRANSFER_STUDIO_DATA=1 node transfer/check-recovery.mjs "$dir/hotel"
-      TRANSFER_STUDIO_DATA=0 node transfer/check-recovery.mjs "$dir/hotel"
-      TRANSFER_STUDIO_DATA=0 TRANSFER_STORAGE=source-s3 node transfer/check-recovery.mjs "$dir/hotel"
-    )
+}
+
+prepare_transfer_tests() {
+  [[ "$TEST_DATABASE_URL" =~ ^postgres(ql)?://[^/]+@127\.0\.0\.1:[0-9]+/daydream_test$ ]]
+  export TRANSFER_TEST_URL="${TEST_DATABASE_URL%/daydream_test}/postgres"
+  export TRANSFER_TEST_DISPOSABLE=isolated
+  export TEST_CREATOR_RUNTIME=1
+}
+
+verify_development() {
+  export HOTEL_CHANNEL=development
+  local dir="$RUNNER_TEMP/daydream-development" suite log
+  verify_channel "$dir"
+  # Distinct schemas still share database-level advisory locks.
+  python3 -I -B ci_evidence.py discover
+  for suite in verify-r1-presets.mjs verify-web-external-choices.mjs; do
+    echo "Running $suite ($HOTEL_CHANNEL)"
+    log=$(mktemp "$RUNNER_TEMP/selection-XXXXXXXX")
+    node "$suite" "$dir" | tee "$log"
+    python3 -I -B ci_evidence.py node "$suite" < "$log"
+    rm -f -- "$log"
+    echo "Passed $suite ($HOTEL_CHANNEL)"
+  done
+  prepare_transfer_tests
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    bash check-build-isolation.sh "$dir"
+  else
+    node check-builds.mjs "$dir"
   fi
+  node verify-dream-identity.mjs "$dir"
+  node verify-mls.mjs "$dir/hotel"
+}
+
+verify_stable() {
+  export HOTEL_CHANNEL=stable
+  verify_channel "$RUNNER_TEMP/daydream-stable"
+}
+
+verify_recovery() {
+  export HOTEL_CHANNEL=development
+  local dir="$RUNNER_TEMP/daydream-development"
+  prepare_transfer_tests
+  TRANSFER_STUDIO_DATA=1 node transfer/check-recovery.mjs "$dir/hotel"
+  TRANSFER_STUDIO_DATA=0 node transfer/check-recovery.mjs "$dir/hotel"
+  TRANSFER_STUDIO_DATA=0 TRANSFER_STORAGE=source-s3 node transfer/check-recovery.mjs "$dir/hotel"
+}
+
+# Finish copying and checking all development binaries before Cargo reuses the target.
+build_channel development
+ci_pair verify_development build_stable
+
+# Recovery uses fresh databases and ports 20000–22999. Stable reserves ports
+# below 32000. Run serially if the system may assign either range dynamically.
+if [[ -r /proc/sys/net/ipv4/ip_local_port_range ]] &&
+   read -r first_port _ < /proc/sys/net/ipv4/ip_local_port_range &&
+   [[ "$first_port" =~ ^[0-9]+$ && "$first_port" -ge 32000 ]]; then
+  ci_pair verify_stable verify_recovery
+else
+  (verify_recovery)
+  (verify_stable)
+fi
+
+for channel in development stable; do
+  export HOTEL_CHANNEL="$channel"
+  dir="$RUNNER_TEMP/daydream-$channel"
   cp ../LICENSE release.json native-tunnel.conf "$dir/"
   python3 -I -B package-runtime-docs.py "$dir"
   cp identity/spow/LICENSE "$dir/SPOW-LICENSE.txt"

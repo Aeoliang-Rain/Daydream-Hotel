@@ -20,7 +20,7 @@ import { readyAccounts } from "../verify-legal.mjs";
 import { retimePoint } from "./check-points.mjs";
 import { checkTableRecovery, missingTable } from "./check-table-recovery.mjs";
 import { checkManagedRoom, seedManagedRoom } from "./managed-room.mjs";
-import { testPort } from "./test-port.mjs";
+import { recoveryPort } from "./test-port.mjs";
 const url = new URL(process.env.TRANSFER_TEST_URL);
 assert.equal(url.hostname, "127.0.0.1");
 assert.equal(process.env.TRANSFER_TEST_DISPOSABLE, "isolated");
@@ -84,7 +84,7 @@ async function stop() {
   child = undefined;
 }
 async function start(reserve = "0") {
-  const bind = `127.0.0.1:${await testPort()}`;
+  const bind = `127.0.0.1:${await recoveryPort()}`;
   server = `http://${bind}`;
   child = spawn(exec, [], {
     windowsHide: true,
